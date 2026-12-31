@@ -12,7 +12,7 @@ use opendj_dsp::automation::{
 };
 use opendj_engine::commands::{AudioBackendMode, EqBand, RtCommand, RtEvent, TelemetryFrame};
 use opendj_engine::rt_core::{RtEngineCore, SharedAtomicTelemetry};
-use opendj_engine::track::{DecodedTrack, LoadedDeckAsset, RetiredAsset};
+use opendj_engine::track::{DecodedTrack, LoadedDeckAsset, LoadedOverdubAsset, RetiredAsset};
 use rtrb::RingBuffer;
 
 struct CountingRtAllocator;
@@ -91,6 +91,7 @@ fn test_rt_callback_zero_alloc() {
     let (mut cmd_tx, cmd_rx) = RingBuffer::<RtCommand>::new(4096);
     let (mut auto_tx, auto_rx) = RingBuffer::<AutomationBlock>::new(64);
     let (mut load_tx, load_rx) = RingBuffer::<LoadedDeckAsset>::new(32);
+    let (mut ov_tx, ov_rx) = RingBuffer::<LoadedOverdubAsset>::new(32);
     let (retire_tx, mut retire_rx) = RingBuffer::<RetiredAsset>::new(128);
     let (tel_tx, mut tel_rx) = RingBuffer::<TelemetryFrame>::new(256);
     let (ev_tx, mut ev_rx) = RingBuffer::<RtEvent>::new(512);
@@ -116,6 +117,7 @@ fn test_rt_callback_zero_alloc() {
         cmd_rx,
         auto_rx,
         load_rx,
+        ov_rx,
         [s0_rx, s1_rx, s2_rx, s3_rx],
         retire_tx,
         tel_tx,
@@ -128,6 +130,19 @@ fn test_rt_callback_zero_alloc() {
     // Pre-decode synthetic tracks on simulated Thread 2
     let track_a = DecodedTrack::synthetic_beat_track(sr, 12.0, 128.0, 220.0);
     let track_b = DecodedTrack::synthetic_beat_track(sr, 12.0, 126.0, 330.0);
+    let mut ov_pcm = vec![[0.0_f32; 2]; (sr as usize) * 8];
+    for (i, slot) in ov_pcm.iter_mut().enumerate() {
+        let s = 0.2 * (2.0 * std::f32::consts::PI * 660.0 * (i as f32) / (sr as f32)).sin();
+        *slot = [s, -s * 0.5];
+    }
+    let ov_asset = LoadedOverdubAsset {
+        deck: DeckIndex::DeckA,
+        slot: 0,
+        start_sample: 0,
+        gain: 0.75,
+        vocal_pocket_carve: true,
+        frames: Arc::new(ov_pcm),
+    };
 
     // Pre-compile two ScheduledTransaction AutomationBlocks on simulated Thread 4
     let mut tx_mgr = TransactionManager::new(true);
@@ -214,6 +229,7 @@ fn test_rt_callback_zero_alloc() {
             shift_override: true,
         })
         .unwrap();
+    ov_tx.push(ov_asset).unwrap();
 
     let mut out_buf = [0.0_f32; 256]; // 128 stereo frames
 

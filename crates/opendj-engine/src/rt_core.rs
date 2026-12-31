@@ -21,7 +21,7 @@ use crate::commands::{
     TelemetryFrame, TransportState,
 };
 use crate::deck::{RtDeck, SoftTakeoverTracker, MAX_RT_BLOCK_FRAMES};
-use crate::track::{LoadedDeckAsset, RetiredAsset};
+use crate::track::{LoadedDeckAsset, LoadedOverdubAsset, RetiredAsset};
 
 pub const TIMING_RING_LEN: usize = 4096;
 
@@ -157,6 +157,7 @@ pub struct RtEngineCore {
     pub cmd_rx: rtrb::Consumer<RtCommand>,
     pub automation_rx: rtrb::Consumer<AutomationBlock>,
     pub track_handoff_rx: rtrb::Consumer<LoadedDeckAsset>,
+    pub overdub_handoff_rx: rtrb::Consumer<LoadedOverdubAsset>,
     pub deck_stream_rx: [rtrb::Consumer<[f32; 2]>; 4],
     pub retire_tx: rtrb::Producer<RetiredAsset>,
     pub telemetry_tx: rtrb::Producer<TelemetryFrame>,
@@ -184,6 +185,7 @@ impl RtEngineCore {
         cmd_rx: rtrb::Consumer<RtCommand>,
         automation_rx: rtrb::Consumer<AutomationBlock>,
         track_handoff_rx: rtrb::Consumer<LoadedDeckAsset>,
+        overdub_handoff_rx: rtrb::Consumer<LoadedOverdubAsset>,
         deck_stream_rx: [rtrb::Consumer<[f32; 2]>; 4],
         retire_tx: rtrb::Producer<RetiredAsset>,
         telemetry_tx: rtrb::Producer<TelemetryFrame>,
@@ -229,6 +231,7 @@ impl RtEngineCore {
             cmd_rx,
             automation_rx,
             track_handoff_rx,
+            overdub_handoff_rx,
             deck_stream_rx,
             retire_tx,
             telemetry_tx,
@@ -306,7 +309,7 @@ impl RtEngineCore {
             }
         }
 
-        // 2. Drain Track Load Handoffs from Thread 2
+        // 2. Drain Track Load & Overdub Region Handoffs from Thread 2
         while let Ok(asset) = self.track_handoff_rx.pop() {
             let d = asset.deck.as_usize();
             let xf_w = self.crossfader.weight_for_side(self.decks[d].crossfader_side);
@@ -320,6 +323,10 @@ impl RtEngineCore {
                     deck: asset.deck,
                 });
             }
+        }
+        while let Ok(ov) = self.overdub_handoff_rx.pop() {
+            let d = ov.deck.as_usize();
+            self.decks[d].try_load_overdub(ov, &mut self.retire_tx);
         }
 
         // 3. Drain Armed AutomationBlocks from Thread 3/4
@@ -792,6 +799,20 @@ impl RtEngineCore {
                         }
                     }
                 }
+            }
+            RtCommand::SetOverdubParams {
+                deck,
+                slot,
+                gain,
+                muted,
+            } => {
+                self.decks[deck.as_usize()].set_overdub_params(slot as usize, gain, muted);
+            }
+            RtCommand::ClearOverdub { deck, slot } => {
+                self.decks[deck.as_usize()].clear_overdub(slot as usize, &mut self.retire_tx);
+            }
+            RtCommand::ClearAllOverdubs { deck } => {
+                self.decks[deck.as_usize()].clear_all_overdubs(&mut self.retire_tx);
             }
             RtCommand::PanicOverride => {
                 // Shift + Esc Emergency Hardware Panic!

@@ -293,6 +293,39 @@ impl OpenDjEngine {
         Ok(AsyncTask::new(LoadTrackTask { rx }))
     }
 
+    /// Asynchronously decodes a region overdub stem off the RT thread with 15 ms cosine edge fades
+    /// and attaches it cleanly to a deck slot (`0..3`) for sub-sample phase-locked playback.
+    #[napi]
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_deck_overdub(
+        &mut self,
+        deck_id: String,
+        slot: u32,
+        file_path: String,
+        start_sec: f64,
+        gain: Option<f64>,
+        label: Option<String>,
+        instrument: Option<String>,
+    ) -> NapiResult<()> {
+        let deck = DeckIndex::parse_str(&deck_id).ok_or_else(|| {
+            NapiError::new(
+                Status::InvalidArg,
+                format!("Invalid deckId '{deck_id}' (expected 'A'..'D' or 'deck_a'..'deck_d')"),
+            )
+        })?;
+        self.inner
+            .load_deck_overdub(
+                deck,
+                slot as usize,
+                file_path,
+                start_sec,
+                gain.unwrap_or(1.0) as f32,
+                label.as_deref().unwrap_or("AI Overdub"),
+                instrument.as_deref().unwrap_or("other"),
+            )
+            .map_err(|e| NapiError::new(Status::GenericFailure, e.to_string()))
+    }
+
     /// Asynchronously decodes 4 discrete neural stem files (`drums`, `bass`, `vocals`, `other`)
     /// onto a deck so `RtDeck` mixes the discrete 4-stem buffers directly.
     #[napi]
@@ -660,9 +693,35 @@ impl OpenDjEngine {
         };
         let active_sr = self.inner.sample_rate();
         let backend_err = self.inner.backend_error().map(str::to_string);
+        let mut tel_val = serde_json::to_value(snap)
+            .map_err(|e| NapiError::new(Status::GenericFailure, e.to_string()))?;
+        for (d, dk_idx) in DeckIndex::ALL.into_iter().enumerate() {
+            let mut ov_arr = Vec::with_capacity(snap.decks[d].overdubs.len());
+            for (s, ov) in snap.decks[d].overdubs.iter().enumerate() {
+                let meta = self.inner.overdub_meta(dk_idx, s);
+                ov_arr.push(serde_json::json!({
+                    "slot": ov.slot,
+                    "loaded": ov.loaded,
+                    "label": if ov.loaded { meta.label.as_str() } else { "" },
+                    "instrument": if ov.loaded { meta.instrument.as_str() } else { "" },
+                    "start_sec": ov.start_sec,
+                    "duration_sec": ov.duration_sec,
+                    "gain": ov.gain,
+                    "muted": ov.muted,
+                    "active_now": ov.active_now,
+                }));
+            }
+            if let Some(dk_obj) = tel_val
+                .get_mut("decks")
+                .and_then(|arr| arr.get_mut(d))
+                .and_then(|v| v.as_object_mut())
+            {
+                dk_obj.insert("overdubs".to_string(), serde_json::Value::Array(ov_arr));
+            }
+        }
 
         Ok(serde_json::json!({
-            "telemetry": snap,
+            "telemetry": tel_val,
             "active_sample_rate": active_sr,
             "backend_error": backend_err,
             "latency_us": {

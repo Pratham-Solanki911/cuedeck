@@ -31,12 +31,12 @@ use crate::choreography::{
     analyze_deck_transition as solve_deck_transition, build_custom_choreography_tx,
     CustomLaneEnvelope, TransitionAnalysis,
 };
-use crate::commands::{AudioBackendMode, RtCommand, RtEvent, TelemetryFrame};
+use crate::commands::{AudioBackendMode, RtCommand, RtEvent, TelemetryFrame, MAX_OVERDUB_SLOTS};
 use crate::recorder::{RecorderHandle, RecordingSummary, RECORDER_RING_FRAMES};
 use crate::rt_core::{RtEngineCore, SharedAtomicTelemetry};
 use crate::track::{
-    DiskWorkerHandle, LoadedDeckAnalysis, LoadedDeckAsset, RetiredAsset, TrackDecodeError,
-    TrackLoadOutput, DECK_STREAM_RING_FRAMES,
+    DiskWorkerHandle, LoadedDeckAnalysis, LoadedDeckAsset, LoadedOverdubAsset, RetiredAsset,
+    TrackDecodeError, TrackLoadOutput, DECK_STREAM_RING_FRAMES,
 };
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -72,6 +72,12 @@ pub enum EngineError {
     Json(#[from] serde_json::Error),
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct OverdubMeta {
+    pub label: String,
+    pub instrument: String,
+}
+
 /// High-level 4-Thread OpenDJ Headless Engine Handle (used by `opendj-napi`, `soak_2deck`, and tests).
 /// - Thread 1: Hard-RT `cpal` / WASAPI / `NullClock` callback (`RtEngineCore`)
 /// - Thread 2: `symphonia` + `rubato` Disk Decoder, Waveform Mipmap Generator & Wait-Free Retire GC (`DiskWorkerHandle`)
@@ -85,6 +91,7 @@ pub struct OpenDjEngineHandle {
     visual_analyzer: MasterVisualAnalyzer,
     analysis_rx: mpsc::Receiver<LoadedDeckAnalysis>,
     deck_analyses: [Option<LoadedDeckAnalysis>; 4],
+    overdub_meta: [[OverdubMeta; MAX_OVERDUB_SLOTS]; 4],
     choreography_seq: u64,
 
     cmd_tx: rtrb::Producer<RtCommand>,
@@ -106,6 +113,7 @@ impl OpenDjEngineHandle {
         let (cmd_tx, cmd_rx) = RingBuffer::<RtCommand>::new(4096);
         let (automation_tx, automation_rx) = RingBuffer::<AutomationBlock>::new(64);
         let (track_handoff_tx, track_handoff_rx) = RingBuffer::<LoadedDeckAsset>::new(32);
+        let (overdub_handoff_tx, overdub_handoff_rx) = RingBuffer::<LoadedOverdubAsset>::new(32);
         let (retire_tx, retire_rx) = RingBuffer::<RetiredAsset>::new(128);
         let (telemetry_tx, telemetry_rx) = RingBuffer::<TelemetryFrame>::new(256);
         let (event_tx, event_rx) = RingBuffer::<RtEvent>::new(512);
@@ -130,6 +138,7 @@ impl OpenDjEngineHandle {
             cmd_rx,
             automation_rx,
             track_handoff_rx,
+            overdub_handoff_rx,
             [s0_rx, s1_rx, s2_rx, s3_rx],
             retire_tx,
             telemetry_tx,
@@ -149,6 +158,7 @@ impl OpenDjEngineHandle {
         let disk_worker = DiskWorkerHandle::spawn(
             actual_sr,
             track_handoff_tx,
+            overdub_handoff_tx,
             [s0_tx, s1_tx, s2_tx, s3_tx],
             retire_rx,
             analysis_tx,
@@ -164,6 +174,7 @@ impl OpenDjEngineHandle {
             visual_analyzer: MasterVisualAnalyzer::new(),
             analysis_rx,
             deck_analyses: [None, None, None, None],
+            overdub_meta: std::array::from_fn(|_| std::array::from_fn(|_| OverdubMeta::default())),
             choreography_seq: 0,
             cmd_tx,
             automation_tx,
@@ -345,6 +356,38 @@ impl OpenDjEngineHandle {
             .request_load(deck, file_path, shift_override)?)
     }
 
+    pub fn load_deck_overdub(
+        &mut self,
+        deck: DeckIndex,
+        slot: usize,
+        file_path: impl AsRef<Path>,
+        start_sec: f64,
+        gain: f32,
+        label: &str,
+        instrument: &str,
+    ) -> Result<(), EngineError> {
+        let s = slot.min(MAX_OVERDUB_SLOTS - 1);
+        let d = deck.as_usize();
+        self.overdub_meta[d][s] = OverdubMeta {
+            label: label.to_string(),
+            instrument: instrument.to_string(),
+        };
+        self.disk_worker.request_load_overdub(
+            deck,
+            s,
+            file_path,
+            start_sec,
+            gain,
+            label,
+            instrument,
+        )?;
+        Ok(())
+    }
+
+    pub fn overdub_meta(&self, deck: DeckIndex, slot: usize) -> &OverdubMeta {
+        &self.overdub_meta[deck.as_usize()][slot.min(MAX_OVERDUB_SLOTS - 1)]
+    }
+
     pub fn load_track_blocking(
         &self,
         deck: DeckIndex,
@@ -357,6 +400,18 @@ impl OpenDjEngineHandle {
     }
 
     pub fn dispatch_command(&mut self, cmd: RtCommand) -> Result<(), EngineError> {
+        match cmd {
+            RtCommand::ClearOverdub { deck, slot } => {
+                let s = (slot as usize).min(MAX_OVERDUB_SLOTS - 1);
+                self.overdub_meta[deck.as_usize()][s] = OverdubMeta::default();
+            }
+            RtCommand::ClearAllOverdubs { deck } => {
+                for s in 0..MAX_OVERDUB_SLOTS {
+                    self.overdub_meta[deck.as_usize()][s] = OverdubMeta::default();
+                }
+            }
+            _ => {}
+        }
         if matches!(cmd, RtCommand::PanicOverride) {
             self.shared_atomics
                 .manual_override_active
@@ -525,7 +580,7 @@ mod tests {
         ScheduledTransaction, TransactionMode,
     };
 
-    fn make_headless_rt_harness(
+    fn make_headless_rt_harness_full(
         sr: u32,
         frames: u32,
     ) -> (
@@ -533,12 +588,14 @@ mod tests {
         rtrb::Producer<RtCommand>,
         rtrb::Producer<AutomationBlock>,
         rtrb::Producer<LoadedDeckAsset>,
+        rtrb::Producer<LoadedOverdubAsset>,
         rtrb::Consumer<RetiredAsset>,
         rtrb::Consumer<RtEvent>,
     ) {
         let (cmd_tx, cmd_rx) = RingBuffer::<RtCommand>::new(1024);
         let (auto_tx, auto_rx) = RingBuffer::<AutomationBlock>::new(32);
         let (load_tx, load_rx) = RingBuffer::<LoadedDeckAsset>::new(16);
+        let (ov_tx, ov_rx) = RingBuffer::<LoadedOverdubAsset>::new(16);
         let (retire_tx, retire_rx) = RingBuffer::<RetiredAsset>::new(64);
         let (tel_tx, _tel_rx) = RingBuffer::<TelemetryFrame>::new(64);
         let (ev_tx, ev_rx) = RingBuffer::<RtEvent>::new(128);
@@ -560,6 +617,7 @@ mod tests {
             cmd_rx,
             auto_rx,
             load_rx,
+            ov_rx,
             [s0_rx, s1_rx, s2_rx, s3_rx],
             retire_tx,
             tel_tx,
@@ -568,6 +626,23 @@ mod tests {
             rec_tx,
             rec_active,
         );
+        (core, cmd_tx, auto_tx, load_tx, ov_tx, retire_rx, ev_rx)
+    }
+
+    fn make_headless_rt_harness(
+        sr: u32,
+        frames: u32,
+    ) -> (
+        Box<RtEngineCore>,
+        rtrb::Producer<RtCommand>,
+        rtrb::Producer<AutomationBlock>,
+        rtrb::Producer<LoadedDeckAsset>,
+        rtrb::Consumer<RetiredAsset>,
+        rtrb::Consumer<RtEvent>,
+    ) {
+        let (core, cmd_tx, auto_tx, load_tx, ov_tx, retire_rx, ev_rx) =
+            make_headless_rt_harness_full(sr, frames);
+        std::mem::forget(ov_tx);
         (core, cmd_tx, auto_tx, load_tx, retire_rx, ev_rx)
     }
 
@@ -1155,5 +1230,149 @@ mod tests {
             .expect("stage B->A");
         assert_eq!(engine.human_override().load(), 0);
         assert_ne!(tx1, tx2);
+    }
+
+    #[test]
+    fn test_region_overdub_sample_locked_and_retired_cleanly() {
+        use crate::track::apply_overdub_edge_fades;
+        let sr = 48_000_u32;
+        let (mut core, mut cmd_tx, _auto_tx, mut load_tx, mut ov_tx, mut retire_rx, _ev_rx) =
+            make_headless_rt_harness_full(sr, 128);
+        let mut out = [0.0_f32; 256];
+
+        // Load a 4.0 s silent base track so output energy reflects ONLY the overdub region!
+        let silent_base = Arc::new(DecodedTrack {
+            track_id: 9001,
+            sample_rate: sr,
+            frames: vec![[0.0, 0.0]; (sr as usize) * 4],
+            discrete_stems: None,
+            original_bpm: 120.0,
+            first_beat_sample: 0,
+            integrated_lufs: -70.0,
+            autogain_trim_db: 0.0,
+            autogain_linear: 1.0,
+        });
+        load_tx
+            .push(LoadedDeckAsset {
+                deck: DeckIndex::DeckA,
+                track: silent_base,
+                shift_override: true,
+            })
+            .unwrap();
+
+        // Build 1.0 s 440 Hz overdub with 15 ms cosine edge fades, scheduled at start_sec = 1.0 s
+        let mut ov_frames = vec![[0.0_f32; 2]; sr as usize];
+        for (i, slot) in ov_frames.iter_mut().enumerate() {
+            let s = 0.6 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / (sr as f32)).sin();
+            *slot = [s, s];
+        }
+        apply_overdub_edge_fades(&mut ov_frames, sr);
+        ov_tx
+            .push(LoadedOverdubAsset {
+                deck: DeckIndex::DeckA,
+                slot: 0,
+                start_sample: sr as u64,
+                gain: 0.9,
+                vocal_pocket_carve: true,
+                frames: Arc::new(ov_frames),
+            })
+            .unwrap();
+
+        cmd_tx
+            .push(RtCommand::SetKeyLock {
+                deck: DeckIndex::DeckA,
+                enabled: false,
+            })
+            .unwrap();
+        cmd_tx
+            .push(RtCommand::PlayToggle {
+                deck: DeckIndex::DeckA,
+                shift_override: true,
+            })
+            .unwrap();
+        core.process_interleaved_pure(&mut out, 2);
+
+        let block_rms = |buf: &[f32]| -> f32 {
+            let sum: f32 = buf.iter().map(|x| x * x).sum();
+            (sum / buf.len() as f32).sqrt()
+        };
+
+        // (a) Seek to 0.5 s (before start_sec = 1.0) -> 0.0 energy
+        cmd_tx
+            .push(RtCommand::SeekSample {
+                deck: DeckIndex::DeckA,
+                sample: sr as u64 / 2,
+                shift_override: true,
+            })
+            .unwrap();
+        for _ in 0..4 {
+            core.process_interleaved_pure(&mut out, 2);
+        }
+        assert!(
+            block_rms(&out) < 1e-6,
+            "Expected 0.0 energy at 0.5s before overdub region, got {}",
+            block_rms(&out)
+        );
+
+        // (b) Seek to 1.5 s (inside [1.0, 2.0) region; flush >3 ms TruePeakLimiter lookahead)
+        cmd_tx
+            .push(RtCommand::SeekSample {
+                deck: DeckIndex::DeckA,
+                sample: (sr as u64 * 3) / 2,
+                shift_override: true,
+            })
+            .unwrap();
+        for _ in 0..4 {
+            core.process_interleaved_pure(&mut out, 2);
+        }
+        let mid_rms = block_rms(&out);
+        assert!(
+            mid_rms > 0.10,
+            "Expected audible overdub energy at 1.5s, got {mid_rms}"
+        );
+        let snap_mid = core.snapshot_telemetry();
+        assert!(snap_mid.decks[0].overdubs[0].loaded);
+        assert!(snap_mid.decks[0].overdubs[0].active_now);
+
+        // (c) Seek to 2.5 s (after region end; flush >20 ms LR4 EQ + 3 ms limiter ringout) -> 0.0 energy + active_now == false
+        cmd_tx
+            .push(RtCommand::SeekSample {
+                deck: DeckIndex::DeckA,
+                sample: (sr as u64 * 5) / 2,
+                shift_override: true,
+            })
+            .unwrap();
+        for _ in 0..10 {
+            core.process_interleaved_pure(&mut out, 2);
+        }
+        assert!(
+            block_rms(&out) < 1e-5,
+            "Expected 0.0 energy at 2.5s after overdub region, got {}",
+            block_rms(&out)
+        );
+        assert!(!core.snapshot_telemetry().decks[0].overdubs[0].active_now);
+
+        // (d) Loading a new song onto Deck A clears old overdubs & retires them off Thread 1!
+        let next_song = DecodedTrack::synthetic_beat_track(sr, 2.0, 126.0, 220.0);
+        load_tx
+            .push(LoadedDeckAsset {
+                deck: DeckIndex::DeckA,
+                track: next_song,
+                shift_override: true,
+            })
+            .unwrap();
+        core.process_interleaved_pure(&mut out, 2);
+
+        let mut retired_track_count = 0_usize;
+        let mut retired_overdub_count = 0_usize;
+        while let Ok(r) = retire_rx.pop() {
+            match r {
+                RetiredAsset::Track(_) => retired_track_count += 1,
+                RetiredAsset::Overdub(_) => retired_overdub_count += 1,
+            }
+        }
+        assert_eq!(retired_track_count, 1);
+        assert_eq!(retired_overdub_count, 1);
+        assert!(!core.snapshot_telemetry().decks[0].overdubs[0].loaded);
     }
 }

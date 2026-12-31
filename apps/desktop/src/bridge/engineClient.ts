@@ -15,6 +15,10 @@ import {
   MipmapLevelData,
   MipmapLevelSamples,
   MixVibeId,
+  OverdubGenerateRequest,
+  OverdubGenerateResult,
+  OverdubProgressEvent,
+  OverdubRuntimeStatus,
   PersistedPreferences,
   PhraseSegment,
   RecordingResult,
@@ -660,6 +664,74 @@ export class EngineBridgeClient {
       return window.opendjBridge.runDemucsStems(trackId);
     }
     return { ok: false, message: 'Electron runtime required.' };
+  }
+
+  public async getOverdubStatus(forceRefresh = false): Promise<OverdubRuntimeStatus> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.getOverdubStatus === 'function'
+    ) {
+      return window.opendjBridge.getOverdubStatus(forceRefresh);
+    }
+    return {
+      neuralReady: false,
+      deviceName: 'Instant DSP Ready (Browser Mode)',
+      totalVramMb: 0,
+      recommendedVramMode: 'instant_dsp',
+      modelsCached: false,
+      installDir: '',
+      workerPath: null,
+      setupScriptPath: null,
+    };
+  }
+
+  public async installNeuralOverdub(): Promise<{
+    ok: boolean;
+    message: string;
+    status?: OverdubRuntimeStatus;
+  }> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.installNeuralOverdub === 'function'
+    ) {
+      return window.opendjBridge.installNeuralOverdub();
+    }
+    return { ok: false, message: 'Neural GPU installer requires Electron desktop runtime.' };
+  }
+
+  public async generateOverdub(req: OverdubGenerateRequest): Promise<OverdubGenerateResult> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.generateOverdub === 'function'
+    ) {
+      return window.opendjBridge.generateOverdub(req);
+    }
+    return { ok: false, error: 'Overdub generator requires Electron desktop runtime.' };
+  }
+
+  public async cancelOverdub(): Promise<{ ok: boolean }> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.cancelOverdub === 'function'
+    ) {
+      return window.opendjBridge.cancelOverdub();
+    }
+    return { ok: false };
+  }
+
+  public onOverdubProgress(listener: (ev: OverdubProgressEvent) => void): () => void {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.onOverdubProgress === 'function'
+    ) {
+      return window.opendjBridge.onOverdubProgress(listener);
+    }
+    return () => {};
   }
 
   public async getPreferences(): Promise<PersistedPreferences | null> {

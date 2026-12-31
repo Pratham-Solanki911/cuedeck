@@ -253,6 +253,27 @@ async function main() {
   await new Promise((r) => setTimeout(r, 40));
   const postPanic = engine.getSnapshot();
   assert.strictEqual(postPanic.telemetry.manual_override_active, true);
+
+  // Verify zero-alloc region overdub stem load + set_overdub_params + snapshot overdubs metadata
+  const ovFx = ensureFixtureWav(
+    path.join(os.tmpdir(), 'cuedeck_smoke_overdub_missing.wav'),
+    'cuedeck_smoke_overdub.wav',
+    128.0,
+    660.0
+  );
+  engine.loadDeckOverdub('A', 0, ovFx.filePath, 0.0, 0.85, 'AI Lead Guitar', 'electric_guitar');
+  await new Promise((r) => setTimeout(r, 150));
+  engine.dispatchCommand({ type: 'set_overdub_params', deck: 'deck_a', slot: 0, gain: 0.9, muted: false });
+  await new Promise((r) => setTimeout(r, 40));
+  const ovSnap = engine.getSnapshot();
+  const ov0 = ovSnap.telemetry.decks[0].overdubs[0];
+  assert.strictEqual(ov0.loaded, true, 'overdub slot 0 should be loaded');
+  assert.strictEqual(ov0.label, 'AI Lead Guitar');
+  assert.strictEqual(ov0.instrument, 'electric_guitar');
+  assert(Math.abs(ov0.gain - 0.9) < 0.02, `expected overdub gain ~0.9, got ${ov0.gain}`);
+  engine.dispatchCommand({ type: 'clear_overdub', deck: 'deck_a', slot: 0 });
+  if (ovFx.temp) { try { fs.unlinkSync(ovFx.filePath); } catch {} }
+
   if (fx1.temp) { try { fs.unlinkSync(fx1.filePath); } catch {} }
   if (fx2.temp) { try { fs.unlinkSync(fx2.filePath); } catch {} }
   console.log('Node .node Addon Smoke Test PASSED!');

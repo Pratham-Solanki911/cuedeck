@@ -51,6 +51,7 @@ export function areViewPropsEqualWhenActiveViewChanges<
     a.autoMix === b.autoMix &&
     a.ghostTransition === b.ghostTransition &&
     a.mcpCapabilities === b.mcpCapabilities &&
+    a.preferredOverdubMode === b.preferredOverdubMode &&
     a.decks === b.decks;
   if (!sameCore) return false;
   return extraCheck ? extraCheck(prev, next) : true;

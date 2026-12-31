@@ -9,7 +9,7 @@ interface StereoPcmData {
   right: Float32Array;
 }
 
-function decodeStereoWavSegment(
+export function decodeStereoWavSegment(
   filePath: string,
   startSample: number,
   maxFrames: number,
@@ -142,6 +142,73 @@ export function writeStereoWavFile(
   fs.writeFileSync(outFilePath, buf);
 }
 
+export interface BounceOverdubSpec {
+  filePath: string;
+  startSec: number;
+  gain: number;
+  muted: boolean;
+}
+
+export function mixOverdubStemIntoWindow(
+  outL: Float32Array,
+  outR: Float32Array,
+  sampleRate: number,
+  windowStartSec: number,
+  windowOffsetSamples: number,
+  windowFrameCount: number,
+  overdub: BounceOverdubSpec,
+  envelopeAtFrame?: (localFrame: number) => number,
+): void {
+  if (overdub.muted || overdub.gain <= 0.001 || !overdub.filePath || !fs.existsSync(overdub.filePath)) {
+    return;
+  }
+  if (path.extname(overdub.filePath).toLowerCase() !== '.wav') return;
+
+  const stat = fs.statSync(overdub.filePath);
+  const fd = fs.openSync(overdub.filePath, 'r');
+  let odSr = sampleRate;
+  let odTotal = 0;
+  try {
+    const hdr = parseWavHeader(fd, stat.size);
+    odSr = hdr.sampleRate;
+    odTotal = hdr.totalSamples;
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (odTotal <= 0) return;
+
+  const odPcm = decodeStereoWavSegment(overdub.filePath, 0, odTotal);
+  const rateRatio = odSr / sampleRate;
+  const odDurSec = odTotal / odSr;
+  const windowEndSec = windowStartSec + windowFrameCount / sampleRate;
+
+  if (overdub.startSec + odDurSec <= windowStartSec || overdub.startSec >= windowEndSec) {
+    return;
+  }
+
+  for (let i = 0; i < windowFrameCount; i++) {
+    const dst = windowOffsetSamples + i;
+    if (dst < 0 || dst >= outL.length) continue;
+    const trackTimeSec = windowStartSec + i / sampleRate;
+    const relSec = trackTimeSec - overdub.startSec;
+    if (relSec < 0 || relSec >= odDurSec) continue;
+
+    const srcPos = relSec * odSr;
+    const idx = Math.floor(srcPos);
+    if (idx < 0 || idx >= odPcm.left.length) continue;
+    const frac = srcPos - idx;
+    const next = Math.min(odPcm.left.length - 1, idx + 1);
+    const l = (odPcm.left[idx] ?? 0) * (1 - frac) + (odPcm.left[next] ?? 0) * frac;
+    const r = (odPcm.right[idx] ?? 0) * (1 - frac) + (odPcm.right[next] ?? 0) * frac;
+    const env = envelopeAtFrame ? envelopeAtFrame(i) : 1.0;
+    const g = overdub.gain * env;
+    if (rateRatio > 0) {
+      outL[dst] += l * g;
+      outR[dst] += r * g;
+    }
+  }
+}
+
 export interface BounceTransitionParams {
   trackAPath: string;
   trackBPath: string;
@@ -150,6 +217,8 @@ export interface BounceTransitionParams {
   durationBeats: number;
   points: GhostCurvePoint[];
   outFilePath: string;
+  overdubsA?: BounceOverdubSpec[];
+  overdubsB?: BounceOverdubSpec[];
 }
 
 /**
@@ -260,6 +329,43 @@ export function renderArrangeTransitionWav(params: BounceTransitionParams): {
     outR[i] = sampleR;
   }
 
+  // Mix any active non-muted overdub stems for Track A and Track B
+  for (const odA of params.overdubsA ?? []) {
+    mixOverdubStemIntoWindow(
+      outL,
+      outR,
+      sampleRate,
+      startSampleA / sampleRate,
+      0,
+      Math.min(segA.left.length, totalFrames),
+      odA,
+      (localFrame) => {
+        if (localFrame < leadFrames) return 1.0;
+        if (localFrame >= leadFrames + overlapFrames) return 0.0;
+        const t = (localFrame - leadFrames) / Math.max(1, overlapFrames - 1);
+        return sampleCurveAt(params.points, t).deckAFader;
+      },
+    );
+  }
+  for (const odB of params.overdubsB ?? []) {
+    mixOverdubStemIntoWindow(
+      outL,
+      outR,
+      sampleRate,
+      0,
+      leadFrames,
+      Math.max(0, totalFrames - leadFrames),
+      odB,
+      (localFrame) => {
+        if (localFrame < overlapFrames) {
+          const t = localFrame / Math.max(1, overlapFrames - 1);
+          return sampleCurveAt(params.points, t).deckBFader;
+        }
+        return 1.0;
+      },
+    );
+  }
+
   writeStereoWavFile(params.outFilePath, sampleRate, outL, outR);
   return {
     filePath: params.outFilePath,
@@ -268,8 +374,10 @@ export function renderArrangeTransitionWav(params: BounceTransitionParams): {
 }
 
 export interface PlaylistMixTrackSpec {
+  id?: string;
   filePath: string;
   bpm: number;
+  overdubs?: BounceOverdubSpec[];
 }
 
 /**
@@ -314,6 +422,7 @@ export function renderPlaylistAutoMixWav(params: {
     const maxPerTrack = Math.min(totalSamples, sampleRate * 60);
     return {
       bpm: t.bpm || 124,
+      overdubs: t.overdubs ?? [],
       pcm: decodeStereoWavSegment(t.filePath, 0, maxPerTrack),
     };
   });
@@ -370,6 +479,29 @@ export function renderPlaylistAutoMixWav(params: {
       const shapedR = ((inR - lpR) + lpR * lowGain) * gain;
       outL[dst] += shapedL;
       outR[dst] += shapedR;
+    }
+
+    for (const od of decodedSegments[idx].overdubs) {
+      mixOverdubStemIntoWindow(
+        outL,
+        outR,
+        sampleRate,
+        0,
+        startOffset,
+        len,
+        od,
+        (localFrame) => {
+          if (ovIn > 0 && localFrame < ovIn) {
+            return Math.sin((localFrame / Math.max(1, ovIn - 1)) * Math.PI * 0.5);
+          }
+          if (ovOut > 0 && localFrame >= len - ovOut) {
+            return Math.cos(
+              ((localFrame - (len - ovOut)) / Math.max(1, ovOut - 1)) * Math.PI * 0.5,
+            );
+          }
+          return 1.0;
+        },
+      );
     }
 
     cursor = startOffset + len;

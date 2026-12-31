@@ -199,13 +199,38 @@ export type EngineCommand =
   | { type: 'set_crossfader_hamster'; enabled: boolean }
   | { type: 'set_split_cue'; enabled: boolean; master_trim?: number; pfl_trim?: number; cue_master_mix?: number }
   | { type: 'set_master_level'; level: number; ceiling_dbtp?: number }
+  | { type: 'abort_automation'; tx_num_id: number }
+  | { type: 'set_overdub_params'; deck: DeckId; slot: number; gain: number; muted: boolean }
+  | { type: 'clear_overdub'; deck: DeckId; slot: number }
+  | { type: 'clear_all_overdubs'; deck: DeckId }
   | { type: 'panic_override' };
+
+export interface JsOverdubSlotInfo {
+  slot: number;
+  loaded: boolean;
+  label: string;
+  instrument: string;
+  start_sec: number;
+  duration_sec: number;
+  gain: number;
+  muted: boolean;
+  active_now: boolean;
+}
 
 export declare class OpenDjEngine {
   constructor(config?: JsEngineConfig);
   static enumerateAudioDevices(): JsAudioDeviceInfo[];
   listAudioDevices(): JsAudioDeviceInfo[];
   loadTrack(deckId: DeckId, filePath: string, shiftOverride?: boolean): Promise<JsLoadedTrack>;
+  loadDeckOverdub(
+    deckId: DeckId,
+    slot: number,
+    filePath: string,
+    startSec: number,
+    gain?: number,
+    label?: string,
+    instrument?: string
+  ): void;
   loadTrackDiscreteStems(
     deckId: DeckId,
     drumsPath: string,

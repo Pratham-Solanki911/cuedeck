@@ -15,6 +15,10 @@ import {
   McpAuditEntry,
   MixVibeId,
   OpenDjPreloadApi,
+  OverdubGenerateRequest,
+  OverdubGenerateResult,
+  OverdubProgressEvent,
+  OverdubRuntimeStatus,
   PersistedPreferences,
   RecordingResult,
   SetArchitectPlan,
@@ -69,6 +73,7 @@ const mcpAuditListeners = new Set<(entry: McpAuditEntry) => void>();
 const mcpUiCmdListeners = new Set<(cmd: Record<string, unknown>) => void>();
 const menuActionListeners = new Set<(action: string) => void>();
 const aiStepListeners = new Set<(step: AiAgentStep) => void>();
+const overdubProgressListeners = new Set<(ev: OverdubProgressEvent) => void>();
 
 function dbfsToLinearMeter(dbfs: number): number {
   if (!Number.isFinite(dbfs) || dbfs <= -72) return 0;
@@ -198,6 +203,14 @@ ipcRenderer.on('opendj:ai-step', (_event: IpcRendererEvent, step: AiAgentStep) =
   }
 });
 
+ipcRenderer.on('opendj:overdub-progress', (_event: IpcRendererEvent, ev: OverdubProgressEvent) => {
+  if (overdubProgressListeners.size > 0 && ev) {
+    for (const listener of overdubProgressListeners) {
+      listener(ev);
+    }
+  }
+});
+
 const api: OpenDjPreloadApi = {
   getEngineStatus: (): Promise<EngineHealthSnapshot> => ipcRenderer.invoke('opendj:get-status'),
   listTracks: (): Promise<TrackMetadata[]> => ipcRenderer.invoke('opendj:list-tracks'),
@@ -262,6 +275,20 @@ const api: OpenDjPreloadApi = {
     ipcRenderer.invoke('opendj:import-discrete-stems', trackId),
   runDemucsStems: (trackId: string) =>
     ipcRenderer.invoke('opendj:run-demucs-stems', trackId),
+  getOverdubStatus: (forceRefresh = false): Promise<OverdubRuntimeStatus> =>
+    ipcRenderer.invoke('opendj:overdub-status', forceRefresh),
+  installNeuralOverdub: () =>
+    ipcRenderer.invoke('opendj:overdub-install'),
+  generateOverdub: (req: OverdubGenerateRequest): Promise<OverdubGenerateResult> =>
+    ipcRenderer.invoke('opendj:overdub-generate', req),
+  cancelOverdub: (): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('opendj:overdub-cancel'),
+  onOverdubProgress: (listener: (ev: OverdubProgressEvent) => void): (() => void) => {
+    overdubProgressListeners.add(listener);
+    return () => {
+      overdubProgressListeners.delete(listener);
+    };
+  },
   getTelemetrySnapshot: (): Float64Array => cloneStandardFloat64Snapshot(),
   onTelemetrySync: (listener: (snapshot: Float64Array) => void): (() => void) => {
     syncListeners.add(listener);

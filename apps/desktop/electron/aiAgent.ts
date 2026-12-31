@@ -242,6 +242,51 @@ async function runBuiltInAcousticSolverAgent(
     return { ok: true, providerUsed: 'acoustic_solver', assistantText: abRes.text, steps };
   }
 
+  if (lower.includes('guitar') || lower.includes('drum') || lower.includes('overdub') || lower.includes('bandmate')) {
+    const deckId = lower.includes('deck b') ? 'B' : 'A';
+    const instrument =
+      lower.includes('guitar') && lower.includes('drum')
+        ? 'guitar_and_drums'
+        : lower.includes('drum') || lower.includes('beat')
+          ? 'drums'
+          : 'electric_guitar';
+    const style = lower.includes('clean')
+      ? 'clean_ambient'
+      : lower.includes('blues')
+        ? 'blues_crunch'
+        : lower.includes('rock')
+          ? 'rock_lead'
+          : 'match_singer';
+    const secMatch = /(\d+)\s*(?:s|sec)/i.exec(lower);
+    const startSec = lower.includes('chorus') || lower.includes('peak') ? 16 : 8;
+    const lenSec = secMatch ? Math.max(4, Math.min(32, parseInt(secMatch[1], 10))) : 16;
+
+    pushStep({
+      stepType: 'tool_call',
+      toolName: 'generate_ai_instrument_overdub',
+      summary: `Generating ${instrument.replace(/_/g, ' ')} overdub on Deck ${deckId} (${startSec}..${startSec + lenSec}s)`,
+    });
+    const odRes = await callMcpTool(router, 'generate_ai_instrument_overdub', {
+      deck_id: deckId,
+      start_sec: startSec,
+      end_sec: startSec + lenSec,
+      instrument,
+      style,
+      vram_mode: 'auto',
+      gain: 0.9,
+    });
+    pushStep({
+      stepType: 'tool_result',
+      toolName: 'generate_ai_instrument_overdub',
+      summary: summarizeToolResult('generate_ai_instrument_overdub', odRes.text),
+    });
+    const msg = odRes.isError
+      ? `Overdub failed: ${odRes.text}`
+      : `Layered ${instrument.replace(/_/g, ' ')} (${style.replace(/_/g, ' ')}) onto Deck ${deckId} from ${startSec}s to ${startSec + lenSec}s.`;
+    pushStep({ stepType: 'assistant_text', summary: msg });
+    return { ok: !odRes.isError, providerUsed: 'acoustic_solver', assistantText: msg, steps };
+  }
+
   if (lower.includes('architect') || lower.includes('full set') || lower.includes('crate mix')) {
     pushStep({ stepType: 'tool_call', toolName: 'list_library_tracks', summary: 'Reading full library catalog' });
     const lib = await callMcpTool(router, 'list_library_tracks', {});

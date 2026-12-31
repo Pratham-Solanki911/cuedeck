@@ -356,6 +356,19 @@ pub enum RtCommand {
     AbortAutomation {
         tx_num_id: u64,
     },
+    SetOverdubParams {
+        deck: DeckIndex,
+        slot: u8,
+        gain: f32,
+        muted: bool,
+    },
+    ClearOverdub {
+        deck: DeckIndex,
+        slot: u8,
+    },
+    ClearAllOverdubs {
+        deck: DeckIndex,
+    },
     PanicOverride,
     ClearManualOverride,
 }
@@ -405,6 +418,19 @@ pub enum RtEvent {
         new_master: DeckIndex,
     },
     PanicOverrideTriggered,
+}
+
+pub const MAX_OVERDUB_SLOTS: usize = 4;
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct OverdubSlotTelemetry {
+    pub slot: u8,
+    pub loaded: bool,
+    pub start_sec: f64,
+    pub duration_sec: f64,
+    pub gain: f32,
+    pub muted: bool,
+    pub active_now: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -461,6 +487,7 @@ pub struct DeckTelemetry {
     pub rms_dbfs: f32,
     pub integrated_lufs: f32,
     pub track_end_warning: TrackEndWarning,
+    pub overdubs: [OverdubSlotTelemetry; MAX_OVERDUB_SLOTS],
 }
 
 impl DeckTelemetry {
@@ -510,6 +537,44 @@ impl DeckTelemetry {
             rms_dbfs: -120.0,
             integrated_lufs: -70.0,
             track_end_warning: TrackEndWarning::None,
+            overdubs: [
+                OverdubSlotTelemetry {
+                    slot: 0,
+                    loaded: false,
+                    start_sec: 0.0,
+                    duration_sec: 0.0,
+                    gain: 1.0,
+                    muted: false,
+                    active_now: false,
+                },
+                OverdubSlotTelemetry {
+                    slot: 1,
+                    loaded: false,
+                    start_sec: 0.0,
+                    duration_sec: 0.0,
+                    gain: 1.0,
+                    muted: false,
+                    active_now: false,
+                },
+                OverdubSlotTelemetry {
+                    slot: 2,
+                    loaded: false,
+                    start_sec: 0.0,
+                    duration_sec: 0.0,
+                    gain: 1.0,
+                    muted: false,
+                    active_now: false,
+                },
+                OverdubSlotTelemetry {
+                    slot: 3,
+                    loaded: false,
+                    start_sec: 0.0,
+                    duration_sec: 0.0,
+                    gain: 1.0,
+                    muted: false,
+                    active_now: false,
+                },
+            ],
         }
     }
 }

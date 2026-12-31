@@ -75,5 +75,5 @@ ditto "$APP_SRC" "$TARGET_APP"
 xattr -cr "$TARGET_APP"
 codesign --verify --deep --strict "$TARGET_APP"
 
-echo "CueDeck installed to $TARGET_APP — launching now!"
+echo "CueDeck installed to $TARGET_APP. Launching now."
 open "$TARGET_APP"

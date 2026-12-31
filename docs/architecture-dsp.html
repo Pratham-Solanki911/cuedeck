@@ -47,7 +47,7 @@
           </svg>
           <div>
             <div class="brand-title">CueDeck</div>
-            <div class="brand-version">v0.3.1 Documentation</div>
+            <div class="brand-version">v0.4.0 Documentation</div>
           </div>
         </a>
 
@@ -64,6 +64,7 @@
             <a class="nav-sub-link" href="#lr4-stretch-echo">LR4, Stretch, Dub Echo</a>
             <a class="nav-sub-link" href="#bpm-limiter-fft">BPM, Limiter, and FFT</a>
             <a class="nav-sub-link" href="#acoustic-dna-carve">Acoustic DNA and Auto-Carve</a>
+            <a class="nav-sub-link" href="#bandmate-overdub-engine">AI Bandmate GPU Streaming</a>
           </div>
           <a class="nav-link" href="./contributing.html">Contributing</a>
         </nav>
@@ -80,8 +81,9 @@
           <h1>Systems and DSP Architecture</h1>
           <p class="lead">
             Internal engineering reference for the 4-thread wait-free audio runtime, telemetry memory
-            layout, WebGPU mipmap pipeline, bar-by-bar Acoustic DNA, Cross-Deck Auto-Carve, and
-            10-lane choreography DSP in CueDeck v0.3.1.
+            layout, WebGPU mipmap pipeline, bar-by-bar Acoustic DNA, Cross-Deck Auto-Carve,
+            10-lane choreography DSP, and AI Bandmate 4 GB / 6 GB GPU layer-streaming in CueDeck
+            v0.4.0.
           </p>
 
           <h2 id="four-thread-model">4-Thread Real-Time Architecture</h2>
@@ -309,6 +311,78 @@
             sample offsets with <code>0-sample</code> jitter on Thread 1.
           </p>
 
+          <h2 id="bandmate-overdub-engine">AI Bandmate Overdubs and GPU Layer-Streaming Engine</h2>
+          <p>
+            CueDeck offers two complementary engines for <code>+ Add Guitar / Drums</code> across any
+            8-bar or 16-bar track region: a zero-download TypeScript Karplus-Strong tube-amp
+            guitar and beat-locked drum generator (<code>instant_dsp</code>, under
+            <code>300 ms</code>, <code>0 MB</code> extra download, <code>MIT OR Apache-2.0</code>),
+            and an optional 4-stage neural pipeline (<code>overdub_worker.py</code>).
+          </p>
+
+          <h3>4-Stage Neural Pipeline (<code>overdub_worker.py</code>)</h3>
+          <ol>
+            <li>
+              <strong>Stage 1 (<code>HTDemucs</code> Singer-Tone &amp; Phrase Gap Extraction):</strong>
+              Isolates the vocal stem, detects musical key and scale via 12-bin Krumhansl-Schmuckler
+              chroma, estimates onset-flux BPM, computes vocal-band (<code>80 Hz</code> to
+              <code>8000 Hz</code>) spectral centroid and flatness to classify singer tone
+              (<code>soft_intimate</code>, <code>warm_melodic</code>, <code>intense_raspy</code>),
+              and extracts a <code>50 ms</code> vocal phrase-gap envelope.
+            </li>
+            <li>
+              <strong>Stage 2 &amp; 3 (<code>MusicGen-Melody</code> Conditioning &amp; 2 VRAM Modes):</strong>
+              <ul>
+                <li>
+                  <strong><code>6GB Fast FP16 Mode</code> (<code>fast_6gb</code>):</strong>
+                  Stage-swaps <code>T5</code>, the <code>48-layer Decoder</code>, and
+                  <code>EnCodec</code> so they never co-reside on GPU. Benchmarked on an
+                  <code>NVIDIA GeForce RTX 3050 6GB Laptop GPU</code> at
+                  <code>3,044.5 MB</code> (<code>3.04 GB</code>) peak VRAM (<code>39.2 s</code> for
+                  an <code>8.0 s</code> <code>48 kHz</code> stereo Electric Guitar stem).
+                </li>
+                <li>
+                  <strong><code>4GB Double-Buffered Layer-Streaming Mode</code> (<code>stream_4gb</code>):</strong>
+                  Pins all <code>48</code> decoder blocks in CPU RAM (<code>FP16</code>) and
+                  streams layers across two GPU staging slots using asynchronous CUDA Stream
+                  prefetching during layer <code>i</code> compute. Benchmarked on the same
+                  <code>RTX 3050 6GB</code> at <code>843.5 MB</code> (<code>0.84 GB</code>) total
+                  peak VRAM (<code>560.2 MB</code> decoder-loop peak, <code>109.4 s</code> for an
+                  <code>8.0 s</code> <code>48 kHz</code> stereo Drum stem), running on 4 GB and 2 GB
+                  VRAM budgets alongside Apple Silicon <code>MPS</code> (<code>mps_fp16</code>) and
+                  CPU fallbacks.
+                </li>
+              </ul>
+            </li>
+            <li>
+              <strong>Stage 4 (Surgical Stem Strip &amp; Vocal-Pocket Ducking):</strong>
+              Re-runs <code>HTDemucs</code> on generated audio (<code>other</code> plus
+              <code>110 Hz</code> 4th-order Butterworth HPF for Electric Guitar; <code>drums</code>
+              for Drum Beat) to strip generative ghost vocals and sub-bass mud, then ducks
+              <code>-3.0 dB</code> behind active singing and swells <code>+2.0 dB</code> in vocal
+              breathing gaps.
+            </li>
+          </ol>
+
+          <h3>Rust Sample-Locked Playback &amp; Weight Licensing</h3>
+          <ul>
+            <li>
+              <strong>Sample-Locked Engine (<code>crates/opendj-engine</code>):</strong> Pre-allocates
+              up to <code>4</code> region overdub slots per deck (<code>MAX_OVERDUB_SLOTS = 4</code>),
+              reads audio via sub-sample 4-point Cubic Hermite interpolation locked to
+              <code>playhead_sample</code>, applies a pre-allocated <code>-2.8 dB</code> at
+              <code>1850 Hz</code> Mid-channel vocal-pocket biquad cut on guitar stems, performs
+              <code>0</code> real-time heap allocations (verified across <code>100,000</code> RT
+              callbacks), and bakes active overdubs into <code>.wav</code> mixdown exports.
+            </li>
+            <li>
+              <strong>License Separation:</strong> CueDeck core and <code>Instant Local Synth</code>
+              remain <code>MIT OR Apache-2.0</code>. Optional neural weights are downloaded on demand
+              to local user app data and never bundled in installers (<code>HTDemucs</code> is
+              <code>MIT</code>; <code>facebook/musicgen-melody</code> weights are
+              <code>CC-BY-NC 4.0</code> non-commercial research weights).
+            </li>
+          </ul>
           <nav class="doc-pager" aria-label="Page Navigation">
             <a class="pager-link" href="./ai-mcp.html">
               <span class="pager-dir">Previous</span>

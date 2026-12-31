@@ -1,6 +1,6 @@
 # CueDeck Systems and DSP Architecture
 
-This document details the four-thread real-time architecture, lock-free telemetry layout, WebGPU waveform pipeline, bar-by-bar Acoustic DNA extraction, Cross-Deck Auto-Carve DSP, 10-lane piecewise choreography, and exact signal-processing equations implemented in CueDeck `v0.3.0` across `crates/opendj-dsp`, `crates/opendj-waveform`, `crates/opendj-engine`, `crates/opendj-napi`, and `apps/desktop`.
+This document details the four-thread real-time architecture, lock-free telemetry layout, WebGPU waveform pipeline, bar-by-bar Acoustic DNA extraction, Cross-Deck Auto-Carve DSP, 10-lane piecewise choreography, AI Bandmate 4 GB / 6 GB GPU layer-streaming engine, and exact signal-processing equations implemented in CueDeck `v0.4.0` across `crates/opendj-dsp`, `crates/opendj-waveform`, `crates/opendj-engine`, `crates/opendj-napi`, and `apps/desktop`.
 
 ---
 
@@ -153,3 +153,20 @@ Implemented in `crates/opendj-dsp/src/clash_carve.rs` for zero-allocation execut
 ### 4.9 10-Lane Piecewise `AutomationBlock` Choreography
 
 `crates/opendj-dsp/src/automation.rs` (`MAX_COMPILED_SEGMENTS = 64`) compiles multi-lane `ScheduledTransaction` curves into fixed-size `Copy` `AutomationBlock` payloads across `10` per-deck choreography lanes (`fader`, `eq_low_db`, `eq_mid_db`, `eq_high_db`, `filter`, `stem_drums`, `stem_bass`, `stem_vocals`, `stem_other`, `dub_echo_send`) plus `crossfader`, evaluating intra-buffer sample offsets with `0-sample` jitter on Thread 1.
+
+---
+
+## 5. AI Bandmate Overdubs and GPU Layer-Streaming (`overdub_worker.py`)
+
+CueDeck pairs a zero-download `< 300 ms` TypeScript Karplus-Strong tube-amp electric guitar and beat-locked drum synthesizer (`instant_dsp`, `0 MB` extra download, `MIT OR Apache-2.0`) with an optional 4-stage neural pipeline in `overdub_worker.py`:
+
+1. **Stage 1 (`HTDemucs` Singer-Tone & Phrase Gap Extraction):** Isolates the singer's vocal stem, detects musical key and scale (12-bin Krumhansl-Schmuckler chroma), onset-flux BPM, and vocal-band (`80 Hz` to `8000 Hz`) spectral centroid and flatness to classify singer tone (`soft_intimate`, `warm_melodic`, `intense_raspy`), and builds a `50 ms` vocal phrase-gap envelope.
+2. **Stage 2 & 3 (`MusicGen-Melody` Harmonic & Rhythmic Conditioning):**
+   - **`6GB Fast FP16 Mode` (`fast_6gb`):** Stage-swaps `T5`, `48-layer Decoder`, and `EnCodec` so they never co-reside on GPU. Benchmarked on an `NVIDIA GeForce RTX 3050 6GB Laptop GPU` at `3,044.5 MB` (`3.04 GB`) peak VRAM (`39.2 s` for an `8.0 s` `48 kHz` stereo Electric Guitar stem).
+   - **`4GB Double-Buffered Layer-Streaming Mode` (`stream_4gb`):** Pins all `48` decoder blocks in CPU RAM (`FP16`) and streams layers across two GPU staging slots with asynchronous CUDA Stream prefetching during layer `i` compute. Benchmarked on the same `RTX 3050 6GB` at `843.5 MB` (`0.84 GB`) total peak VRAM (`560.2 MB` decoder-loop peak, `109.4 s` for an `8.0 s` `48 kHz` stereo Drum stem), running on 4 GB and 2 GB VRAM budgets, with Apple Silicon `MPS` (`mps_fp16`) and CPU fallbacks.
+3. **Stage 4 (Surgical Stem Strip & Vocal-Pocket Ducking):** Re-runs `HTDemucs` on the generated audio (`other` plus `110 Hz` 4th-order Butterworth HPF for Electric Guitar; `drums` for Drum Beat) to strip generative ghost vocals and sub-bass mud, then ducks `-3.0 dB` behind active singing and swells `+2.0 dB` in vocal breathing gaps.
+
+### Rust Sample-Locked Playback (`crates/opendj-engine`) and Licensing
+
+- Supports up to `4` region overdub slots per deck (`MAX_OVERDUB_SLOTS = 4`), sub-sample 4-point Cubic Hermite interpolation locked to `playhead_sample`, a pre-allocated `-2.8 dB` at `1850 Hz` Mid-channel vocal-pocket biquad cut on guitar stems, `0` real-time heap allocations (verified across `100,000` RT callbacks), and full rendering into `.wav` mixdown exports.
+- Optional neural weights download on demand into local user app data (`HTDemucs` is `MIT`; `facebook/musicgen-melody` weights are `CC-BY-NC 4.0` non-commercial research weights) and are never bundled inside CueDeck installers.

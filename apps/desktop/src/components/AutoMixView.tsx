@@ -16,6 +16,11 @@ import {
   PlusGlyph,
   VolumeGlyph,
 } from './Icons';
+import {
+  ActiveOverdubRibbons,
+  OverdubBandmateTray,
+  OverdubRegionRange,
+} from './OverdubBandmateTray';
 
 interface AutoMixViewProps {
   isActive?: boolean;
@@ -174,6 +179,11 @@ const AutoMixViewInner: React.FC<AutoMixViewProps> = ({
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [overdubTrayOpen, setOverdubTrayOpen] = useState(false);
+  const [overdubRegion, setOverdubRegion] = useState<OverdubRegionRange>({
+    startSec: 8,
+    endSec: 24,
+  });
 
   const am = state.autoMix;
   const trackMap = useMemo(() => new Map(tracks.map((t) => [t.id, t])), [tracks]);
@@ -392,11 +402,11 @@ const AutoMixViewInner: React.FC<AutoMixViewProps> = ({
             <div className="automix-card-topline">
               <div className="hud-left">
                 <span
-                  className={`hw-pill ${
+                  className={`hw-pill automix-status-pill ${
                     isTransitioning
-                      ? 'is-ghost-active'
+                      ? 'is-ghost-soft'
                       : isPlaying
-                        ? 'is-play-active'
+                        ? 'is-play-soft'
                         : ''
                   }`}
                 >
@@ -408,14 +418,36 @@ const AutoMixViewInner: React.FC<AutoMixViewProps> = ({
                 </span>
                 {currentTrack && (
                   <span
-                    className="hw-pill telemetry-num"
+                    className="hw-pill automix-status-pill telemetry-num"
                     title={`Key ${currentTrack.camelotKey}`}
                   >
                     {Math.round(getDeckEffectiveBpm(activeDeck))} BPM
                   </span>
                 )}
               </div>
-              <span className="hw-pill is-play-active">Vocal Guard ON</span>
+              <div className="hud-right">
+                <button
+                  type="button"
+                  className={`hw-btn ${overdubTrayOpen || activeDeck.overdubs.length > 0 ? 'is-ghost-active' : ''}`}
+                  aria-expanded={overdubTrayOpen}
+                  aria-label="Toggle AI Guitar and Drums Overdub Tray"
+                  onClick={() => {
+                    if (!overdubTrayOpen && currentTrack) {
+                      const s = Math.max(0, Math.min(durSec - 8, Math.round(posSec)));
+                      setOverdubRegion({ startSec: s, endSec: Math.min(durSec, s + 16) });
+                    }
+                    setOverdubTrayOpen((v) => !v);
+                  }}
+                >
+                  <PlusGlyph size={11} />
+                  <span>
+                    {activeDeck.overdubs.length > 0
+                      ? `Guitar / Drums (${activeDeck.overdubs.length})`
+                      : 'Add Guitar / Drums'}
+                  </span>
+                </button>
+                <span className="hw-pill automix-status-pill is-play-soft">Vocal Guard ON</span>
+              </div>
             </div>
 
             <div className="automix-track-headline">
@@ -451,6 +483,38 @@ const AutoMixViewInner: React.FC<AutoMixViewProps> = ({
                 style={{ width: `${mixZonePct}%` }}
                 aria-hidden="true"
               />
+              {overdubTrayOpen && (
+                <div
+                  className="overdub-region-band"
+                  style={{
+                    left: `${Math.max(0, Math.min(100, (overdubRegion.startSec / Math.max(1, durSec)) * 100))}%`,
+                    width: `${Math.max(2, Math.min(100, ((overdubRegion.endSec - overdubRegion.startSec) / Math.max(1, durSec)) * 100))}%`,
+                  }}
+                  aria-hidden="true"
+                />
+              )}
+              {activeDeck.overdubs.map((od) => {
+                const leftPct = Math.max(0, Math.min(98, (od.startSec / Math.max(1, durSec)) * 100));
+                const widthPct = Math.max(
+                  2.5,
+                  Math.min(100 - leftPct, (od.durationSec / Math.max(1, durSec)) * 100),
+                );
+                const instrClass =
+                  od.instrument === 'drums'
+                    ? 'is-drums'
+                    : od.instrument === 'guitar_and_drums'
+                      ? 'is-band'
+                      : 'is-guitar';
+                return (
+                  <div
+                    key={`marker-${od.slot}`}
+                    className={`overdub-wave-marker ${instrClass} ${od.muted ? 'is-muted' : ''}`}
+                    style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                    title={`${od.label} (${formatClock(od.startSec)}–${formatClock(od.startSec + od.durationSec)})`}
+                    aria-hidden="true"
+                  />
+                );
+              })}
               <svg
                 width="100%"
                 height="56"
@@ -499,6 +563,22 @@ const AutoMixViewInner: React.FC<AutoMixViewProps> = ({
                 </div>
               )}
             </div>
+
+            <OverdubBandmateTray
+              open={overdubTrayOpen}
+              deckId={am.activeDeck}
+              state={state}
+              store={store}
+              region={overdubRegion}
+              onRegionChange={setOverdubRegion}
+              onClose={() => setOverdubTrayOpen(false)}
+            />
+
+            <ActiveOverdubRibbons
+              deckId={am.activeDeck}
+              overdubs={activeDeck.overdubs}
+              store={store}
+            />
           </div>
 
           {/* Right: Up Next Card with Mood Tile + Mini Preview Waveform */}
@@ -507,7 +587,7 @@ const AutoMixViewInner: React.FC<AutoMixViewProps> = ({
               <span className="rotary-label">UP NEXT</span>
               {currentTrack && nextTrack && (
                 <span
-                  className="hw-pill is-play-active"
+                  className="hw-pill automix-status-pill is-play-soft"
                   title={`${currentTrack.camelotKey} -> ${nextTrack.camelotKey}`}
                 >
                   {getConsumerKeyRelation(currentTrack.camelotKey, nextTrack.camelotKey)}
@@ -717,12 +797,14 @@ const AutoMixViewInner: React.FC<AutoMixViewProps> = ({
                       <div className="automix-row-title-line">
                         <span className="automix-row-title">{track.title}</span>
                         {isCurrent && (
-                          <span className="hw-pill is-play-active">
+                          <span className="hw-pill automix-status-pill is-play-soft">
                             {isPlaying ? 'Playing' : 'Loaded'}
                           </span>
                         )}
                         {isNextTarget && (
-                          <span className="hw-pill is-ghost-active">Mixing In</span>
+                          <span className="hw-pill automix-status-pill is-ghost-soft">
+                            Mixing In
+                          </span>
                         )}
                       </div>
                       <span className="automix-row-artist">{track.artist}</span>

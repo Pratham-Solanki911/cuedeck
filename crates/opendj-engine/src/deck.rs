@@ -6,15 +6,15 @@ use opendj_dsp::automation::DeckIndex;
 use opendj_dsp::crossfader::CrossfaderSide;
 use opendj_dsp::declick::{ms_to_frames, DeclickCrossfader, LinearRamp, MAX_DECLICK_FRAMES};
 use opendj_dsp::dub_echo::DubEchoDelay;
-use opendj_dsp::eq_lr4::{BipolarChannelFilter, Lr4IsolatorEq};
+use opendj_dsp::eq_lr4::{BiquadStereoF64, BipolarChannelFilter, Lr4IsolatorEq};
 use opendj_dsp::stems_rt::RtStemIsolator;
 use opendj_dsp::stretch::{sample_cubic_hermite_stereo, DeckTimePitchProcessor};
 
 use crate::commands::{
-    DeckTelemetry, EqBand, QuantizeMode, SavedLoopSlot, StemKind, SyncMode, TrackEndWarning,
-    TransportState,
+    DeckTelemetry, EqBand, OverdubSlotTelemetry, QuantizeMode, SavedLoopSlot, StemKind,
+    SyncMode, TrackEndWarning, TransportState, MAX_OVERDUB_SLOTS,
 };
-use crate::track::{DecodedTrack, RetiredAsset};
+use crate::track::{DecodedTrack, LoadedOverdubAsset, RetiredAsset};
 
 pub const MAX_RT_BLOCK_FRAMES: usize = 2048;
 pub const SOFT_TAKEOVER_THRESHOLD: f32 = 0.0015; // 0.15%
@@ -87,6 +87,41 @@ struct DeckAudioScratch {
     tail_buf: Box<[[f32; 2]]>,
     stem_block: [Box<[[f32; 2]]>; 4],
     stem_sub: [Box<[[f32; 2]]>; 4],
+    overdub_ph_buf: Box<[f64]>,
+    overdub_mix_buf: Box<[[f32; 2]]>,
+}
+
+pub struct OverdubRegionSlot {
+    pub frames: Option<Arc<Vec<[f32; 2]>>>,
+    pub start_sample: u64,
+    pub gain: f32,
+    pub muted: bool,
+    pub vocal_pocket_carve: bool,
+    pub pocket_mid_biquad: BiquadStereoF64,
+    was_active: bool,
+}
+
+impl OverdubRegionSlot {
+    pub fn new(sample_rate: f32) -> Self {
+        let mut pocket_mid_biquad = BiquadStereoF64::identity();
+        pocket_mid_biquad.set_peaking_eq(1850.0, 0.9, -2.8, sample_rate as f64);
+        Self {
+            frames: None,
+            start_sample: 0,
+            gain: 1.0,
+            muted: false,
+            vocal_pocket_carve: false,
+            pocket_mid_biquad,
+            was_active: false,
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        self.pocket_mid_biquad
+            .set_peaking_eq(1850.0, 0.9, -2.8, sample_rate as f64);
+        self.pocket_mid_biquad.reset_state();
+        self.was_active = false;
+    }
 }
 
 /// Pre-allocated Hard-RT CDJ & Turntablist Deck (`A, B, C, D`).
@@ -162,6 +197,7 @@ pub struct RtDeck {
     // Jump de-clicker & Pre-allocated buffers
     jump_declick: DeclickCrossfader,
     stem_declick: [DeclickCrossfader; 4],
+    pub overdub_slots: [OverdubRegionSlot; MAX_OVERDUB_SLOTS],
     scratch: DeckAudioScratch,
     last_rendered_frame: [f32; 2],
     last_instant_rate: f64,
@@ -252,6 +288,7 @@ impl RtDeck {
                 DeclickCrossfader::new(),
                 DeclickCrossfader::new(),
             ],
+            overdub_slots: std::array::from_fn(|_| OverdubRegionSlot::new(sr)),
             scratch: DeckAudioScratch {
                 block_buf: vec![[0.0; 2]; MAX_RT_BLOCK_FRAMES].into_boxed_slice(),
                 sub_buf: vec![[0.0; 2]; MAX_RT_BLOCK_FRAMES].into_boxed_slice(),
@@ -262,6 +299,8 @@ impl RtDeck {
                 stem_sub: std::array::from_fn(|_| {
                     vec![[0.0; 2]; MAX_RT_BLOCK_FRAMES].into_boxed_slice()
                 }),
+                overdub_ph_buf: vec![0.0; MAX_RT_BLOCK_FRAMES].into_boxed_slice(),
+                overdub_mix_buf: vec![[0.0; 2]; MAX_RT_BLOCK_FRAMES].into_boxed_slice(),
             },
             last_rendered_frame: [0.0, 0.0],
             last_instant_rate: 0.0,
@@ -290,6 +329,9 @@ impl RtDeck {
         self.filter.set_norm(flt_norm);
         self.stem_isolator = RtStemIsolator::new(sr);
         self.dub_echo = DubEchoDelay::new(sr);
+        for ov in &mut self.overdub_slots {
+            ov.set_sample_rate(sr);
+        }
     }
 
     #[inline]
@@ -492,7 +534,51 @@ impl RtDeck {
             g.snap(1.0);
         }
         self.fx_dub_echo_send.snap(0.0);
+        self.clear_all_overdubs(retire_tx);
         true
+    }
+
+    pub fn try_load_overdub(
+        &mut self,
+        asset: LoadedOverdubAsset,
+        retire_tx: &mut rtrb::Producer<RetiredAsset>,
+    ) {
+        let s = asset.slot.min(MAX_OVERDUB_SLOTS - 1);
+        if let Some(old) = self.overdub_slots[s].frames.take() {
+            let _ = retire_tx.push(RetiredAsset::Overdub(old));
+        }
+        self.overdub_slots[s].frames = Some(asset.frames);
+        self.overdub_slots[s].start_sample = asset.start_sample;
+        self.overdub_slots[s].gain = asset.gain.clamp(0.0, 2.0);
+        self.overdub_slots[s].muted = false;
+        self.overdub_slots[s].vocal_pocket_carve = asset.vocal_pocket_carve;
+        self.overdub_slots[s].pocket_mid_biquad.reset_state();
+        self.overdub_slots[s].was_active = false;
+    }
+
+    pub fn set_overdub_params(&mut self, slot: usize, gain: f32, muted: bool) {
+        let s = slot.min(MAX_OVERDUB_SLOTS - 1);
+        self.overdub_slots[s].gain = gain.clamp(0.0, 2.0);
+        self.overdub_slots[s].muted = muted;
+    }
+
+    pub fn clear_overdub(&mut self, slot: usize, retire_tx: &mut rtrb::Producer<RetiredAsset>) {
+        let s = slot.min(MAX_OVERDUB_SLOTS - 1);
+        if let Some(old) = self.overdub_slots[s].frames.take() {
+            let _ = retire_tx.push(RetiredAsset::Overdub(old));
+        }
+        self.overdub_slots[s].start_sample = 0;
+        self.overdub_slots[s].gain = 1.0;
+        self.overdub_slots[s].muted = false;
+        self.overdub_slots[s].vocal_pocket_carve = false;
+        self.overdub_slots[s].pocket_mid_biquad.reset_state();
+        self.overdub_slots[s].was_active = false;
+    }
+
+    pub fn clear_all_overdubs(&mut self, retire_tx: &mut rtrb::Producer<RetiredAsset>) {
+        for s in 0..MAX_OVERDUB_SLOTS {
+            self.clear_overdub(s, retire_tx);
+        }
     }
 
     /// Sample-Exact Instant Doubles (`0-sample` phase delta inside the same callback tick!).
@@ -1083,6 +1169,11 @@ impl RtDeck {
                         let frames_until_wrap =
                             ((dist_to_out / instant_rate).ceil() as usize).max(1);
                         let chunk = rem.min(frames_until_wrap);
+                        let sub_start_ph = self.playhead_pos;
+                        for k in 0..chunk {
+                            self.scratch.overdub_ph_buf[produced + k] =
+                                sub_start_ph + (k as f64) * instant_rate;
+                        }
                         if let Some(stems) = &track_arc.discrete_stems {
                             let mut next_ph = self.playhead_pos;
                             for s in 0..4 {
@@ -1124,6 +1215,11 @@ impl RtDeck {
                 }
             }
 
+            let rem_start_ph = self.playhead_pos;
+            for k in 0..rem {
+                self.scratch.overdub_ph_buf[produced + k] =
+                    rem_start_ph + (k as f64) * instant_rate;
+            }
             if let Some(stems) = &track_arc.discrete_stems {
                 let mut next_ph = self.playhead_pos;
                 for s in 0..4 {
@@ -1173,7 +1269,52 @@ impl RtDeck {
             self.playhead_pos = 0.0;
         }
 
-        // Apply Discrete Stems OR Real 4-Stem Isolator + AutoGain + Trim + LR4 Isolator + Bipolar Filter + Fader + Dub Echo
+        // Render sub-sample phase-locked overdub stems (0 heap allocs; vocal-pocket carve on guitars)
+        for slot_item in &mut self.scratch.overdub_mix_buf[..n] {
+            *slot_item = [0.0, 0.0];
+        }
+        if instant_rate.abs() > 1e-9 {
+            for ov in &mut self.overdub_slots {
+                if ov.muted {
+                    ov.was_active = false;
+                    continue;
+                }
+                let Some(ref ov_frames) = ov.frames else {
+                    ov.was_active = false;
+                    continue;
+                };
+                if ov_frames.len() < 2 {
+                    ov.was_active = false;
+                    continue;
+                }
+                let max_rel = (ov_frames.len() as f64) - 1.0;
+                let start_s = ov.start_sample as f64;
+                let gain = ov.gain;
+                let carve = ov.vocal_pocket_carve;
+                for i in 0..n {
+                    let rel = self.scratch.overdub_ph_buf[i] - start_s;
+                    if rel >= 0.0 && rel < max_rel {
+                        if !ov.was_active {
+                            ov.pocket_mid_biquad.reset_state();
+                            ov.was_active = true;
+                        }
+                        let mut s_frame = sample_cubic_hermite_stereo(ov_frames, rel);
+                        if carve {
+                            let mid = 0.5 * ((s_frame[0] as f64) + (s_frame[1] as f64));
+                            let side = 0.5 * ((s_frame[0] as f64) - (s_frame[1] as f64));
+                            let mid_carved = ov.pocket_mid_biquad.process_stereo([mid, 0.0])[0];
+                            s_frame = [(mid_carved + side) as f32, (mid_carved - side) as f32];
+                        }
+                        self.scratch.overdub_mix_buf[i][0] += s_frame[0] * gain;
+                        self.scratch.overdub_mix_buf[i][1] += s_frame[1] * gain;
+                    } else {
+                        ov.was_active = false;
+                    }
+                }
+            }
+        }
+
+        // Apply Discrete Stems OR Real 4-Stem Isolator + AutoGain + Overdubs + Trim + LR4 Isolator + Bipolar Filter + Fader + Dub Echo
         let eff_bpm = self.effective_bpm();
         let mut peak = 0.0_f32;
         let mut sq_sum = 0.0_f64;
@@ -1199,7 +1340,8 @@ impl RtDeck {
                 self.stem_isolator
                     .process_frame(raw, [g_drums, g_bass, g_vocals, g_other])
             };
-            let pre_eq = [stem_mix[0] * trim_lin, stem_mix[1] * trim_lin];
+            let ov = self.scratch.overdub_mix_buf[i];
+            let pre_eq = [stem_mix[0] * trim_lin + ov[0], stem_mix[1] * trim_lin + ov[1]];
             let post_eq = self.eq.process_frame(pre_eq);
             let post_flt = self.filter.process_frame(post_eq);
 
@@ -1282,6 +1424,36 @@ impl RtDeck {
 
         let (eq_low_db, eq_mid_db, eq_high_db) = self.eq.gains_db();
         let audible = self.audible_weight(xf_side_weight);
+        let sr_f64 = (self.sample_rate as f64).max(8000.0);
+        let deck_moving = self.last_instant_rate.abs() > 1e-9
+            || matches!(
+                self.transport,
+                TransportState::PlayingLatched
+                    | TransportState::CuePreviewHold
+                    | TransportState::StutterHold
+            );
+        let overdubs: [OverdubSlotTelemetry; MAX_OVERDUB_SLOTS] = std::array::from_fn(|s| {
+            let slot = &self.overdub_slots[s];
+            let (ov_loaded, dur_sec, in_region) = match &slot.frames {
+                Some(frames) => {
+                    let len = frames.len() as f64;
+                    let start_s = slot.start_sample as f64;
+                    let active_reg = self.playhead_pos >= start_s
+                        && self.playhead_pos < start_s + (len - 1.0).max(0.0);
+                    (true, len / sr_f64, active_reg)
+                }
+                None => (false, 0.0, false),
+            };
+            OverdubSlotTelemetry {
+                slot: s as u8,
+                loaded: ov_loaded,
+                start_sec: (slot.start_sample as f64) / sr_f64,
+                duration_sec: dur_sec,
+                gain: slot.gain,
+                muted: slot.muted,
+                active_now: ov_loaded && !slot.muted && deck_moving && in_region,
+            }
+        });
 
         DeckTelemetry {
             deck: self.id,
@@ -1332,6 +1504,7 @@ impl RtDeck {
             rms_dbfs: self.last_rms_dbfs,
             integrated_lufs,
             track_end_warning,
+            overdubs,
         }
     }
 }

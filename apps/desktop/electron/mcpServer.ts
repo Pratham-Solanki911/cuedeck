@@ -8,6 +8,11 @@ import {
   GhostStageRequest,
   McpAuditEntry,
   McpCapabilityConfig,
+  OverdubGenerateRequest,
+  OverdubGenerateResult,
+  OverdubInstrument,
+  OverdubStyle,
+  OverdubVramMode,
   SetArchitectPlan,
   TrackMetadata,
   TransitionAnalysisResult,
@@ -54,6 +59,8 @@ export interface McpRuntimeContext {
   stageGhostTransition: (req: GhostStageRequest) => Promise<{ txId: string; status: string; anchorBar: number }>;
   approveStagedTransition: (txId?: string) => Promise<{ ok: boolean; error?: string }>;
   abortTransition: (txId?: string) => Promise<{ ok: boolean }>;
+  generateOverdub?: (req: OverdubGenerateRequest) => Promise<OverdubGenerateResult>;
+  clearOverdub?: (deckId: DeckId, slot?: number) => { ok: boolean };
   onAuditEntry?: (entry: McpAuditEntry) => void;
 }
 
@@ -239,6 +246,38 @@ export const MCP_TOOLS_LIST = [
       properties: {
         deck: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
         semitones: { type: 'number', minimum: -12, maximum: 12 },
+      },
+    },
+  },
+  {
+    name: 'generate_ai_instrument_overdub',
+    description: 'Generate and layer a vocal-tone-matched electric guitar or drum stem overdub onto a region [start_sec..end_sec] of a deck.',
+    inputSchema: {
+      type: 'object',
+      required: ['deck_id', 'start_sec', 'end_sec', 'instrument'],
+      properties: {
+        deck_id: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
+        start_sec: { type: 'number', minimum: 0 },
+        end_sec: { type: 'number', minimum: 1 },
+        instrument: { type: 'string', enum: ['electric_guitar', 'drums', 'guitar_and_drums'] },
+        style: {
+          type: 'string',
+          enum: ['match_singer', 'clean_ambient', 'blues_crunch', 'rock_lead', 'tight_groove'],
+        },
+        vram_mode: { type: 'string', enum: ['auto', 'fast_6gb', 'stream_4gb', 'instant_dsp'] },
+        gain: { type: 'number', minimum: 0, maximum: 1.5 },
+      },
+    },
+  },
+  {
+    name: 'clear_deck_overdub',
+    description: 'Remove a specific overdub slot (0..3) or all overdubs from a deck.',
+    inputSchema: {
+      type: 'object',
+      required: ['deck_id'],
+      properties: {
+        deck_id: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
+        slot: { type: 'number', minimum: 0, maximum: 3 },
       },
     },
   },
@@ -853,6 +892,79 @@ export class McpJsonRpcRouter {
             result: {
               isError: !ksRes.ok,
               content: [{ type: 'text', text: ksRes.ok ? `Set Deck ${deck} key-shift to ${semitonesRes.value} semitones.` : ksRes.error ?? 'Failed' }],
+            },
+          };
+        }
+
+        case 'generate_ai_instrument_overdub': {
+          const deckId = normalizeDeckArg(args.deck_id ?? args.deck);
+          if (!deckId) {
+            return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid deck_id' } };
+          }
+          const startSec = Math.max(0, Number(args.start_sec ?? 0));
+          const endSec = Math.max(startSec + 4, Number(args.end_sec ?? startSec + 16));
+          const instrument = (['electric_guitar', 'drums', 'guitar_and_drums'].includes(
+            String(args.instrument ?? ''),
+          )
+            ? String(args.instrument)
+            : 'electric_guitar') as OverdubInstrument;
+          const style = (['match_singer', 'clean_ambient', 'blues_crunch', 'rock_lead', 'tight_groove'].includes(
+            String(args.style ?? ''),
+          )
+            ? String(args.style)
+            : 'match_singer') as OverdubStyle;
+          const vramMode = (['auto', 'fast_6gb', 'stream_4gb', 'instant_dsp'].includes(
+            String(args.vram_mode ?? ''),
+          )
+            ? String(args.vram_mode)
+            : 'auto') as OverdubVramMode;
+          const gain = clampRange(Number(args.gain ?? 0.9), 0, 1.5).value;
+
+          const res = (await this.ctx.generateOverdub?.({
+            deckId,
+            startSec,
+            endSec,
+            instrument,
+            style,
+            vramMode,
+            gain,
+          })) ?? { ok: false, error: 'Overdub runtime unavailable in standalone mode' };
+
+          this.emitAudit(
+            toolName,
+            `deck=${deckId} ${instrument} ${startSec.toFixed(1)}..${endSec.toFixed(1)}s`,
+            res.ok ? 'OK' : 'DENIED_CAPABILITY',
+            t0,
+          );
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              isError: !res.ok,
+              content: [{ type: 'text', text: JSON.stringify(res) }],
+            },
+          };
+        }
+
+        case 'clear_deck_overdub': {
+          const deckId = normalizeDeckArg(args.deck_id ?? args.deck);
+          if (!deckId) {
+            return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid deck_id' } };
+          }
+          const slot = args.slot !== undefined ? Math.max(0, Math.min(3, Math.trunc(Number(args.slot)))) : undefined;
+          const res = this.ctx.clearOverdub?.(deckId, slot) ?? { ok: true };
+          this.emitAudit(
+            toolName,
+            `deck=${deckId} slot=${slot !== undefined ? slot : 'all'}`,
+            res.ok ? 'OK' : 'DENIED_CAPABILITY',
+            t0,
+          );
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              isError: !res.ok,
+              content: [{ type: 'text', text: `Cleared overdub ${slot !== undefined ? `slot ${slot}` : 'slots'} on Deck ${deckId}.` }],
             },
           };
         }
