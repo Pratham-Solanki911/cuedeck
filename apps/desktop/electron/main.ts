@@ -18,6 +18,13 @@ import {
   saveEncryptedApiKey,
   testAiProviderConnection,
 } from './aiAgent';
+import {
+  cancelActiveOverdub,
+  generateOverdubStem,
+  getOverdubRuntimeStatus,
+  installNeuralOverdubRuntime,
+  overdubRegistry,
+} from './overdubManager';
 import { installMcpClientConfig, listExternalMcpClients } from './mcpInstaller';
 import {
   analyzeTransitionCompatibility,
@@ -43,6 +50,10 @@ import {
   MipmapLevelSamples,
   MixVibeId,
   NativeBackendMode,
+  OverdubGenerateRequest,
+  OverdubGenerateResult,
+  OverdubProgressEvent,
+  OverdubSlotTelemetry,
   PersistedPreferences,
   RecordingResult,
   SetArchitectPlan,
@@ -155,6 +166,15 @@ interface JsCustomLaneEnvelope {
 interface NativeOpenDjEngine {
   listAudioDevices(): JsAudioDeviceInfo[];
   loadTrack(deckId: string, filePath: string, shiftOverride?: boolean): Promise<JsLoadedTrack>;
+  loadDeckOverdub?: (
+    deckId: string,
+    slot: number,
+    filePath: string,
+    startSec: number,
+    gain?: number,
+    label?: string,
+    instrument?: string,
+  ) => void;
   loadTrackDiscreteStems?: (
     deckId: string,
     drumsPath: string,
@@ -894,6 +914,37 @@ function pollNativeTelemetry(): {
       onAirLockMask |= 1 << d;
     }
 
+    const rawSnapOverdubs = Array.isArray(snapDeck.overdubs)
+      ? (snapDeck.overdubs as Array<Record<string, unknown>>)
+      : null;
+    const playheadSec = playheadSample / Math.max(8000, sampleRateHz || 48000);
+    const regOverdubs = overdubRegistry.listDeck(deckId, playheadSec);
+    const mergedOverdubs: OverdubSlotTelemetry[] = rawSnapOverdubs
+      ? rawSnapOverdubs
+          .filter((o) => Boolean(o.loaded))
+          .map((o) => {
+            const slotNum = Number(o.slot ?? 0);
+            const reg = regOverdubs.find((r) => r.slot === slotNum);
+            return {
+              slot: slotNum,
+              loaded: true,
+              label: String(o.label || reg?.label || 'AI Overdub'),
+              instrument: String(o.instrument || reg?.instrument || 'electric_guitar'),
+              startSec: Number(o.start_sec ?? reg?.startSec ?? 0),
+              durationSec: Number(o.duration_sec ?? reg?.durationSec ?? 0),
+              gain: Number(o.gain ?? reg?.gain ?? 0.9),
+              muted: Boolean(o.muted ?? reg?.muted ?? false),
+              activeNow: Boolean(o.active_now ?? false),
+              engineUsed: reg?.engineUsed,
+              singerTone: reg?.singerTone,
+              detectedKey: reg?.detectedKey,
+              peakVramMb: reg?.peakVramMb,
+              filePath: reg?.filePath,
+              trackId: reg?.trackId,
+            };
+          })
+      : regOverdubs;
+
     decks[deckId] = {
       deckId,
       loaded,
@@ -921,6 +972,7 @@ function pollNativeTelemetry(): {
       peakDbfs,
       rmsDbfs,
       integratedLufs: Number(snapDeck.integrated_lufs ?? -70),
+      overdubs: mergedOverdubs,
     };
 
     const dstBase = DECK_INDEX[deckId] * DECK_STRIDE;
@@ -1122,6 +1174,27 @@ function normalizeIncomingCommand(
       bass_duck_db: bCut,
     };
   }
+  if (cmd.type === 'set_overdub_params') {
+    const dk = fromRustDeck(cmd.deck);
+    if (dk) {
+      overdubRegistry.updateParams(
+        dk,
+        Number(cmd.slot ?? 0),
+        Number(cmd.gain ?? 0.9),
+        Boolean(cmd.muted),
+      );
+    }
+  } else if (cmd.type === 'clear_overdub') {
+    const dk = fromRustDeck(cmd.deck);
+    if (dk) {
+      overdubRegistry.clearSlot(dk, Number(cmd.slot ?? 0));
+    }
+  } else if (cmd.type === 'clear_all_overdubs') {
+    const dk = fromRustDeck(cmd.deck);
+    if (dk) {
+      overdubRegistry.clearDeck(dk);
+    }
+  }
   return cmd;
 }
 
@@ -1264,7 +1337,17 @@ function registerIpcHandlers(): void {
           return { ok: false, error: 'Export cancelled' };
         }
         const rendered = renderPlaylistAutoMixWav({
-          tracks: selected.map((t) => ({ filePath: t.filePath, bpm: t.bpm })),
+          tracks: selected.map((t) => ({
+            id: t.id,
+            filePath: t.filePath,
+            bpm: t.bpm,
+            overdubs: overdubRegistry.listForTrack(t.id).map((od) => ({
+              filePath: od.filePath ?? '',
+              startSec: od.startSec,
+              gain: od.gain,
+              muted: od.muted,
+            })),
+          })),
           vibe: req.vibe ?? 'smooth_blend',
           outFilePath: saveRes.filePath,
         });
@@ -1384,6 +1467,18 @@ function registerIpcHandlers(): void {
           durationBeats: Math.max(4, req.durationBeats || 64),
           points: req.points ?? [],
           outFilePath: saveRes.filePath,
+          overdubsA: overdubRegistry.listForTrack(trackA.id).map((od) => ({
+            filePath: od.filePath ?? '',
+            startSec: od.startSec,
+            gain: od.gain,
+            muted: od.muted,
+          })),
+          overdubsB: overdubRegistry.listForTrack(trackB.id).map((od) => ({
+            filePath: od.filePath ?? '',
+            startSec: od.startSec,
+            gain: od.gain,
+            muted: od.muted,
+          })),
         });
         return { ok: true, filePath: rendered.filePath, durationSec: rendered.durationSec };
       } catch (err) {
@@ -1410,6 +1505,7 @@ function registerIpcHandlers(): void {
     if (!baseTrack) {
       throw new Error(`Track not found: ${trackId}`);
     }
+    overdubRegistry.clearDeck(deckId);
 
     if (nativeEngine) {
       const loaded = await nativeEngine.loadTrack(
@@ -1839,6 +1935,95 @@ function registerIpcHandlers(): void {
     return fallback;
   }
 
+  async function generateAndLoadOverdubInternal(
+    req: OverdubGenerateRequest,
+  ): Promise<OverdubGenerateResult> {
+    const deckId = req.deckId ?? 'A';
+    const track =
+      (req.trackId ? fallbackEngine.getTrackById(req.trackId) : null) ??
+      resolveDeckTrack(deckId);
+    if (!track) {
+      return { ok: false, error: `No track loaded on Deck ${deckId}` };
+    }
+
+    const emitProgress = (ev: OverdubProgressEvent) => {
+      if (activeWindow && !activeWindow.isDestroyed() && !activeWindow.webContents.isDestroyed()) {
+        activeWindow.webContents.send('opendj:overdub-progress', ev);
+      }
+    };
+
+    const res = await generateOverdubStem({
+      req,
+      track,
+      onProgress: emitProgress,
+    });
+    if (!res.ok || !res.filePath) {
+      return res;
+    }
+
+    const slot = overdubRegistry.pickFreeSlot(deckId, req.slot);
+    const gain = Math.max(0, Math.min(1.5, Number(req.gain ?? 0.9)));
+    const startSec = Number(res.startSec ?? req.startSec ?? 0);
+    const durationSec = Number(res.durationSec ?? Math.max(4, req.endSec - startSec));
+    const label = res.label ?? 'AI Overdub';
+    const instrument = res.instrument ?? req.instrument;
+
+    if (nativeEngine && typeof nativeEngine.loadDeckOverdub === 'function') {
+      nativeEngine.loadDeckOverdub(
+        toRustDeck(deckId),
+        slot,
+        res.filePath,
+        startSec,
+        gain,
+        label,
+        instrument,
+      );
+    }
+
+    overdubRegistry.setSlot(deckId, {
+      slot,
+      loaded: true,
+      label,
+      instrument,
+      startSec,
+      durationSec,
+      gain,
+      muted: false,
+      activeNow: false,
+      engineUsed: res.engineUsed,
+      singerTone: res.singerTone,
+      detectedKey: res.detectedKey,
+      peakVramMb: res.peakVramMb,
+      filePath: res.filePath,
+      trackId: track.id,
+    });
+    broadcastTelemetryNow();
+
+    return {
+      ...res,
+      slot,
+    };
+  }
+
+  function clearOverdubInternal(deckId: DeckId, slot?: number): { ok: boolean } {
+    if (typeof slot === 'number') {
+      overdubRegistry.clearSlot(deckId, slot);
+      nativeEngine?.dispatchCommand({
+        type: 'clear_overdub',
+        deck: toRustDeck(deckId),
+        slot,
+      });
+    } else {
+      overdubRegistry.clearDeck(deckId);
+      nativeEngine?.dispatchCommand({
+        type: 'clear_all_overdubs',
+        deck: toRustDeck(deckId),
+      });
+    }
+    broadcastTelemetryNow();
+    return { ok: true };
+  }
+
   const mcpRuntimeCtx: McpRuntimeContext = {
     getLiveState: () => {
       if (nativeEngine) {
@@ -2044,6 +2229,8 @@ function registerIpcHandlers(): void {
       sendUiCmd({ action: 'abort_ghost', txId });
       return { ok: true };
     },
+    generateOverdub: async (req) => generateAndLoadOverdubInternal(req),
+    clearOverdub: (deckId, slot) => clearOverdubInternal(deckId, slot),
     onAuditEntry: (entry) => {
       if (activeWindow && !activeWindow.isDestroyed() && !activeWindow.webContents.isDestroyed()) {
         activeWindow.webContents.send('opendj:mcp-audit', entry);
@@ -2185,6 +2372,26 @@ function registerIpcHandlers(): void {
     return { ok: true, message: `Loaded discrete 4-stem WAV cache for ${trackId}.` };
   });
 
+  ipcMain.handle('opendj:overdub-status', async (_event, forceRefresh = false) => {
+    return getOverdubRuntimeStatus(Boolean(forceRefresh));
+  });
+
+  ipcMain.handle('opendj:overdub-install', async () => {
+    return installNeuralOverdubRuntime((ev) => {
+      if (activeWindow && !activeWindow.isDestroyed() && !activeWindow.webContents.isDestroyed()) {
+        activeWindow.webContents.send('opendj:overdub-progress', ev);
+      }
+    });
+  });
+
+  ipcMain.handle('opendj:overdub-generate', async (_event, req: OverdubGenerateRequest) => {
+    return generateAndLoadOverdubInternal(req);
+  });
+
+  ipcMain.handle('opendj:overdub-cancel', () => {
+    return { ok: cancelActiveOverdub() };
+  });
+
   ipcMain.handle('opendj:run-demucs-stems', async (_event, trackId: string) => {
     const trk = fallbackEngine.getTrackById(trackId);
     if (!trk) return { ok: false, message: 'Track not found.' };
@@ -2287,9 +2494,9 @@ function buildNativeApplicationMenu(): void {
             void dialog.showMessageBox(win as BrowserWindow, {
               type: 'info',
               title: 'About CueDeck',
-              message: 'CueDeck v0.3.1',
+              message: 'CueDeck v0.4.0',
               detail:
-                'Effortless AI AutoMix Player & Real-Time Rust Audio Mixing Studio\n\nLicense: MIT OR Apache-2.0\nhttps://github.com/Pratham-Solanki911/cuedeck',
+                'Effortless AI AutoMix Player, AI Bandmate Overdubs & Real-Time Rust Mixing Studio\n\nLicense: MIT OR Apache-2.0\nhttps://github.com/Pratham-Solanki911/cuedeck',
               icon: iconImg && !iconImg.isEmpty() ? iconImg : undefined,
               buttons: ['OK'],
             });

@@ -24,10 +24,16 @@ Thumbs.db
 *-preferences.json
 cuedeck-secrets.bin
 
-# Audio assets (never commit local/copyrighted audio fixtures)
+# Audio & ML model assets (never commit local/copyrighted audio fixtures or weights)
 *.wav
 *.mp3
 *.flac
 *.ogg
 *.m4a
 *.aiff
+*.pt
+*.pth
+*.safetensors
+__pycache__/
+*.pyc
+*.pyo

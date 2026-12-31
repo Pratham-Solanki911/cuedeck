@@ -3,6 +3,86 @@ export type ViewId = 'automix' | 'F1' | 'F2' | 'F3';
 export type ThemeMode = 'dark';
 export type MixVibeId = 'smooth_blend' | 'party_drop' | 'vocal_mashup' | 'chill_radio';
 export type AutoMixRunState = 'idle' | 'playing' | 'transitioning' | 'paused';
+export type OverdubInstrument = 'electric_guitar' | 'drums' | 'guitar_and_drums';
+export type OverdubStyle =
+  | 'match_singer'
+  | 'clean_ambient'
+  | 'blues_crunch'
+  | 'rock_lead'
+  | 'tight_groove';
+export type OverdubVramMode = 'auto' | 'fast_6gb' | 'stream_4gb' | 'instant_dsp';
+
+export interface OverdubSlotTelemetry {
+  slot: number;
+  loaded: boolean;
+  label: string;
+  instrument: OverdubInstrument | string;
+  startSec: number;
+  durationSec: number;
+  gain: number;
+  muted: boolean;
+  activeNow: boolean;
+  engineUsed?: 'neural_gpu' | 'instant_dsp';
+  singerTone?: string;
+  detectedKey?: string;
+  peakVramMb?: number;
+  filePath?: string;
+  trackId?: string;
+}
+
+export interface OverdubRuntimeStatus {
+  neuralReady: boolean;
+  deviceName: string;
+  totalVramMb: number;
+  recommendedVramMode: OverdubVramMode;
+  modelsCached: boolean;
+  installDir: string;
+  workerPath: string | null;
+  setupScriptPath: string | null;
+}
+
+export interface OverdubProgressEvent {
+  jobId: string;
+  stage: string;
+  pct: number;
+  message: string;
+  vramMb?: number;
+  peakVramMb?: number;
+  singerToneClass?: string;
+  detectedKey?: string;
+  detectedBpm?: number;
+  done?: boolean;
+  cancelled?: boolean;
+  error?: string;
+}
+
+export interface OverdubGenerateRequest {
+  deckId: DeckId;
+  trackId?: string;
+  startSec: number;
+  endSec: number;
+  instrument: OverdubInstrument;
+  style: OverdubStyle;
+  vramMode: OverdubVramMode;
+  gain?: number;
+  slot?: number;
+}
+
+export interface OverdubGenerateResult {
+  ok: boolean;
+  slot?: number;
+  filePath?: string;
+  label?: string;
+  instrument?: OverdubInstrument;
+  startSec?: number;
+  durationSec?: number;
+  engineUsed?: 'neural_gpu' | 'instant_dsp';
+  singerTone?: string;
+  detectedKey?: string;
+  detectedBpm?: number;
+  peakVramMb?: number;
+  error?: string;
+}
 export type AudioDriverMode =
   | 'CoreAudio (macOS)'
   | 'PipeWire / ALSA'
@@ -274,6 +354,7 @@ export interface LiveDeckTelemetry {
   peakDbfs: number;
   rmsDbfs: number;
   integratedLufs: number;
+  overdubs?: OverdubSlotTelemetry[];
 }
 
 export interface LiveEngineTelemetryPacket {
@@ -487,6 +568,11 @@ export interface OpenDjPreloadApi {
   inspectStemRuntime?: () => Promise<StemCacheInfo>;
   importDiscreteStems?: (trackId: string) => Promise<{ ok: boolean; message: string }>;
   runDemucsStems?: (trackId: string) => Promise<{ ok: boolean; message: string }>;
+  getOverdubStatus?: (forceRefresh?: boolean) => Promise<OverdubRuntimeStatus>;
+  installNeuralOverdub?: () => Promise<{ ok: boolean; message: string; status?: OverdubRuntimeStatus }>;
+  generateOverdub?: (req: OverdubGenerateRequest) => Promise<OverdubGenerateResult>;
+  cancelOverdub?: () => Promise<{ ok: boolean }>;
+  onOverdubProgress?: (listener: (ev: OverdubProgressEvent) => void) => () => void;
   getPathForFile?: (file: File) => string;
   dispatchCommand: (cmd: Record<string, unknown>) => Promise<void>;
   dispatchCommandsBatch?: (cmds: Array<Record<string, unknown>>) => void;

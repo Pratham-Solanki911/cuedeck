@@ -9,6 +9,11 @@ import { GhostCurvePoint, SetArchitectPlan, TrackMetadata, TrackMipmapPyramid } 
 import { safeReleasePointerCapture, safeSetPointerCapture } from '../utils/pointerCapture';
 import { PauseGlyph, PlayGlyph } from './Icons';
 import { StudioSelect } from './StudioSelect';
+import {
+  ActiveOverdubRibbons,
+  OverdubBandmateTray,
+  OverdubRegionRange,
+} from './OverdubBandmateTray';
 
 interface TimelineViewProps {
   isActive?: boolean;
@@ -215,6 +220,12 @@ const TimelineViewInner: React.FC<TimelineViewProps> = ({
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [exportStatusTitle, setExportStatusTitle] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [overdubOpen, setOverdubOpen] = useState(false);
+  const [overdubDeck, setOverdubDeck] = useState<'A' | 'B'>('A');
+  const [overdubRegion, setOverdubRegion] = useState<OverdubRegionRange>({
+    startSec: 8,
+    endSec: 24,
+  });
   const [undoStack, setUndoStack] = useState<GhostCurvePoint[][]>([]);
   const [redoStack, setRedoStack] = useState<GhostCurvePoint[][]>([]);
   const queueScrollRef = useRef<HTMLDivElement | null>(null);
@@ -602,6 +613,16 @@ const TimelineViewInner: React.FC<TimelineViewProps> = ({
 
           <button
             type="button"
+            className={`hw-btn ${overdubOpen ? 'is-ghost-active' : ''}`}
+            aria-expanded={overdubOpen}
+            aria-label="Open Studio AI Overdub Tray"
+            onClick={() => setOverdubOpen((v) => !v)}
+          >
+            + Overdub
+          </button>
+
+          <button
+            type="button"
             className="hw-btn is-cue-active"
             disabled={exporting}
             onClick={() => void handleExportWav()}
@@ -664,6 +685,27 @@ const TimelineViewInner: React.FC<TimelineViewProps> = ({
               ›
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Studio AI Overdub Tray & Active Overdub Stems */}
+      {(overdubOpen ||
+        state.decks.A.overdubs.length > 0 ||
+        state.decks.B.overdubs.length > 0) && (
+        <div className="studio-overdub-dock">
+          <OverdubBandmateTray
+            open={overdubOpen}
+            deckId={overdubDeck}
+            state={state}
+            store={store}
+            region={overdubRegion}
+            onRegionChange={setOverdubRegion}
+            onClose={() => setOverdubOpen(false)}
+            allowDeckSwitch
+            onSwitchDeck={(dk) => setOverdubDeck(dk === 'B' ? 'B' : 'A')}
+          />
+          <ActiveOverdubRibbons deckId="A" overdubs={state.decks.A.overdubs} store={store} />
+          <ActiveOverdubRibbons deckId="B" overdubs={state.decks.B.overdubs} store={store} />
         </div>
       )}
 

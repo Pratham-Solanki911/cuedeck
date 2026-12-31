@@ -13,6 +13,8 @@ import {
   McpCapabilityConfig,
   MixVibeId,
   NativeBackendMode,
+  OverdubSlotTelemetry,
+  OverdubVramMode,
   PadMode,
   PitchRangePct,
   QuantizeGrid,
@@ -193,6 +195,7 @@ export interface DeckState {
   rmsMeterR: number;
   clipLatched: boolean;
   lockNotice: string | null;
+  overdubs: OverdubSlotTelemetry[];
 }
 
 export type PreferencesTabId = 'audio' | 'controllers' | 'ai' | 'library';
@@ -261,6 +264,7 @@ export interface BoothEngineState {
   autoCarve: AutoCarveState;
   mcpCapabilities: McpCapabilityConfig;
   mcpAuditLog: McpAuditEntry[];
+  preferredOverdubMode: OverdubVramMode;
   decks: Record<DeckId, DeckState>;
 }
 
@@ -326,6 +330,7 @@ export function createEmptyDeck(id: DeckId): DeckState {
     rmsMeterR: 0,
     clipLatched: false,
     lockNotice: null,
+    overdubs: [],
   };
 }
 
@@ -525,7 +530,8 @@ export function createInitialBoothState(initialTracks: TrackMetadata[] = []): Bo
       transitionTargetTrackId: track2?.id ?? initialTracks[1]?.id ?? null,
       transitionDurationSec: initialWinSec,
       transitionStartSec: Math.max(0, (track1?.durationSeconds ?? 40) - initialWinSec),
-      plainEnglishReason: 'Ready to blend your playlist seamlessly with vocal-clash guard.',
+      plainEnglishReason:
+        'Key-matched blends with vocal guard. Click + Add Guitar / Drums to layer backing parts.',
       smartOrdered: false,
       aiPromptNotice: null,
     },
@@ -556,6 +562,7 @@ export function createInitialBoothState(initialTracks: TrackMetadata[] = []): Bo
       control_live_transport_and_mixer: false,
     },
     mcpAuditLog: [],
+    preferredOverdubMode: 'auto',
     decks,
   };
 }
@@ -590,6 +597,7 @@ function loadTrackIntoDeckObject(deck: DeckState, track: TrackMetadata): DeckSta
     stemSeparationPct: track.stemsReady ? 100 : 38,
     gridOffsetMs: track.gridOffsetMs,
     lockNotice: null,
+    overdubs: [],
   };
 }
 
@@ -619,9 +627,48 @@ export class BoothStore {
   private readonly pendingDeckReadyCallbacks: Partial<
     Record<DeckId, { trackId: string; fn: () => void }>
   > = {};
+  private readonly pendingPlayAfterLoad = new Set<DeckId>();
+  private autoMixPlayWatchdogs: number[] = [];
 
   constructor(initialTracks: TrackMetadata[] = []) {
     this.state = createInitialBoothState(initialTracks);
+  }
+
+  private clearPlayWatchdogs(): void {
+    if (typeof window === 'undefined') return;
+    for (const id of this.autoMixPlayWatchdogs) {
+      window.clearTimeout(id);
+    }
+    this.autoMixPlayWatchdogs = [];
+  }
+
+  private ensureDeckPlaying(deckId: DeckId): void {
+    const d = this.state.decks[deckId];
+    if (!d.track) return;
+    if (d.transportState !== 'PLAYING_LATCHED') {
+      this.pressPlayPause(deckId, true);
+    }
+  }
+
+  private schedulePlayWatchdogs(deckId: DeckId): void {
+    this.clearPlayWatchdogs();
+    if (typeof window === 'undefined') return;
+    for (const delayMs of [250, 600]) {
+      const id = window.setTimeout(() => {
+        const am = this.state.autoMix;
+        const d = this.state.decks[deckId];
+        if (
+          am.runState === 'playing' &&
+          am.activeDeck === deckId &&
+          d.track &&
+          d.transportState !== 'PLAYING_LATCHED' &&
+          !this.pendingPlayAfterLoad.has(deckId)
+        ) {
+          this.pressPlayPause(deckId, true);
+        }
+      }, delayMs);
+      this.autoMixPlayWatchdogs.push(id);
+    }
   }
 
   public onTrackLoadRequested(listener: TrackLoadListener): () => void {
@@ -643,13 +690,15 @@ export class BoothStore {
     );
     const spb = (enrichedTrack.sampleRate * 60) / Math.max(30, enrichedTrack.bpm);
     const curDeck = this.state.decks[deckId];
+    const willAutoPlay = this.pendingPlayAfterLoad.has(deckId);
     const atCue = curDeck.transportState === 'STOPPED_AT_CUE';
     const nextDeck: DeckState = {
       ...curDeck,
       track: enrichedTrack,
-      cueSample: atCue ? firstBeatSample : curDeck.cueSample,
-      playheadSample: atCue ? firstBeatSample : curDeck.playheadSample,
-      slipPlayheadSample: atCue ? firstBeatSample : curDeck.slipPlayheadSample,
+      transportState: willAutoPlay ? 'STOPPED_AT_CUE' : curDeck.transportState,
+      cueSample: atCue || willAutoPlay ? firstBeatSample : curDeck.cueSample,
+      playheadSample: atCue || willAutoPlay ? firstBeatSample : curDeck.playheadSample,
+      slipPlayheadSample: atCue || willAutoPlay ? firstBeatSample : curDeck.slipPlayheadSample,
       hotCues: [
         firstBeatSample,
         Math.round(firstBeatSample + spb * 32),
@@ -673,6 +722,10 @@ export class BoothStore {
     if (pending && pending.trackId === enrichedTrack.id) {
       delete this.pendingDeckReadyCallbacks[deckId];
       pending.fn();
+    }
+    if (willAutoPlay) {
+      this.pendingPlayAfterLoad.delete(deckId);
+      this.ensureDeckPlaying(deckId);
     }
   }
 
@@ -763,6 +816,89 @@ export class BoothStore {
       },
       decks: nextDecks,
     });
+  }
+
+  public upsertDeckOverdub(deckId: DeckId, slotInfo: OverdubSlotTelemetry): void {
+    this.updateDeck(deckId, (d) => {
+      const filtered = d.overdubs.filter((o) => o.slot !== slotInfo.slot);
+      return {
+        ...d,
+        overdubs: [...filtered, slotInfo].sort((a, b) => a.slot - b.slot),
+      };
+    });
+  }
+
+  public setDeckOverdubParams(
+    deckId: DeckId,
+    slot: number,
+    gain: number,
+    muted: boolean,
+  ): void {
+    const clampedGain = Math.max(0, Math.min(1.5, gain));
+    this.updateDeck(deckId, (d) => ({
+      ...d,
+      overdubs: d.overdubs.map((o) =>
+        o.slot === slot ? { ...o, gain: clampedGain, muted } : o,
+      ),
+    }));
+    engineBridge.dispatchRtCommand({
+      type: 'set_overdub_params',
+      deck: toRustDeck(deckId),
+      slot,
+      gain: clampedGain,
+      muted,
+    });
+  }
+
+  public clearDeckOverdub(deckId: DeckId, slot?: number): void {
+    this.updateDeck(deckId, (d) => ({
+      ...d,
+      overdubs: typeof slot === 'number' ? d.overdubs.filter((o) => o.slot !== slot) : [],
+    }));
+    if (typeof slot === 'number') {
+      engineBridge.dispatchRtCommand({
+        type: 'clear_overdub',
+        deck: toRustDeck(deckId),
+        slot,
+      });
+    } else {
+      engineBridge.dispatchRtCommand({
+        type: 'clear_all_overdubs',
+        deck: toRustDeck(deckId),
+      });
+    }
+  }
+
+  public setPreferredOverdubMode(mode: OverdubVramMode): void {
+    this.commit({ ...this.state, preferredOverdubMode: mode });
+  }
+
+  public auditionOverdub(deckId: DeckId, startSec: number): boolean {
+    const d = this.state.decks[deckId];
+    if (!d.track) return false;
+    const seekSec = Math.max(0, startSec - 1.5);
+    const targetSample = Math.round(seekSec * Math.max(8000, d.track.sampleRate));
+    this.seekOverviewNeedleDrop(deckId, targetSample, true);
+    if (
+      this.state.activeView === 'automix' &&
+      this.state.autoMix.activeDeck === deckId &&
+      this.state.autoMix.runState !== 'transitioning' &&
+      this.state.autoMix.runState !== 'playing'
+    ) {
+      this.commit({
+        ...this.state,
+        autoMix: { ...this.state.autoMix, runState: 'playing' },
+      });
+    }
+    this.ensureDeckPlaying(deckId);
+    if (typeof window !== 'undefined') {
+      window.setTimeout(() => {
+        if (this.state.decks[deckId].transportState !== 'PLAYING_LATCHED') {
+          this.ensureDeckPlaying(deckId);
+        }
+      }, 200);
+    }
+    return true;
   }
 
   public setView(view: ViewId): void {
@@ -2532,6 +2668,8 @@ export class BoothStore {
   public toggleAutoMixPlay(): boolean {
     const am = this.state.autoMix;
     if (am.runState === 'playing' || am.runState === 'transitioning') {
+      this.clearPlayWatchdogs();
+      this.pendingPlayAfterLoad.clear();
       for (const id of ['A', 'B'] as const) {
         if (this.state.decks[id].transportState === 'PLAYING_LATCHED') {
           this.pressPlayPause(id, true);
@@ -2556,26 +2694,47 @@ export class BoothStore {
     }
     this.setCrossfader(0);
 
-    if (am.runState === 'idle' || this.state.decks[activeDeck].track?.id !== curTrack.id) {
+    const activeDeckState = this.state.decks[activeDeck];
+    const activeNeedsLoad =
+      activeDeckState.transportState === 'UNLOADED' || activeDeckState.track?.id !== curTrack.id;
+    const activeNeedsNativeAsync =
+      this.state.nativeEngineActive && this.nativeLoadedTrackIds[activeDeck] !== curTrack.id;
+
+    if (activeNeedsLoad) {
       this.loadTrackToDeck(activeDeck, curTrack, true);
+    }
+    if (am.runState === 'idle' || activeNeedsLoad || activeDeckState.channelFader < 0.99) {
       this.resetDeckUnity(activeDeck, 1.0);
+    }
+    if (!this.state.decks[activeDeck].isMaster) {
       this.setMasterDeck(activeDeck);
-
-      const nextId = queue.length >= 2 ? queue[(am.queueIndex + 1) % queue.length] : null;
-      const nextTrack = this.findTrackById(nextId);
-      if (nextTrack) {
-        this.loadTrackToDeck(standbyDeck, nextTrack, true);
-        this.resetDeckUnity(standbyDeck, 0.0);
-      }
     }
 
-    if (this.state.decks[activeDeck].transportState !== 'PLAYING_LATCHED') {
-      this.pressPlayPause(activeDeck, true);
+    const nextId = queue.length >= 2 ? queue[(am.queueIndex + 1) % queue.length] : null;
+    const nextTrack = this.findTrackById(nextId);
+    if (
+      nextTrack &&
+      (this.state.decks[standbyDeck].transportState === 'UNLOADED' ||
+        this.state.decks[standbyDeck].track?.id !== nextTrack.id)
+    ) {
+      this.loadTrackToDeck(standbyDeck, nextTrack, true);
+      this.resetDeckUnity(standbyDeck, 0.0);
     }
-    if (am.runState === 'paused' && am.transitionTargetTrackId && am.transitionProgress > 0 && am.transitionProgress < 1) {
-      if (this.state.decks[standbyDeck].transportState !== 'PLAYING_LATCHED') {
-        this.pressPlayPause(standbyDeck, true);
-      }
+
+    if (activeNeedsNativeAsync) {
+      this.pendingPlayAfterLoad.add(activeDeck);
+    } else {
+      this.pendingPlayAfterLoad.delete(activeDeck);
+      this.ensureDeckPlaying(activeDeck);
+    }
+
+    if (
+      am.runState === 'paused' &&
+      am.transitionTargetTrackId &&
+      am.transitionProgress > 0 &&
+      am.transitionProgress < 1
+    ) {
+      this.ensureDeckPlaying(standbyDeck);
       this.commit({
         ...this.state,
         autoMix: { ...this.state.autoMix, runState: 'transitioning' },
@@ -2595,6 +2754,7 @@ export class BoothStore {
         plainEnglishReason: `Playing ${curTrack.title} · Auto-Carve vocal guard active`,
       },
     });
+    this.schedulePlayWatchdogs(activeDeck);
     return true;
   }
 
@@ -3322,12 +3482,26 @@ export class BoothStore {
           ? Math.max(-26, Math.min(6, td.eqLowDb))
           : cur.eqLowDb;
       const nextMasterFlag = pkt.masterDeck ? pkt.masterDeck === id : cur.isMaster;
+      const incomingOverdubs = Array.isArray(td.overdubs) ? td.overdubs : cur.overdubs;
+      const overdubsChanged =
+        incomingOverdubs.length !== cur.overdubs.length ||
+        incomingOverdubs.some((od, idx) => {
+          const prev = cur.overdubs[idx];
+          return (
+            !prev ||
+            prev.slot !== od.slot ||
+            prev.activeNow !== od.activeNow ||
+            prev.muted !== od.muted ||
+            Math.abs(prev.gain - od.gain) > 0.01
+          );
+        });
 
       if (
         nextTransport !== cur.transportState ||
         nextClip !== cur.clipLatched ||
         nextLockNotice !== cur.lockNotice ||
-        nextMasterFlag !== cur.isMaster
+        nextMasterFlag !== cur.isMaster ||
+        overdubsChanged
       ) {
         urgentDeckChange = true;
       }
@@ -3341,7 +3515,8 @@ export class BoothStore {
         nextLockNotice !== cur.lockNotice ||
         Math.abs(nextFader - cur.channelFader) > 0.004 ||
         Math.abs(nextLowDb - cur.eqLowDb) > 0.15 ||
-        nextMasterFlag !== cur.isMaster
+        nextMasterFlag !== cur.isMaster ||
+        overdubsChanged
       ) {
         decksChanged = true;
         nextDecks[id] = {
@@ -3359,6 +3534,7 @@ export class BoothStore {
           channelFader: nextFader,
           eqLowDb: nextLowDb,
           isMaster: nextMasterFlag,
+          overdubs: incomingOverdubs,
         };
       }
     }

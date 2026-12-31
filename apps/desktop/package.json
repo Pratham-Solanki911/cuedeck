@@ -1,6 +1,6 @@
 {
   "name": "@cuedeck/desktop",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
   "productName": "CueDeck",
   "description": "CueDeck — Effortless AI AutoMix Player & Real-Time Rust Mixing Studio",
@@ -70,6 +70,16 @@
         "to": "scripts/mcp-bridge.mjs"
       },
       {
+        "from": "scripts/neural-overdub",
+        "to": "neural-overdub",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc",
+          "!**/*.pyo"
+        ]
+      },
+      {
         "from": "build/icon.ico",
         "to": "build/icon.ico"
       },
@@ -94,14 +104,14 @@
           ]
         }
       ],
-      "artifactName": "${productName}-${version}-win-${arch}.${ext}"
+      "artifactName": "${productName}-${version}-win.${ext}"
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "installerIcon": "build/icon.ico",
       "uninstallerIcon": "build/icon.ico",
-      "artifactName": "${productName}-Setup-${version}-${arch}.${ext}"
+      "artifactName": "${productName}-Setup-${version}.${ext}"
     },
     "mac": {
       "icon": "build/icon.icns",
@@ -126,11 +136,14 @@
       ],
       "category": "AudioVideo",
       "maintainer": "CueDeck Contributors <opensource@cuedeck.studio>",
-      "synopsis": "Real-time Rust DJ mixing, 4-stem isolation, and AI MCP workstation",
-      "artifactName": "CueDeck-${version}-linux-${arch}.${ext}"
+      "synopsis": "Real-time Rust DJ mixing, 4-stem isolation, and AI MCP workstation"
+    },
+    "appImage": {
+      "artifactName": "${productName}-${version}.${ext}"
     },
     "deb": {
-      "packageName": "cuedeck"
+      "packageName": "cuedeck",
+      "artifactName": "cuedeck_${version}_${arch}.${ext}"
     }
   }
 }

@@ -6,7 +6,7 @@
     <title>CueDeck Documentation: Real-Time Rust DJ Engine and MCP Studio</title>
     <meta
       name="description"
-      content="Official documentation for CueDeck v0.3.1: AutoMix home player for any music folder, zero-allocation Rust DSP, 4-stem isolation, Cross-Deck Auto-Carve, and 14-tool MCP studio."
+      content="Official documentation for CueDeck v0.4.0: AutoMix home player, AI Bandmate vocal-tone guitar and drum overdubs, 4 GB / 6 GB GPU layer-streaming, zero-allocation Rust DSP, and 16-tool MCP studio."
     />
     <link rel="stylesheet" href="./styles.css" />
     <script defer src="./app.js"></script>
@@ -47,7 +47,7 @@
           </svg>
           <div>
             <div class="brand-title">CueDeck</div>
-            <div class="brand-version">v0.3.1 Documentation</div>
+            <div class="brand-version">v0.4.0 Documentation</div>
           </div>
         </a>
 
@@ -78,9 +78,9 @@
           <h1>CueDeck Documentation</h1>
           <p class="lead">
             Drop in MP3, WAV, FLAC, OGG, or M4A tracks (or auto-load <code>~/Music</code>), click
-            <strong>Play AutoMix</strong>, pick a Mix Vibe (<strong>Smooth Blend</strong>,
-            <strong>Party Drop</strong>, <strong>Vocal Mashup</strong>, or
-            <strong>Chill Radio</strong>), or steer transitions with Claude, ChatGPT, Gemini, or
+            <strong>Play AutoMix</strong>, add <strong>AI Bandmate Electric Guitar or Drum Beat
+            Overdubs</strong> (<code>+ Add Guitar / Drums</code>) conditioned on the singer's voice
+            and chords, pick a Mix Vibe, or steer transitions with Claude, ChatGPT, Gemini, or
             local Ollama. Switch to <strong>Library</strong>, <strong>Studio</strong>, or
             <strong>Pro Decks</strong> whenever you want manual control.
           </p>
@@ -119,8 +119,8 @@
               <div class="spec-value">BS.1770-4 / -1.0&nbsp;dBTP</div>
             </div>
             <div class="spec-cell">
-              <div class="spec-label">Loopback MCP Endpoint</div>
-              <div class="spec-value">127.0.0.1:49200/mcp</div>
+              <div class="spec-label">4 GB GPU Layer-Streaming Peak</div>
+              <div class="spec-value">843.5&nbsp;MB VRAM (560.2&nbsp;MB decoder)</div>
             </div>
           </div>
 
@@ -128,11 +128,10 @@
           <p>
             Download the native installer for your operating system from
             <a href="https://github.com/Pratham-Solanki911/cuedeck/releases/latest">GitHub Releases</a>:
-            Windows <code>CueDeck-Setup-0.3.1-x64.exe</code> (NSIS installer) or
-            <code>CueDeck-0.3.1-win-x64.zip</code> (portable ZIP), macOS
-            <code>CueDeck-0.3.1-arm64.dmg</code>, or Linux
-            <code>CueDeck-0.3.1-linux-x86_64.AppImage</code> and
-            <code>CueDeck-0.3.1-linux-amd64.deb</code>.
+            Windows <code>CueDeck-Setup-0.4.0.exe</code> (NSIS installer) or
+            <code>CueDeck-0.4.0-win.zip</code> (portable ZIP), macOS
+            <code>CueDeck-0.4.0-arm64.dmg</code> or <code>CueDeck-0.4.0-arm64-mac.zip</code>, or
+            Linux <code>CueDeck-0.4.0.AppImage</code> and <code>cuedeck_0.4.0_amd64.deb</code>.
           </p>
 
           <h3>macOS Installation (Apple Silicon &amp; Intel)</h3>
@@ -212,29 +211,30 @@
           <h2 id="choose-path">Choose Your Documentation Track</h2>
           <div class="route-grid">
             <a class="route-card" href="./user-guide.html">
-              <h3 class="route-card-title">Listeners, Studio &amp; Pro Decks</h3>
+              <h3 class="route-card-title">Listeners, Overdubs &amp; Pro Decks</h3>
               <p class="route-card-desc">
-                Start with the AutoMix home player (Play AutoMix, Mix Next Now, 4 Mix Vibes, Smart
-                Harmonic Order), then explore Studio timeline exports and Pro Decks manual mixing.
+                Start with AutoMix (Play AutoMix, 4 Mix Vibes, + Add Guitar / Drums AI Bandmate
+                overdubs), then explore Studio timeline exports and Pro Decks manual mixing.
               </p>
               <span class="route-card-meta">Open User Guide</span>
             </a>
 
             <a class="route-card" href="./ai-mcp.html">
-              <h3 class="route-card-title">AI Co-Pilot &amp; MCP Users</h3>
+              <h3 class="route-card-title">AI Co-Pilot &amp; 16-Tool MCP</h3>
               <p class="route-card-desc">
-                Steer mixes with the built-in multi-provider DJ Co-Pilot (Acoustic Solver, Claude,
-                OpenAI, Gemini, OpenRouter, or Ollama) or 1-click install the 14-tool MCP server.
+                Steer mixes and overdubs with the built-in multi-provider DJ Co-Pilot (Acoustic
+                Solver, Claude, OpenAI, Gemini, OpenRouter, or Ollama) or 1-click install the
+                16-tool MCP server.
               </p>
               <span class="route-card-meta">Open AI and MCP Reference</span>
             </a>
 
             <a class="route-card" href="./architecture-dsp.html">
-              <h3 class="route-card-title">Systems and DSP Engineers</h3>
+              <h3 class="route-card-title">Systems, GPU Streaming &amp; DSP</h3>
               <p class="route-card-desc">
-                Inspect the 4-thread wait-free ring topology, 64-slot telemetry memory map, WebGPU
-                mipmap shaders, bar-by-bar Acoustic DNA, Cross-Deck Auto-Carve, and 10-lane
-                choreography math.
+                Inspect the 4-thread wait-free ring topology, 4-stage AI Bandmate pipeline (6 GB
+                fast FP16 vs. 4 GB double-buffered layer-streaming), sample-locked overdubs, and
+                Cross-Deck Auto-Carve math.
               </p>
               <span class="route-card-meta">Open Architecture and DSP</span>
             </a>
@@ -256,8 +256,9 @@
               alt="CueDeck AutoMix home screen with Now Playing waveform, Up Next transition card, 4 Mix Vibes, AI steering bar, and AutoMix Queue"
             />
             <figcaption>
-              AutoMix home screen (<kbd>F1</kbd>): Continuous playlist mixing with Vocal Guard
-              Auto-Carve, 4 Mix Vibes, natural-language AI steering, and one-click WAV set export.
+              AutoMix default home screen: Continuous playlist mixing with Vocal Guard
+              Auto-Carve, 4 Mix Vibes, natural-language AI steering, and one-click WAV set export
+              (<kbd>F1</kbd> opens Library).
             </figcaption>
           </figure>
 

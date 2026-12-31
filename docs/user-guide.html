@@ -6,7 +6,7 @@
     <title>User Guide: CueDeck Documentation</title>
     <meta
       name="description"
-      content="Complete CueDeck v0.3.1 manual: AutoMix home player, Mix Vibes, Studio transition timeline, Pro Decks booth, broadcast metering, and QWERTY shortcuts."
+      content="Complete CueDeck v0.4.0 manual: AutoMix home player, AI Bandmate Guitar and Drum overdubs, Mix Vibes, Studio transition timeline, Pro Decks booth, broadcast metering, and QWERTY shortcuts."
     />
     <link rel="stylesheet" href="./styles.css" />
     <script defer src="./app.js"></script>
@@ -47,7 +47,7 @@
           </svg>
           <div>
             <div class="brand-title">CueDeck</div>
-            <div class="brand-version">v0.3.1 Documentation</div>
+            <div class="brand-version">v0.4.0 Documentation</div>
           </div>
         </a>
 
@@ -76,8 +76,9 @@
         <article class="doc-article is-wide">
           <h1>CueDeck User Guide</h1>
           <p class="lead">
-            Operator manual for the AutoMix home player, Studio transition timeline, Pro Decks
-            manual booth, broadcast metering, and QWERTY shortcuts in CueDeck v0.3.1.
+            Operator manual for the AutoMix home player, AI Bandmate Guitar &amp; Drum overdubs,
+            Studio transition timeline, Pro Decks manual booth, broadcast metering, and QWERTY
+            shortcuts in CueDeck v0.4.0.
           </p>
 
           <h2 id="part-1-automix">Part 1: AutoMix Home Player (First 60 Seconds)</h2>
@@ -134,6 +135,39 @@
               minimum vocal clash.
             </li>
           </ol>
+
+          <h3>AI Bandmate Overdubs (<code>+ Add Guitar / Drums</code>)</h3>
+          <p>
+            Select any 8-bar or 16-bar region of a song in <strong>AutoMix</strong> or
+            <strong>Studio</strong> and click <strong>+ Add Guitar / Drums</strong> to layer an
+            <strong>Electric Guitar</strong>, <strong>Drum Beat</strong>, or
+            <strong>Guitar + Drums</strong> backing part conditioned on the singer's vocal tone and
+            chord progression:
+          </p>
+          <ul>
+            <li>
+              <strong>Instant Local Synth (<code>instant_dsp</code>, <code>0 MB</code> extra download):</strong>
+              Built-in TypeScript Karplus-Strong tube-amp electric guitar and beat-locked drum
+              synthesizer renders in under <code>300 ms</code> (<code>MIT OR Apache-2.0</code>)
+              with no model download required.
+            </li>
+            <li>
+              <strong>Optional Neural GPU Pack (<code>HTDemucs</code> + <code>MusicGen-Melody</code>):</strong>
+              Downloads on demand into local user app data (never bundled in installers) and runs in
+              either <strong>6GB Fast FP16 Mode</strong> (<code>fast_6gb</code>,
+              <code>3,044.5 MB</code> peak VRAM on RTX 3050 6GB) or <strong>4GB Double-Buffered
+              Layer-Streaming Mode</strong> (<code>stream_4gb</code>, <code>843.5 MB</code> total
+              peak VRAM, running cleanly on 4 GB and 2 GB GPUs, Apple Silicon <code>MPS</code>, or
+              CPU).
+            </li>
+            <li>
+              <strong>Vocal-Pocket Ducking &amp; Export:</strong> Guitar parts sit behind active
+              singing (<code>-3.0 dB</code> duck while singing, <code>+2.0 dB</code> swell in vocal
+              gaps, plus a <code>-2.8 dB</code> at <code>1850 Hz</code> Mid-channel cut in Rust) and
+              are baked into <code>.wav</code> mixdown exports across up to <code>4</code> region
+              slots per deck.
+            </li>
+          </ul>
 
           <h3>3.5 mm Split-Cue Mono Setup (Optional for Headphone Pre-Listening)</h3>
           <p>

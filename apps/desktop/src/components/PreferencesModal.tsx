@@ -5,6 +5,8 @@ import {
   AiProviderId,
   AudioDriverMode,
   ExternalMcpClientStatus,
+  OverdubRuntimeStatus,
+  OverdubVramMode,
   PersistedPreferences,
   StemCacheInfo,
 } from '../bridge/types';
@@ -140,6 +142,9 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   const [mcpInstallNotice, setMcpInstallNotice] = useState<string | null>(null);
   const [stemRuntime, setStemRuntime] = useState<StemCacheInfo | null>(null);
   const [stemNotice, setStemNotice] = useState<string | null>(null);
+  const [overdubRuntime, setOverdubRuntime] = useState<OverdubRuntimeStatus | null>(null);
+  const [overdubInstallMsg, setOverdubInstallMsg] = useState<string | null>(null);
+  const [overdubInstalling, setOverdubInstalling] = useState(false);
   const clientSnippets = buildClientConfigSnippets(mcpBridgePath);
 
   const [midiSupported, setMidiSupported] = useState<boolean>(
@@ -166,6 +171,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
     });
     if (state.preferencesTab === 'ai') {
       void engineBridge.listMcpClients().then(setMcpClients);
+      void engineBridge.getOverdubStatus(false).then(setOverdubRuntime);
     }
     if (state.preferencesTab === 'library') {
       void engineBridge.inspectStemRuntime().then(setStemRuntime);
@@ -768,6 +774,77 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                 {mcpInstallNotice && (
                   <span className="rotary-val telemetry-num">{mcpInstallNotice}</span>
                 )}
+
+                <div className="prefs-section-divider">
+                  <div className="knob-row-compact">
+                    <span className="rotary-label">AI Bandmate Neural GPU Runtime</span>
+                    <button
+                      type="button"
+                      className="hw-btn"
+                      onClick={() => void engineBridge.getOverdubStatus(true).then(setOverdubRuntime)}
+                    >
+                      Refresh
+                    </button>
+                  </div>
+                  <dl className="dl-rail overdub-runtime-dl">
+                    <dt>GPU Runtime</dt>
+                    <dd className="telemetry-num">
+                      {overdubRuntime?.neuralReady
+                        ? `Ready (${overdubRuntime.deviceName.replace('NVIDIA GeForce ', '')})`
+                        : 'Instant Synth Active (GPU Pack Not Installed)'}
+                    </dd>
+                    <dt>Recommended Mode</dt>
+                    <dd className="telemetry-num">
+                      {overdubRuntime?.recommendedVramMode === 'fast_6gb'
+                        ? 'Fast 6GB'
+                        : overdubRuntime?.recommendedVramMode === 'stream_4gb'
+                          ? '4GB Layer-Stream'
+                          : overdubRuntime?.recommendedVramMode === 'auto'
+                            ? 'Auto Detect'
+                            : 'Instant Synth'}
+                      {overdubRuntime?.totalVramMb
+                        ? ` (${Math.round(overdubRuntime.totalVramMb).toLocaleString()} MB VRAM)`
+                        : ''}
+                    </dd>
+                    <dt>Models Cached</dt>
+                    <dd>{overdubRuntime?.modelsCached ? 'Cached Ready' : 'On-Demand'}</dd>
+                    <dt>Preferred Engine</dt>
+                    <dd>
+                      <StudioSelect<OverdubVramMode>
+                        ariaLabel="Neural GPU Tier"
+                        value={state.preferredOverdubMode}
+                        options={[
+                          { value: 'auto', label: 'Auto Detect' },
+                          { value: 'fast_6gb', label: 'Fast 6GB FP16' },
+                          { value: 'stream_4gb', label: '4GB Layer-Streaming' },
+                          { value: 'instant_dsp', label: 'Instant Synth Only' },
+                        ]}
+                        onChange={(val) => store.setPreferredOverdubMode(val)}
+                      />
+                    </dd>
+                  </dl>
+                  {!overdubRuntime?.neuralReady && (
+                    <div className="popover-btn-row">
+                      <button
+                        type="button"
+                        className="hw-btn is-cue-active"
+                        disabled={overdubInstalling}
+                        onClick={async () => {
+                          setOverdubInstalling(true);
+                          const res = await engineBridge.installNeuralOverdub();
+                          if (res.status) setOverdubRuntime(res.status);
+                          setOverdubInstallMsg(res.message);
+                          setOverdubInstalling(false);
+                        }}
+                      >
+                        {overdubInstalling ? 'Installing Neural Pack...' : 'Install Neural GPU Pack'}
+                      </button>
+                    </div>
+                  )}
+                  {overdubInstallMsg && (
+                    <span className="rotary-val telemetry-num">{overdubInstallMsg}</span>
+                  )}
+                </div>
 
                 <div className="knob-row-compact">
                   <span className="rotary-label">Manual MCP Client Config</span>

@@ -133,9 +133,20 @@ pub struct LoadedDeckAsset {
     pub shift_override: bool,
 }
 
-/// Retired asset envelope (`Thread 1 -> Thread 2`) so `Arc<DecodedTrack>` is NEVER freed on Thread 1!
+/// Decoded overdub stem clip handoff (`Thread 2 -> Thread 1`) via wait-free `rtrb`.
+pub struct LoadedOverdubAsset {
+    pub deck: DeckIndex,
+    pub slot: usize,
+    pub start_sample: u64,
+    pub gain: f32,
+    pub vocal_pocket_carve: bool,
+    pub frames: Arc<Vec<[f32; 2]>>,
+}
+
+/// Retired asset envelope (`Thread 1 -> Thread 2`) so `Arc` buffers are NEVER freed on Thread 1!
 pub enum RetiredAsset {
     Track(Arc<DecodedTrack>),
+    Overdub(Arc<Vec<[f32; 2]>>),
 }
 
 /// Result returned to Thread 3/4 (`loadTrack` promise) containing metadata + 4-level waveform mipmaps.
@@ -688,6 +699,38 @@ fn resample_stereo_rubato(
     Ok(output)
 }
 
+/// Applies a 15 ms smooth raised-cosine fade-in / fade-out onto an overdub clip so
+/// region entry and exit never produce step clicks.
+pub fn apply_overdub_edge_fades(frames: &mut [[f32; 2]], sample_rate: u32) {
+    let len = frames.len();
+    if len < 4 {
+        return;
+    }
+    let fade_frames = (((sample_rate.max(8000) as f32) * 0.015).round() as usize).min(len / 2);
+    if fade_frames == 0 {
+        return;
+    }
+    let denom = fade_frames as f32;
+    for i in 0..fade_frames {
+        let w = 0.5 * (1.0 - (std::f32::consts::PI * ((i as f32) + 0.5) / denom).cos());
+        frames[i][0] *= w;
+        frames[i][1] *= w;
+        let tail = len - 1 - i;
+        frames[tail][0] *= w;
+        frames[tail][1] *= w;
+    }
+}
+
+/// Decodes and resamples an overdub stem file off the RT thread and applies 15 ms boundary fades.
+pub fn decode_overdub_stem(
+    path: &Path,
+    target_sample_rate: u32,
+) -> Result<Arc<Vec<[f32; 2]>>, TrackDecodeError> {
+    let mut raw = decode_file_to_target_sr(path, target_sample_rate)?;
+    apply_overdub_edge_fades(&mut raw.frames, target_sample_rate);
+    Ok(Arc::new(raw.frames))
+}
+
 enum DiskJob {
     LoadFile {
         deck: DeckIndex,
@@ -703,6 +746,14 @@ enum DiskJob {
         other_path: std::path::PathBuf,
         shift_override: bool,
         reply: mpsc::Sender<Result<TrackLoadOutput, TrackDecodeError>>,
+    },
+    LoadOverdub {
+        deck: DeckIndex,
+        slot: usize,
+        path: std::path::PathBuf,
+        start_sec: f64,
+        gain: f32,
+        vocal_pocket_carve: bool,
     },
     Shutdown,
 }
@@ -720,6 +771,7 @@ impl DiskWorkerHandle {
     pub fn spawn(
         engine_sample_rate: u32,
         mut track_handoff_tx: rtrb::Producer<LoadedDeckAsset>,
+        mut overdub_handoff_tx: rtrb::Producer<LoadedOverdubAsset>,
         mut deck_stream_producers: [rtrb::Producer<[f32; 2]>; 4],
         mut retire_rx: rtrb::Consumer<RetiredAsset>,
         analysis_tx: mpsc::Sender<LoadedDeckAnalysis>,
@@ -827,6 +879,27 @@ impl DiskWorkerHandle {
                                 }
                             }
                         }
+                        Ok(DiskJob::LoadOverdub {
+                            deck,
+                            slot,
+                            path,
+                            start_sec,
+                            gain,
+                            vocal_pocket_carve,
+                        }) => {
+                            if let Ok(frames) = decode_overdub_stem(&path, target_sr) {
+                                let start_sample =
+                                    (start_sec.max(0.0) * (target_sr as f64)).round() as u64;
+                                let _ = overdub_handoff_tx.push(LoadedOverdubAsset {
+                                    deck,
+                                    slot,
+                                    start_sample,
+                                    gain: gain.clamp(0.0, 2.0),
+                                    vocal_pocket_carve,
+                                    frames,
+                                });
+                            }
+                        }
                         Ok(DiskJob::Shutdown) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -895,6 +968,34 @@ impl DiskWorkerHandle {
             })
             .map_err(|_| TrackDecodeError::WorkerStopped)?;
         Ok(reply_rx)
+    }
+
+    /// Submits a region overdub decode + 15 ms edge-fade job to Thread 2 (`Thread 2 -> rtrb -> Thread 1`).
+    pub fn request_load_overdub(
+        &self,
+        deck: DeckIndex,
+        slot_index: usize,
+        path: impl AsRef<Path>,
+        start_sec: f64,
+        gain: f32,
+        _label: &str,
+        instrument_kind: &str,
+    ) -> Result<(), TrackDecodeError> {
+        let lower_inst = instrument_kind.trim().to_ascii_lowercase();
+        let vocal_pocket_carve = lower_inst == "electric_guitar"
+            || lower_inst == "guitar_and_drums"
+            || lower_inst.contains("guitar");
+        self.job_tx
+            .send(DiskJob::LoadOverdub {
+                deck,
+                slot: slot_index.min(crate::commands::MAX_OVERDUB_SLOTS - 1),
+                path: path.as_ref().to_path_buf(),
+                start_sec: start_sec.max(0.0),
+                gain: gain.clamp(0.0, 2.0),
+                vocal_pocket_carve,
+            })
+            .map_err(|_| TrackDecodeError::WorkerStopped)?;
+        Ok(())
     }
 
     /// Synchronous convenience helper for CLI / tests.
