@@ -137,18 +137,8 @@ export const App: React.FC = () => {
     async (discovered: TrackMetadata[]) => {
       setTracks(discovered);
       store.hydrateTracks(discovered);
-      for (const extra of discovered) {
-        if (!pyramids[extra.id]) {
-          try {
-            const pyr = await engineBridge.loadTrackMipmaps(extra);
-            setPyramids((prev) => (prev[extra.id] ? prev : { ...prev, [extra.id]: pyr }));
-          } catch {
-            // Ignore unreadable extra track mipmap during batch refresh
-          }
-        }
-      }
     },
-    [pyramids, store],
+    [store],
   );
 
   const refreshTracksFromMain = useCallback(() => {
@@ -388,16 +378,6 @@ export const App: React.FC = () => {
       if (!active) return;
 
       await Promise.all([applyDeckResult('C', t3), applyDeckResult('D', t4)]);
-      if (!active) return;
-
-      const assignedIds = new Set([t1?.id, t2?.id, t3?.id, t4?.id].filter(Boolean));
-      for (const extra of discovered) {
-        if (!assignedIds.has(extra.id)) {
-          const pyr = await engineBridge.loadTrackMipmaps(extra);
-          if (!active) return;
-          setPyramids((prev) => (prev[extra.id] ? prev : { ...prev, [extra.id]: pyr }));
-        }
-      }
     })();
     return () => {
       active = false;
@@ -420,6 +400,11 @@ export const App: React.FC = () => {
     syncSharedTelemetry(state);
     webFallbackRef.current?.sync(state);
   }, [state]);
+
+  // Gate 2048-pt visual FFT + vectorscope strictly while Master & Metering Drawer is open
+  useEffect(() => {
+    engineBridge.setVisualMetering(state.masterDrawerOpen);
+  }, [state.masterDrawerOpen]);
 
   useEffect(() => {
     return () => {

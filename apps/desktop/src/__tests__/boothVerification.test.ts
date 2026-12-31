@@ -1610,4 +1610,207 @@ describe('CueDeck Desktop Booth Physics, Safety Interlocks & Bridge Suite', () =
       document.body.removeChild(host);
     }
   });
+
+  it('(z) v0.3.1 Anti-Hang Invariants: 0 idle commits, 30 Hz telemetry throttle & batched transition completion', () => {
+    const store = new BoothStore(STANDALONE_FIXTURE_TRACKS);
+    const makePkt = (clock: number, playheadA: number, playingA: boolean) => ({
+      nativeAddonLoaded: true,
+      backendMode: 'wasapi_shared' as const,
+      sampleClock: clock,
+      sampleRateHz: 48000,
+      bufferFrames: 128,
+      callbacksExecuted: Math.round(clock / 128),
+      xruns: 0,
+      p50Us: 18,
+      p99Us: 42,
+      maxUs: 90,
+      masterBpm: 126,
+      masterDeck: 'A' as const,
+      masterPeakDbfs: playingA ? -9.0 : -120.0,
+      masterRmsDbfs: playingA ? -13.0 : -120.0,
+      masterMomentaryLufs: playingA ? -14.0 : -70.0,
+      masterShortTermLufs: playingA ? -14.0 : -70.0,
+      masterTruePeakDbtp: playingA ? -1.0 : -120.0,
+      crossfaderPosition: 0,
+      manualOverrideActive: false,
+      uiOverrideMask: 0,
+      ghostStatus: 'NONE' as const,
+      ghostTxId: null,
+      ghostProgress: 0,
+      onAirRejectedDecks: [],
+      decks: {
+        A: {
+          deckId: 'A' as const,
+          loaded: true,
+          transportState: (playingA ? 'PLAYING_LATCHED' : 'STOPPED_AT_CUE') as 'PLAYING_LATCHED' | 'STOPPED_AT_CUE',
+          playheadSample: playheadA,
+          slipPlayheadSample: playheadA,
+          cueSample: 0,
+          originalBpm: 126,
+          effectiveBpm: 126,
+          pitchRatio: 1,
+          phaseOffsetMs: 0,
+          beatPos: 0,
+          bar: 1,
+          channelFader: 1,
+          audibleWeight: 0.707,
+          onAirLocked: false,
+          onAirRejections: 0,
+          eqLowDb: 0,
+          eqMidDb: 0,
+          eqHighDb: 0,
+          filterNorm: 0,
+          pflCue: false,
+          pitchPickupLocked: false,
+          pitchPickupDelta: 0,
+          peakDbfs: playingA ? -9.0 : -120.0,
+          rmsDbfs: playingA ? -13.0 : -120.0,
+          integratedLufs: -13.8,
+        },
+        B: {
+          deckId: 'B' as const,
+          loaded: true,
+          transportState: 'STOPPED_AT_CUE' as const,
+          playheadSample: 0,
+          slipPlayheadSample: 0,
+          cueSample: 0,
+          originalBpm: 126,
+          effectiveBpm: 126,
+          pitchRatio: 1,
+          phaseOffsetMs: 0,
+          beatPos: 0,
+          bar: 1,
+          channelFader: 1,
+          audibleWeight: 0,
+          onAirLocked: false,
+          onAirRejections: 0,
+          eqLowDb: 0,
+          eqMidDb: 0,
+          eqHighDb: 0,
+          filterNorm: 0,
+          pflCue: false,
+          pitchPickupLocked: false,
+          pitchPickupDelta: 0,
+          peakDbfs: -120,
+          rmsDbfs: -120,
+          integratedLufs: -14.1,
+        },
+        C: {
+          deckId: 'C' as const,
+          loaded: false,
+          transportState: 'UNLOADED' as const,
+          playheadSample: 0,
+          slipPlayheadSample: 0,
+          cueSample: 0,
+          originalBpm: 120,
+          effectiveBpm: 120,
+          pitchRatio: 1,
+          phaseOffsetMs: 0,
+          beatPos: 0,
+          bar: 1,
+          channelFader: 0,
+          audibleWeight: 0,
+          onAirLocked: false,
+          onAirRejections: 0,
+          eqLowDb: 0,
+          eqMidDb: 0,
+          eqHighDb: 0,
+          filterNorm: 0,
+          pflCue: false,
+          pitchPickupLocked: false,
+          pitchPickupDelta: 0,
+          peakDbfs: -120,
+          rmsDbfs: -120,
+          integratedLufs: -70,
+        },
+        D: {
+          deckId: 'D' as const,
+          loaded: false,
+          transportState: 'UNLOADED' as const,
+          playheadSample: 0,
+          slipPlayheadSample: 0,
+          cueSample: 0,
+          originalBpm: 120,
+          effectiveBpm: 120,
+          pitchRatio: 1,
+          phaseOffsetMs: 0,
+          beatPos: 0,
+          bar: 1,
+          channelFader: 0,
+          audibleWeight: 0,
+          onAirLocked: false,
+          onAirRejections: 0,
+          eqLowDb: 0,
+          eqMidDb: 0,
+          eqHighDb: 0,
+          filterNorm: 0,
+          pflCue: false,
+          pitchPickupLocked: false,
+          pitchPickupDelta: 0,
+          peakDbfs: -120,
+          rmsDbfs: -120,
+          integratedLufs: -70,
+        },
+      },
+    });
+
+    // Hydrate initial native packet -> 1st notification expected
+    store.ingestNativeTelemetry(makePkt(128, 0, false));
+    let commits = 0;
+    const unsub = store.subscribe(() => {
+      commits++;
+    });
+
+    // 1. When paused/idle and Master Drawer closed, 20 telemetry ticks must trigger 0 React commits
+    for (let i = 1; i <= 20; i++) {
+      store.ingestNativeTelemetry(makePkt(128 * (i + 1), 0, false));
+    }
+    expect(commits).toBe(0);
+
+    // 2. When playing continuously within < 30 ms burst, React commit throttling prevents 125Hz storm
+    store.ingestNativeTelemetry(makePkt(4096, 1200, true)); // urgent transport change -> immediate commit
+    const postStartCommits = commits;
+    expect(postStartCommits).toBe(1);
+    for (let i = 1; i <= 15; i++) {
+      store.ingestNativeTelemetry(makePkt(4096 + i * 384, 1200 + i * 384, true));
+    }
+    // Synchronous loop runs in < 5 ms -> throttle blocks burst re-renders while state keeps latest playhead
+    expect(commits).toBe(1);
+    expect(store.getState().decks.A.playheadSample).toBe(1200 + 15 * 384);
+    unsub();
+
+    // 3. Transition completion batches commands cleanly via dispatchCommandsBatch
+    const prevBridge = window.opendjBridge;
+    const singleCalls: Array<Record<string, unknown>> = [];
+    const batchCalls: Array<Array<Record<string, unknown>>> = [];
+    window.opendjBridge = {
+      getEngineStatus: () => Promise.resolve({} as never),
+      listTracks: () => Promise.resolve(STANDALONE_FIXTURE_TRACKS),
+      loadTrackMipmaps: () => Promise.resolve({} as never),
+      getTelemetrySnapshot: () => new Float64Array(64),
+      onTelemetrySync: () => () => {},
+      dispatchCommand: (cmd) => {
+        singleCalls.push(cmd);
+        return Promise.resolve();
+      },
+      dispatchCommandsBatch: (cmds) => {
+        batchCalls.push(cmds);
+      },
+    };
+    try {
+      const batchStore = new BoothStore(STANDALONE_FIXTURE_TRACKS);
+      batchStore.toggleAutoMixPlay();
+      batchStore.mixNextNow();
+      for (let i = 0; i < 86; i++) {
+        batchStore.stepFrame(0.1);
+      }
+      expect(singleCalls.length).toBe(0);
+      expect(batchCalls.length).toBeGreaterThanOrEqual(2);
+      // Transition completion batch must contain <= 20 commands (no duplicate resetDeckUnity)
+      const lastBatch = batchCalls[batchCalls.length - 1] ?? [];
+      expect(lastBatch.length).toBeLessThanOrEqual(20);
+    } finally {
+      window.opendjBridge = prevBridge;
+    }
+  });
 });

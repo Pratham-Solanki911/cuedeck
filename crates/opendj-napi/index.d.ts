@@ -229,6 +229,7 @@ export declare class OpenDjEngine {
     lanes: JsCustomLaneEnvelope[]
   ): string;
   dispatchCommand(cmd: EngineCommand | string): void;
+  dispatchCommandsBatch(cmds: EngineCommand[] | string): number;
   stageTransaction(tx: Record<string, unknown> | string): Record<string, unknown>;
   approveTransaction(txId: string): void;
   abortTransaction(txId: string): void;
@@ -242,5 +243,5 @@ export declare class OpenDjEngine {
   readonly activeSampleRate: number;
   readonly backendError: string | null;
   pollTelemetryBuffer(): Float64Array;
-  getSnapshot(): Record<string, unknown>;
+  getSnapshot(includeVisual?: boolean): Record<string, unknown>;
 }

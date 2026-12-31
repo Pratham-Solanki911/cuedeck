@@ -16,13 +16,13 @@
   <a href="./CONTRIBUTING.md">Contributing</a>
 </p>
 
-**CueDeck** (`v0.3.0`, licensed under `MIT OR Apache-2.0`) turns any folder of songs into a continuous, beatmatched DJ mix powered by a zero-allocation Rust audio engine on Windows, macOS, and Linux. Drop in MP3, WAV, FLAC, OGG, or M4A tracks (or auto-load `~/Music`), click **`Play AutoMix`**, pick a Vibe (**`Smooth Blend`**, **`Party Drop`**, **`Vocal Mashup`**, or **`Chill Radio`**) or steer with Claude, ChatGPT, Gemini, or local Ollama, and export full mixed `.wav` sets.
+**CueDeck** (`v0.3.1`, licensed under `MIT OR Apache-2.0`) turns any folder of songs into a continuous, beatmatched DJ mix powered by a zero-allocation Rust audio engine on Windows, macOS, and Linux. Drop in MP3, WAV, FLAC, OGG, or M4A tracks (or auto-load `~/Music`), click **`Play AutoMix`**, pick a Vibe (**`Smooth Blend`**, **`Party Drop`**, **`Vocal Mashup`**, or **`Chill Radio`**) or steer with Claude, ChatGPT, Gemini, or local Ollama, and export full mixed `.wav` sets.
 
 When you want direct control over individual transitions or live hardware, **`Library`**, **`Studio`** (multi-track transition timeline), and **`Pro Decks`** (full dual-platter DJ console and broadcast scopes) are one click away in the top rail.
 
 ---
 
-## Quick Install (`v0.3.0`)
+## Quick Install (`v0.3.1`)
 
 - **macOS (Apple Silicon and Intel, 1-line terminal install):**
 
@@ -30,9 +30,9 @@ When you want direct control over individual transitions or live hardware, **`Li
 curl -fsSL https://pratham-solanki911.github.io/cuedeck/install.sh | bash
 ```
 
-- **Windows:** Download `CueDeck-Setup-0.3.0-x64.exe` (NSIS installer) or `CueDeck-0.3.0-win-x64.zip` (portable ZIP) from [GitHub Releases](https://github.com/Pratham-Solanki911/cuedeck/releases/latest).
-- **macOS Disk Image:** `CueDeck-0.3.0-arm64.dmg`.
-- **Linux:** `CueDeck-0.3.0-linux-x86_64.AppImage` or `CueDeck-0.3.0-linux-amd64.deb`.
+- **Windows:** Download `CueDeck-Setup-0.3.1-x64.exe` (NSIS installer) or `CueDeck-0.3.1-win-x64.zip` (portable ZIP) from [GitHub Releases](https://github.com/Pratham-Solanki911/cuedeck/releases/latest).
+- **macOS Disk Image:** `CueDeck-0.3.1-arm64.dmg`.
+- **Linux:** `CueDeck-0.3.1-linux-x86_64.AppImage` or `CueDeck-0.3.1-linux-amd64.deb`.
 
 ---
 
@@ -70,7 +70,7 @@ Loopback JSON-RPC 2.0 MCP server at `http://127.0.0.1:49200/mcp` and stdio bridg
 
 ---
 
-## Verified Capabilities (`v0.3.0`)
+## Verified Capabilities (`v0.3.1`)
 
 | Subsystem | Implementation in Shipped Codebase | Key Parameters and Bounds |
 |---|---|---|
@@ -88,7 +88,7 @@ Loopback JSON-RPC 2.0 MCP server at `http://127.0.0.1:49200/mcp` and stdio bridg
 
 ## Build From Source
 
-CueDeck (`v0.3.0`) builds natively on Windows, macOS, and Linux from a single Rust workspace and Electron desktop package.
+CueDeck (`v0.3.1`) builds natively on Windows, macOS, and Linux from a single Rust workspace and Electron desktop package.
 
 ### Prerequisites
 

@@ -612,7 +612,13 @@ export class BoothStore {
   private lastGhostActionMs = 0;
   private lastAutoCarveCmdMs = 0;
   private lastAutoMixRtDispatchMs = 0;
-  private idleTelemetryCounter = 0;
+  private lastTelemetryNotifyMs = 0;
+  private lastAutoMixCmdSnapshot: Record<string, number> = {};
+  private readonly nativeLoadedTrackIds: Partial<Record<DeckId, string>> = {};
+  private transitionLoadingLock: { targetTrackId: string; startedMs: number } | null = null;
+  private readonly pendingDeckReadyCallbacks: Partial<
+    Record<DeckId, { trackId: string; fn: () => void }>
+  > = {};
 
   constructor(initialTracks: TrackMetadata[] = []) {
     this.state = createInitialBoothState(initialTracks);
@@ -630,6 +636,7 @@ export class BoothStore {
   }
 
   public applyNativeDeckLoad(deckId: DeckId, enrichedTrack: TrackMetadata): void {
+    this.nativeLoadedTrackIds[deckId] = enrichedTrack.id;
     const firstBeatSample = Math.max(
       0,
       Math.round((enrichedTrack.gridOffsetMs / 1000) * enrichedTrack.sampleRate),
@@ -661,6 +668,12 @@ export class BoothStore {
         [deckId]: nextDeck,
       },
     });
+
+    const pending = this.pendingDeckReadyCallbacks[deckId];
+    if (pending && pending.trackId === enrichedTrack.id) {
+      delete this.pendingDeckReadyCallbacks[deckId];
+      pending.fn();
+    }
   }
 
   public getState(): BoothEngineState {
@@ -2454,8 +2467,43 @@ export class BoothStore {
     );
   }
 
-  private resetDeckUnity(deckId: DeckId, faderValue: number): void {
+  private commitStateThrottled(next: BoothEngineState, minIntervalMs = 32): void {
+    this.state = next;
+    const now = performance.now();
+    if (this.listeners.size === 0 || now - this.lastTelemetryNotifyMs >= minIntervalMs) {
+      this.lastTelemetryNotifyMs = now;
+      for (const l of this.listeners) {
+        l(this.state);
+      }
+    }
+  }
+
+  private buildDeckUnityCommands(
+    deckId: DeckId,
+    faderValue: number,
+  ): Array<Record<string, unknown>> {
     const rustDeck = toRustDeck(deckId);
+    const cmds: Array<Record<string, unknown>> = [
+      { type: 'set_channel_fader', deck: rustDeck, value: faderValue, from_hardware: false },
+      { type: 'set_eq_band_db', deck: rustDeck, band: 'low', db: 0, from_hardware: false },
+      { type: 'set_eq_band_db', deck: rustDeck, band: 'mid', db: 0, from_hardware: false },
+      { type: 'set_eq_band_db', deck: rustDeck, band: 'high', db: 0, from_hardware: false },
+      { type: 'set_filter_norm', deck: rustDeck, norm: 0, from_hardware: false },
+      { type: 'set_dub_echo_send', deck: rustDeck, send: 0 },
+    ];
+    for (const s of ['drums', 'bass', 'vocals', 'other'] as StemId[]) {
+      cmds.push({
+        type: 'set_stem_gain',
+        deck: rustDeck,
+        stem: s,
+        gain: 1.0,
+        from_hardware: false,
+      });
+    }
+    return cmds;
+  }
+
+  private resetDeckUnity(deckId: DeckId, faderValue: number, dispatchIpc = true): void {
     this.markLocalDeckCommand(deckId);
     this.updateDeck(deckId, (d) => ({
       ...d,
@@ -2476,25 +2524,8 @@ export class BoothStore {
         other: { muted: false, soloed: false },
       },
     }));
-    engineBridge.dispatchRtCommand({
-      type: 'set_channel_fader',
-      deck: rustDeck,
-      value: faderValue,
-      from_hardware: false,
-    });
-    engineBridge.dispatchRtCommand({ type: 'set_eq_band_db', deck: rustDeck, band: 'low', db: 0, from_hardware: false });
-    engineBridge.dispatchRtCommand({ type: 'set_eq_band_db', deck: rustDeck, band: 'mid', db: 0, from_hardware: false });
-    engineBridge.dispatchRtCommand({ type: 'set_eq_band_db', deck: rustDeck, band: 'high', db: 0, from_hardware: false });
-    engineBridge.dispatchRtCommand({ type: 'set_filter_norm', deck: rustDeck, norm: 0, from_hardware: false });
-    engineBridge.dispatchRtCommand({ type: 'set_dub_echo_send', deck: rustDeck, send: 0 });
-    for (const s of ['drums', 'bass', 'vocals', 'other'] as StemId[]) {
-      engineBridge.dispatchRtCommand({
-        type: 'set_stem_gain',
-        deck: rustDeck,
-        stem: s,
-        gain: 1.0,
-        from_hardware: false,
-      });
+    if (dispatchIpc) {
+      engineBridge.dispatchRtCommandsBatch(this.buildDeckUnityCommands(deckId, faderValue));
     }
   }
 
@@ -2655,9 +2686,21 @@ export class BoothStore {
     explicitTargetIdx?: number,
   ): boolean {
     const am = this.state.autoMix;
+    const nowMs = performance.now();
+    if (this.transitionLoadingLock) {
+      if (
+        this.transitionLoadingLock.targetTrackId === targetTrack.id &&
+        nowMs - this.transitionLoadingLock.startedMs < 8000
+      ) {
+        return false;
+      }
+      this.transitionLoadingLock = null;
+    }
+
     const outDeck = am.activeDeck;
     const inDeck: 'A' | 'B' = outDeck === 'A' ? 'B' : 'A';
     const outTrack = this.state.decks[outDeck].track;
+    this.lastAutoMixCmdSnapshot = {};
 
     if (!this.state.autoCarve.enabled) {
       this.setAutoCarve(true, 3.5, 4.0);
@@ -2665,25 +2708,42 @@ export class BoothStore {
     this.setCrossfader(0);
     this.setMasterDeck(outDeck);
 
+    const needsNativeAsyncLoad =
+      this.state.nativeEngineActive && this.nativeLoadedTrackIds[inDeck] !== targetTrack.id;
+
+    const armAndStartIncomingDeck = () => {
+      this.transitionLoadingLock = null;
+      this.resetDeckUnity(inDeck, 0.0);
+
+      // Cue incoming track to optimalMixInBar (when >= 2 and < 1/3 track) or bar 1
+      if (targetTrack.optimalMixInBar && targetTrack.optimalMixInBar > 1) {
+        const spb = (targetTrack.sampleRate * 60) / Math.max(60, targetTrack.bpm || 126);
+        const cueSample = Math.round((targetTrack.optimalMixInBar - 1) * 4 * spb);
+        if (cueSample < targetTrack.totalSamples * 0.35) {
+          this.seekOverviewNeedleDrop(inDeck, cueSample, true);
+        }
+      }
+
+      if (!this.state.decks[inDeck].syncEnabled) {
+        this.toggleDeckSync(inDeck);
+      }
+      if (this.state.decks[inDeck].transportState !== 'PLAYING_LATCHED') {
+        this.pressPlayPause(inDeck, true);
+      }
+    };
+
     if (this.state.decks[inDeck].track?.id !== targetTrack.id) {
       this.loadTrackToDeck(inDeck, targetTrack, true);
     }
-    this.resetDeckUnity(inDeck, 0.0);
 
-    // Cue incoming track to optimalMixInBar (when >= 2 and < 1/3 track) or bar 1
-    if (targetTrack.optimalMixInBar && targetTrack.optimalMixInBar > 1) {
-      const spb = (targetTrack.sampleRate * 60) / Math.max(60, targetTrack.bpm || 126);
-      const cueSample = Math.round((targetTrack.optimalMixInBar - 1) * 4 * spb);
-      if (cueSample < targetTrack.totalSamples * 0.35) {
-        this.seekOverviewNeedleDrop(inDeck, cueSample, true);
-      }
-    }
-
-    if (!this.state.decks[inDeck].syncEnabled) {
-      this.toggleDeckSync(inDeck);
-    }
-    if (this.state.decks[inDeck].transportState !== 'PLAYING_LATCHED') {
-      this.pressPlayPause(inDeck, true);
+    if (needsNativeAsyncLoad) {
+      this.transitionLoadingLock = { targetTrackId: targetTrack.id, startedMs: nowMs };
+      this.pendingDeckReadyCallbacks[inDeck] = {
+        trackId: targetTrack.id,
+        fn: armAndStartIncomingDeck,
+      };
+    } else {
+      armAndStartIncomingDeck();
     }
 
     const bpmFrom = Math.round(outTrack?.bpm ?? 124);
@@ -2747,6 +2807,13 @@ export class BoothStore {
       return;
     }
 
+    if (this.transitionLoadingLock) {
+      if (performance.now() - this.transitionLoadingLock.startedMs < 8000) {
+        return;
+      }
+      this.transitionLoadingLock = null;
+    }
+
     // Active transition interpolation
     const t = Math.min(1, am.transitionProgress + dt / Math.max(1, am.transitionDurationSec));
     const rem = Math.max(0, (1 - t) * am.transitionDurationSec);
@@ -2803,34 +2870,111 @@ export class BoothStore {
     };
 
     const nowMs = performance.now();
-    if (nowMs - this.lastAutoMixRtDispatchMs >= 33 || t >= 1) {
+    if (nowMs - this.lastAutoMixRtDispatchMs >= 33 && t < 1) {
       this.lastAutoMixRtDispatchMs = nowMs;
       const rOut = toRustDeck(outDeckId);
       const rIn = toRustDeck(inDeckId);
-      engineBridge.dispatchRtCommand({ type: 'set_channel_fader', deck: rOut, value: faderOut, from_hardware: false });
-      engineBridge.dispatchRtCommand({ type: 'set_channel_fader', deck: rIn, value: faderIn, from_hardware: false });
-      engineBridge.dispatchRtCommand({ type: 'set_eq_band_db', deck: rOut, band: 'low', db: lowOut, from_hardware: false });
-      engineBridge.dispatchRtCommand({ type: 'set_eq_band_db', deck: rIn, band: 'low', db: lowIn, from_hardware: false });
-      engineBridge.dispatchRtCommand({ type: 'set_filter_norm', deck: rOut, norm: filterOut, from_hardware: false });
-      engineBridge.dispatchRtCommand({ type: 'set_dub_echo_send', deck: rOut, send: echoOut });
+      const batch: Array<Record<string, unknown>> = [];
+      const pushDelta = (
+        key: string,
+        val: number,
+        eps: number,
+        cmd: Record<string, unknown>,
+      ) => {
+        const prev = this.lastAutoMixCmdSnapshot[key];
+        if (prev === undefined || Math.abs(prev - val) > eps) {
+          this.lastAutoMixCmdSnapshot[key] = val;
+          batch.push(cmd);
+        }
+      };
+
+      pushDelta('fOut', faderOut, 0.002, {
+        type: 'set_channel_fader',
+        deck: rOut,
+        value: faderOut,
+        from_hardware: false,
+      });
+      pushDelta('fIn', faderIn, 0.002, {
+        type: 'set_channel_fader',
+        deck: rIn,
+        value: faderIn,
+        from_hardware: false,
+      });
+      pushDelta('lOut', lowOut, 0.05, {
+        type: 'set_eq_band_db',
+        deck: rOut,
+        band: 'low',
+        db: lowOut,
+        from_hardware: false,
+      });
+      pushDelta('lIn', lowIn, 0.05, {
+        type: 'set_eq_band_db',
+        deck: rIn,
+        band: 'low',
+        db: lowIn,
+        from_hardware: false,
+      });
+      pushDelta('fltOut', filterOut, 0.003, {
+        type: 'set_filter_norm',
+        deck: rOut,
+        norm: filterOut,
+        from_hardware: false,
+      });
+      pushDelta('echoOut', echoOut, 0.003, {
+        type: 'set_dub_echo_send',
+        deck: rOut,
+        send: echoOut,
+      });
       if (am.vibe === 'vocal_mashup') {
-        engineBridge.dispatchRtCommand({ type: 'set_stem_gain', deck: rOut, stem: 'drums', gain: drumsOut, from_hardware: false });
-        engineBridge.dispatchRtCommand({ type: 'set_stem_gain', deck: rOut, stem: 'bass', gain: bassOut, from_hardware: false });
-        engineBridge.dispatchRtCommand({ type: 'set_stem_gain', deck: rOut, stem: 'vocals', gain: vocalsOut, from_hardware: false });
+        pushDelta('drumsOut', drumsOut, 0.003, {
+          type: 'set_stem_gain',
+          deck: rOut,
+          stem: 'drums',
+          gain: drumsOut,
+          from_hardware: false,
+        });
+        pushDelta('bassOut', bassOut, 0.003, {
+          type: 'set_stem_gain',
+          deck: rOut,
+          stem: 'bass',
+          gain: bassOut,
+          from_hardware: false,
+        });
+        pushDelta('vocalsOut', vocalsOut, 0.003, {
+          type: 'set_stem_gain',
+          deck: rOut,
+          stem: 'vocals',
+          gain: vocalsOut,
+          from_hardware: false,
+        });
+      }
+      if (batch.length > 0) {
+        engineBridge.dispatchRtCommandsBatch(batch);
       }
     }
 
     if (t >= 1) {
-      // Transition complete -> promote incoming deck & cue next track onto standby deck!
-      this.commit({
-        ...this.state,
-        decks: nextDecks,
-      });
+      this.lastAutoMixCmdSnapshot = {};
+      const completionBatch: Array<Record<string, unknown>> = [];
       if (this.state.decks[outDeckId].transportState === 'PLAYING_LATCHED') {
-        this.pressPlayPause(outDeckId, true);
+        this.markLocalDeckCommand(outDeckId);
+        completionBatch.push({
+          type: 'play_toggle',
+          deck: toRustDeck(outDeckId),
+          shift_override: true,
+        });
       }
-      this.resetDeckUnity(outDeckId, 0.0);
-      this.resetDeckUnity(inDeckId, 1.0);
+      completionBatch.push(...this.buildDeckUnityCommands(outDeckId, 0.0));
+      completionBatch.push(...this.buildDeckUnityCommands(inDeckId, 1.0));
+      completionBatch.push({ type: 'set_master_deck', deck: toRustDeck(inDeckId) });
+      engineBridge.dispatchRtCommandsBatch(completionBatch);
+
+      this.state = { ...this.state, decks: nextDecks };
+      if (this.state.decks[outDeckId].transportState === 'PLAYING_LATCHED') {
+        this.updateDeck(outDeckId, (d) => ({ ...d, transportState: 'PAUSED_AWAY' }));
+      }
+      this.resetDeckUnity(outDeckId, 0.0, false);
+      this.resetDeckUnity(inDeckId, 1.0, false);
       this.setMasterDeck(inDeckId);
 
       const curIdx = am.queueIndex;
@@ -2841,7 +2985,7 @@ export class BoothStore {
       const nextFollowTrack = this.findTrackById(nextFollowId);
       if (nextFollowTrack && am.queueTrackIds.length >= 2) {
         this.loadTrackToDeck(outDeckId, nextFollowTrack, true);
-        this.resetDeckUnity(outDeckId, 0.0);
+        this.resetDeckUnity(outDeckId, 0.0, false);
       }
 
       const promotedTrack = this.state.decks[inDeckId].track;
@@ -2864,7 +3008,7 @@ export class BoothStore {
       return;
     }
 
-    this.commit({
+    this.commitStateThrottled({
       ...this.state,
       autoMix: {
         ...this.state.autoMix,
@@ -3147,6 +3291,7 @@ export class BoothStore {
 
     const now = performance.now();
     let decksChanged = false;
+    let urgentDeckChange = false;
     const nextDecks = { ...this.state.decks };
 
     for (const id of ['A', 'B', 'C', 'D'] as DeckId[]) {
@@ -3177,6 +3322,15 @@ export class BoothStore {
           ? Math.max(-26, Math.min(6, td.eqLowDb))
           : cur.eqLowDb;
       const nextMasterFlag = pkt.masterDeck ? pkt.masterDeck === id : cur.isMaster;
+
+      if (
+        nextTransport !== cur.transportState ||
+        nextClip !== cur.clipLatched ||
+        nextLockNotice !== cur.lockNotice ||
+        nextMasterFlag !== cur.isMaster
+      ) {
+        urgentDeckChange = true;
+      }
 
       if (
         Math.abs(nextPlayhead - cur.playheadSample) > 0.5 ||
@@ -3264,66 +3418,98 @@ export class BoothStore {
         ? Number(pkt.masterTruePeakDbtp.toFixed(2))
         : this.state.decks.A.track?.truePeakDbtp ?? -1.0;
 
-    this.idleTelemetryCounter++;
-    const shouldCommitIdle =
-      !this.state.nativeEngineActive ||
-      this.state.masterDrawerOpen ||
-      this.idleTelemetryCounter % 4 === 0;
+    const nextRecordingActive =
+      typeof pkt.isRecording === 'boolean' ? pkt.isRecording : this.state.recordingActive;
+    const nextAutoCarveEnabled = pkt.autoCarve
+      ? performance.now() - this.lastAutoCarveCmdMs < 120
+        ? this.state.autoCarve.enabled
+        : pkt.autoCarve.enabled
+      : this.state.autoCarve.enabled;
+    const nextAutoCarveVocal = pkt.autoCarve
+      ? Math.abs(pkt.autoCarve.activeVocalDuckDb)
+      : this.state.autoCarve.activeVocalDuckDb;
+    const nextAutoCarveBass = pkt.autoCarve
+      ? Math.abs(pkt.autoCarve.activeBassDuckDb)
+      : this.state.autoCarve.activeBassDuckDb;
+    const autoCarveChanged =
+      nextAutoCarveEnabled !== this.state.autoCarve.enabled ||
+      Math.abs(nextAutoCarveVocal - this.state.autoCarve.activeVocalDuckDb) > 0.15 ||
+      Math.abs(nextAutoCarveBass - this.state.autoCarve.activeBassDuckDb) > 0.15;
 
-    if (
-      decksChanged ||
-      nextGhost !== this.state.ghostTransition ||
+    const visualActive =
+      this.state.masterDrawerOpen &&
+      (Array.isArray(pkt.spectrumDb) || Array.isArray(pkt.vectorscopePairs));
+
+    const urgentChange =
+      !this.state.nativeEngineActive ||
+      urgentDeckChange ||
+      nextGhost.status !== this.state.ghostTransition.status ||
+      nextGhost.humanOverrideMask !== this.state.ghostTransition.humanOverrideMask ||
       pkt.xruns !== this.state.xrunCount ||
       nextManualOverride !== this.state.manualOverrideActive ||
-      shouldCommitIdle
+      nextRecordingActive !== this.state.recordingActive ||
+      autoCarveChanged ||
+      this.state.nativeBackendMode !== pkt.backendMode;
+
+    // Zero idle commit churn when paused and visual drawer closed
+    if (
+      !urgentChange &&
+      !decksChanged &&
+      nextGhost === this.state.ghostTransition &&
+      !visualActive
     ) {
-      this.commit({
-        ...this.state,
-        nativeEngineActive: true,
-        nativeBackendMode: pkt.backendMode,
-        audioDriverMode: driverMode,
-        sampleRateHz: pkt.sampleRateHz,
-        bufferFrames: pkt.bufferFrames,
-        sampleClock: pkt.sampleClock,
-        callbacksExecuted: pkt.callbacksExecuted,
-        callbackP50Us: pkt.p50Us,
-        callbackP99Us: pkt.p99Us,
-        callbackMaxUs: pkt.maxUs,
-        masterBpm: pkt.masterBpm > 30 ? pkt.masterBpm : this.state.masterBpm,
-        masterLufsIntegrated: liveIntegrated,
-        masterLufsShortTerm: liveShortTerm,
-        masterLufsMomentary: liveMomentary,
-        masterDbtp: liveDbtp,
-        phaseCorrelation:
-          typeof pkt.phaseCorrelation === 'number'
-            ? pkt.phaseCorrelation
-            : this.state.phaseCorrelation,
-        spectrumDb: Array.isArray(pkt.spectrumDb) ? pkt.spectrumDb : this.state.spectrumDb,
-        vectorscopePairs: Array.isArray(pkt.vectorscopePairs)
-          ? pkt.vectorscopePairs
-          : this.state.vectorscopePairs,
-        xrunCount: pkt.xruns,
-        autoCarve: pkt.autoCarve
-          ? {
-              ...this.state.autoCarve,
-              enabled:
-                performance.now() - this.lastAutoCarveCmdMs < 120
-                  ? this.state.autoCarve.enabled
-                  : pkt.autoCarve.enabled,
-              activeVocalDuckDb: Math.abs(pkt.autoCarve.activeVocalDuckDb),
-              activeBassDuckDb: Math.abs(pkt.autoCarve.activeBassDuckDb),
-            }
-          : this.state.autoCarve,
-        recordingActive:
-          typeof pkt.isRecording === 'boolean' ? pkt.isRecording : this.state.recordingActive,
-        recordingElapsedSec:
-          typeof pkt.recordedSeconds === 'number' && pkt.recordedSeconds > 0
-            ? pkt.recordedSeconds
-            : this.state.recordingElapsedSec,
-        manualOverrideActive: nextManualOverride,
-        ghostTransition: nextGhost,
-        decks: decksChanged ? nextDecks : this.state.decks,
-      });
+      return;
+    }
+
+    const nextState: BoothEngineState = {
+      ...this.state,
+      nativeEngineActive: true,
+      nativeBackendMode: pkt.backendMode,
+      audioDriverMode: driverMode,
+      sampleRateHz: pkt.sampleRateHz,
+      bufferFrames: pkt.bufferFrames,
+      sampleClock: pkt.sampleClock,
+      callbacksExecuted: pkt.callbacksExecuted,
+      callbackP50Us: pkt.p50Us,
+      callbackP99Us: pkt.p99Us,
+      callbackMaxUs: pkt.maxUs,
+      masterBpm: pkt.masterBpm > 30 ? pkt.masterBpm : this.state.masterBpm,
+      masterLufsIntegrated: liveIntegrated,
+      masterLufsShortTerm: liveShortTerm,
+      masterLufsMomentary: liveMomentary,
+      masterDbtp: liveDbtp,
+      phaseCorrelation:
+        typeof pkt.phaseCorrelation === 'number'
+          ? pkt.phaseCorrelation
+          : this.state.phaseCorrelation,
+      spectrumDb: Array.isArray(pkt.spectrumDb) ? pkt.spectrumDb : this.state.spectrumDb,
+      vectorscopePairs: Array.isArray(pkt.vectorscopePairs)
+        ? pkt.vectorscopePairs
+        : this.state.vectorscopePairs,
+      xrunCount: pkt.xruns,
+      autoCarve: pkt.autoCarve
+        ? {
+            ...this.state.autoCarve,
+            enabled: nextAutoCarveEnabled,
+            activeVocalDuckDb: nextAutoCarveVocal,
+            activeBassDuckDb: nextAutoCarveBass,
+          }
+        : this.state.autoCarve,
+      recordingActive: nextRecordingActive,
+      recordingElapsedSec:
+        typeof pkt.recordedSeconds === 'number' && pkt.recordedSeconds > 0
+          ? pkt.recordedSeconds
+          : this.state.recordingElapsedSec,
+      manualOverrideActive: nextManualOverride,
+      ghostTransition: nextGhost,
+      decks: decksChanged ? nextDecks : this.state.decks,
+    };
+
+    if (urgentChange) {
+      this.lastTelemetryNotifyMs = now;
+      this.commit(nextState);
+    } else {
+      this.commitStateThrottled(nextState, 32);
     }
   }
 
@@ -3338,7 +3524,7 @@ export class BoothStore {
 
     if (this.state.nativeEngineActive) {
       if (this.state.recordingActive) {
-        this.commit({
+        this.commitStateThrottled({
           ...this.state,
           recordingElapsedSec: this.state.recordingElapsedSec + dt,
         });

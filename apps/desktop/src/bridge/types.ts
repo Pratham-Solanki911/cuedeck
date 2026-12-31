@@ -489,6 +489,8 @@ export interface OpenDjPreloadApi {
   runDemucsStems?: (trackId: string) => Promise<{ ok: boolean; message: string }>;
   getPathForFile?: (file: File) => string;
   dispatchCommand: (cmd: Record<string, unknown>) => Promise<void>;
+  dispatchCommandsBatch?: (cmds: Array<Record<string, unknown>>) => void;
+  setVisualMetering?: (active: boolean) => void;
   stageTransaction?: (req: GhostStageRequest) => Promise<GhostStageResponse>;
   approveTransaction?: (txId?: string) => Promise<void>;
   abortTransaction?: (txId?: string) => Promise<void>;

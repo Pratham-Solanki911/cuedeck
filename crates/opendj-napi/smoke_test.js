@@ -148,13 +148,16 @@ async function main() {
 
   await new Promise((r) => setTimeout(r, 50));
 
-  engine.dispatchCommand({ type: 'set_pitch_ratio', deck: 'deck_a', ratio: 1.02 });
-  engine.dispatchCommand({ type: 'set_key_lock', deck: 'deck_a', enabled: true });
-  engine.dispatchCommand({ type: 'set_stem_gain', deck: 'deck_a', stem: 'bass', gain: 0.0 });
-  engine.dispatchCommand({ type: 'set_dub_echo_send', deck: 'deck_a', send: 0.35 });
-  engine.dispatchCommand({ type: 'set_auto_carve', enabled: true, vocalDuckDb: 3.5, bassDuckDb: 4.0 });
-  engine.dispatchCommand({ type: 'play_toggle', deck: 'deck_a', shift_override: true });
-  engine.dispatchCommand({ type: 'auto_loop', deck: 'deck_a', beats: 4.0 });
+  const batchCount = engine.dispatchCommandsBatch([
+    { type: 'set_pitch_ratio', deck: 'deck_a', ratio: 1.02 },
+    { type: 'set_key_lock', deck: 'deck_a', enabled: true },
+    { type: 'set_stem_gain', deck: 'deck_a', stem: 'bass', gain: 0.0 },
+    { type: 'set_dub_echo_send', deck: 'deck_a', send: 0.35 },
+    { type: 'set_auto_carve', enabled: true, vocalDuckDb: 3.5, bassDuckDb: 4.0 },
+    { type: 'play_toggle', deck: 'deck_a', shift_override: true },
+    { type: 'auto_loop', deck: 'deck_a', beats: 4.0 },
+  ]);
+  assert.strictEqual(batchCount, 7, 'dispatchCommandsBatch must return count');
 
   const staged = engine.stageTransaction({
     tx_id: 'node_smoke_tx1',
