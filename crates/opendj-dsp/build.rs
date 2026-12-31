@@ -19,7 +19,7 @@ fn main() {
             .flag("/std:c++17")
             .flag("/EHsc")
             .flag("/O2")
-            .flag("/fp:fast");
+            .flag("/fp:precise");
     } else {
         build
             .flag("-std=c++17")

@@ -1,6 +1,6 @@
 # CueDeck User Guide
 
-This manual covers setup, live mixing, stem isolation, Cross-Deck Auto-Carve, broadcast metering, AI Set Architect exports, and keyboard shortcuts for **CueDeck v0.2.0**.
+This manual covers setup, live mixing, stem isolation, Cross-Deck Auto-Carve, broadcast metering, AI Set Architect exports, and keyboard shortcuts for **CueDeck v0.2.1**.
 
 ---
 
