@@ -218,3 +218,47 @@ export const CommandGlyph: React.FC<IconProps> = ({ size = 13, label }) => (
     <path d="M8 4.8v6.4M4.8 8h6.4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
   </svg>
 );
+
+export const NextMixGlyph: React.FC<IconProps> = ({ size = 14, label }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 16 16"
+    fill="none"
+    aria-hidden={label ? undefined : true}
+    aria-label={label}
+    role={label ? 'img' : undefined}
+  >
+    <polygon points="3,3.5 9.5,8 3,12.5" fill="currentColor" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
+    <line x1="12" y1="3.5" x2="12" y2="12.5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+  </svg>
+);
+
+export const VolumeGlyph: React.FC<IconProps> = ({ size = 14, label }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 16 16"
+    fill="none"
+    aria-hidden={label ? undefined : true}
+    aria-label={label}
+    role={label ? 'img' : undefined}
+  >
+    <polygon points="2.5,6 5.5,6 9,3 9,13 5.5,10 2.5,10" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" fill="currentColor" />
+    <path d="M11.5 5.5a3.5 3.5 0 0 1 0 5M13.2 4a5.5 5.5 0 0 1 0 8" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+  </svg>
+);
+
+export const PlusGlyph: React.FC<IconProps> = ({ size = 13, label }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 16 16"
+    fill="none"
+    aria-hidden={label ? undefined : true}
+    aria-label={label}
+    role={label ? 'img' : undefined}
+  >
+    <path d="M8 3v10M3 8h10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+  </svg>
+);

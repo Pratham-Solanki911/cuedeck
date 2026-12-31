@@ -270,6 +270,28 @@ impl RtDeck {
         }
     }
 
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        let sr = sample_rate.max(8000.0);
+        if (self.sample_rate - sr).abs() < 1.0 {
+            return;
+        }
+        self.sample_rate = sr;
+        self.scrub_lpf_alpha = 1.0 - (-1.0 / (0.005 * (sr as f64))).exp();
+        self.inertia_decay_coeff = (-1.0 / (0.180 * (sr as f64))).exp();
+        let (low_mid, mid_high) = self.eq.crossovers_hz();
+        let (low_db, mid_db, high_db) = self.eq.gains_db();
+        let (lk, mk, hk) = self.eq.kills();
+        self.eq = Lr4IsolatorEq::new(sr);
+        self.eq.set_crossovers(low_mid, mid_high);
+        self.eq.set_gains_db(low_db, mid_db, high_db);
+        self.eq.set_kills(lk, mk, hk);
+        let flt_norm = self.filter.current_norm();
+        self.filter = BipolarChannelFilter::new(sr);
+        self.filter.set_norm(flt_norm);
+        self.stem_isolator = RtStemIsolator::new(sr);
+        self.dub_echo = DubEchoDelay::new(sr);
+    }
+
     #[inline]
     pub fn min_loop_samples(&self) -> u64 {
         // >= 10 ms hard floor (`ux_and_micro_spec.md` §4.3)
@@ -460,6 +482,16 @@ impl RtDeck {
         }
         self.stem_isolator.reset();
         self.dub_echo.reset();
+        // Reset mixer strip exit-wash DSP state cleanly on incoming/standby track loads
+        self.eq.set_gains_db(0.0, 0.0, 0.0);
+        self.eq.set_kills(false, false, false);
+        self.eq.reset();
+        self.filter.set_norm(0.0);
+        self.filter.reset();
+        for g in &mut self.stem_gains {
+            g.snap(1.0);
+        }
+        self.fx_dub_echo_send.snap(0.0);
         true
     }
 

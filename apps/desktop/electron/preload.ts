@@ -13,6 +13,7 @@ import {
   GhostStageResponse,
   LiveEngineTelemetryPacket,
   McpAuditEntry,
+  MixVibeId,
   OpenDjPreloadApi,
   PersistedPreferences,
   RecordingResult,
@@ -117,6 +118,10 @@ const api: OpenDjPreloadApi = {
     ipcRenderer.invoke('opendj:stop-recording', stateSnapshot),
   exportArrangeMix: (req: ArrangeExportRequest): Promise<RecordingResult> =>
     ipcRenderer.invoke('opendj:export-arrange-mix', req),
+  exportPlaylistMix: (req: { trackIds: string[]; vibe: MixVibeId }): Promise<RecordingResult> =>
+    ipcRenderer.invoke('opendj:export-playlist-mix', req),
+  scanMusicFolder: (): Promise<TrackMetadata[]> =>
+    ipcRenderer.invoke('opendj:scan-music-folder'),
   exportCueSheet: (plan: SetArchitectPlan): Promise<RecordingResult> =>
     ipcRenderer.invoke('opendj:export-cue-sheet', plan),
   getPreferences: (): Promise<PersistedPreferences> => ipcRenderer.invoke('opendj:get-preferences'),

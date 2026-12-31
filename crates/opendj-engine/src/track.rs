@@ -711,6 +711,7 @@ enum DiskJob {
 /// `262,144`-frame `rtrb` Stream Buffer Pre-Filler, and Wait-Free Asset Retire/GC Collector.
 pub struct DiskWorkerHandle {
     job_tx: mpsc::Sender<DiskJob>,
+    engine_sample_rate: Arc<std::sync::atomic::AtomicU32>,
     stop_flag: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -726,6 +727,8 @@ impl DiskWorkerHandle {
         let (job_tx, job_rx) = mpsc::channel::<DiskJob>();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
+        let sr_atomic = Arc::new(std::sync::atomic::AtomicU32::new(engine_sample_rate.max(8000)));
+        let sr_clone = Arc::clone(&sr_atomic);
 
         let join_handle = thread::Builder::new()
             .name("opendj-disk-gc-t2".to_string())
@@ -736,6 +739,7 @@ impl DiskWorkerHandle {
                         drop(retired);
                     }
 
+                    let target_sr = sr_clone.load(Ordering::Acquire);
                     // 2. Poll decode / load requests with short timeout to keep retire queue serviced
                     match job_rx.recv_timeout(Duration::from_millis(10)) {
                         Ok(DiskJob::LoadFile {
@@ -744,7 +748,7 @@ impl DiskWorkerHandle {
                             shift_override,
                             reply,
                         }) => {
-                            let res = decode_and_analyze_file(&path, engine_sample_rate);
+                            let res = decode_and_analyze_file(&path, target_sr);
                             match res {
                                 Ok((track_arc, output)) => {
                                     let _ = analysis_tx.send(LoadedDeckAnalysis {
@@ -790,7 +794,7 @@ impl DiskWorkerHandle {
                                 &bass_path,
                                 &vocals_path,
                                 &other_path,
-                                engine_sample_rate,
+                                target_sr,
                             );
                             match res {
                                 Ok((track_arc, output)) => {
@@ -838,9 +842,15 @@ impl DiskWorkerHandle {
 
         Self {
             job_tx,
+            engine_sample_rate: sr_atomic,
             stop_flag,
             join_handle: Some(join_handle),
         }
+    }
+
+    pub fn set_sample_rate(&self, sample_rate: u32) {
+        self.engine_sample_rate
+            .store(sample_rate.max(8000), Ordering::Release);
     }
 
     /// Submits a track decode + load job to Thread 2 and returns a receiver for async completion.

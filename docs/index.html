@@ -6,7 +6,7 @@
     <title>CueDeck Documentation: Real-Time Rust DJ Engine and MCP Studio</title>
     <meta
       name="description"
-      content="Official documentation for CueDeck v0.2.1: zero-allocation Rust audio engine, 4-stem isolation, Cross-Deck Auto-Carve, tool-calling AI Co-Pilot, and 14-tool MCP studio."
+      content="Official documentation for CueDeck v0.3.0: AutoMix home player for any music folder, zero-allocation Rust DSP, 4-stem isolation, Cross-Deck Auto-Carve, and 14-tool MCP studio."
     />
     <link rel="stylesheet" href="./styles.css" />
     <script defer src="./app.js"></script>
@@ -47,7 +47,7 @@
           </svg>
           <div>
             <div class="brand-title">CueDeck</div>
-            <div class="brand-version">v0.2.1 Documentation</div>
+            <div class="brand-version">v0.3.0 Documentation</div>
           </div>
         </a>
 
@@ -77,9 +77,12 @@
         <article class="doc-article is-wide">
           <h1>CueDeck Documentation</h1>
           <p class="lead">
-            Real-time Rust audio mixing, 4-stem isolation, Cross-Deck Auto-Carve DSP, a built-in
-            multi-provider tool-calling DJ Co-Pilot, and a 14-tool Model Context Protocol (MCP)
-            server for Windows, macOS, and Linux.
+            Drop in MP3, WAV, FLAC, OGG, or M4A tracks (or auto-load <code>~/Music</code>), click
+            <strong>Play AutoMix</strong>, pick a Mix Vibe (<strong>Smooth Blend</strong>,
+            <strong>Party Drop</strong>, <strong>Vocal Mashup</strong>, or
+            <strong>Chill Radio</strong>), or steer transitions with Claude, ChatGPT, Gemini, or
+            local Ollama. Switch to <strong>Library</strong>, <strong>Studio</strong>, or
+            <strong>Pro Decks</strong> whenever you want manual control.
           </p>
 
           <div class="hero-banner">
@@ -124,11 +127,12 @@
           <h2 id="quickstart">3-Minute Installation and Audio Setup</h2>
           <p>
             Download the native installer for your operating system from
-            <a href="https://github.com/Pratham-Solanki911/cuedeck/releases/latest">GitHub Releases</a>
-            (Windows <code>CueDeck-Setup-0.2.1-x64.exe</code> NSIS installer or
-            <code>CueDeck-0.2.1-win-x64.zip</code> portable archive, macOS <code>.dmg</code> or
-            <code>.zip</code>, Linux <code>.AppImage</code> or <code>.deb</code>), or build directly
-            from source below.
+            <a href="https://github.com/Pratham-Solanki911/cuedeck/releases/latest">GitHub Releases</a>:
+            Windows <code>CueDeck-Setup-0.3.0-x64.exe</code> (NSIS installer) or
+            <code>CueDeck-0.3.0-win-x64.zip</code> (portable ZIP), macOS
+            <code>CueDeck-0.3.0-arm64.dmg</code>, or Linux
+            <code>CueDeck-0.3.0-linux-x86_64.AppImage</code> and
+            <code>CueDeck-0.3.0-linux-amd64.deb</code>.
           </p>
 
           <h3>macOS Installation (Apple Silicon &amp; Intel)</h3>
@@ -208,20 +212,19 @@
           <h2 id="choose-path">Choose Your Documentation Track</h2>
           <div class="route-grid">
             <a class="route-card" href="./user-guide.html">
-              <h3 class="route-card-title">Audio Mixers and DJs</h3>
+              <h3 class="route-card-title">Listeners, Studio &amp; Pro Decks</h3>
               <p class="route-card-desc">
-                Learn Quick Crate loading, Split-Cue routing, CDJ Cue/Play interlocks, 4-stem pads,
-                3/16 Dub Echo, BS.1770-4 scopes, Arrange exports, and two-handed QWERTY shortcuts.
+                Start with the AutoMix home player (Play AutoMix, Mix Next Now, 4 Mix Vibes, Smart
+                Harmonic Order), then explore Studio timeline exports and Pro Decks manual mixing.
               </p>
               <span class="route-card-meta">Open User Guide</span>
             </a>
 
             <a class="route-card" href="./ai-mcp.html">
-              <h3 class="route-card-title">AI Workflow Users</h3>
+              <h3 class="route-card-title">AI Co-Pilot &amp; MCP Users</h3>
               <p class="route-card-desc">
-                Run the built-in multi-provider DJ Co-Pilot (Acoustic Solver, Claude, OpenAI,
-                Gemini, OpenRouter, or Ollama) or 1-click install the 14-tool MCP server into
-                Claude Desktop, Cursor, Claude Code, and Codex CLI.
+                Steer mixes with the built-in multi-provider DJ Co-Pilot (Acoustic Solver, Claude,
+                OpenAI, Gemini, OpenRouter, or Ollama) or 1-click install the 14-tool MCP server.
               </p>
               <span class="route-card-meta">Open AI and MCP Reference</span>
             </a>
@@ -246,14 +249,25 @@
             </a>
           </div>
 
-          <h2 id="console-overview">Console Tour</h2>
+          <h2 id="console-overview">AutoMix Player &amp; Pro Decks Tour</h2>
+          <figure class="doc-figure">
+            <img
+              src="./assets/automix-home.png"
+              alt="CueDeck AutoMix home screen with Now Playing waveform, Up Next transition card, 4 Mix Vibes, AI steering bar, and AutoMix Queue"
+            />
+            <figcaption>
+              AutoMix home screen (<kbd>F1</kbd>): Continuous playlist mixing with Vocal Guard
+              Auto-Carve, 4 Mix Vibes, natural-language AI steering, and one-click WAV set export.
+            </figcaption>
+          </figure>
+
           <figure class="doc-figure">
             <img
               src="./assets/perform-console.png"
-              alt="CueDeck Perform Console with dual WebGPU spectral waveforms, jog platters, 4-stem pads, and channel mixer"
+              alt="CueDeck Pro Decks Console with dual WebGPU spectral waveforms, jog platters, 4-stem pads, and channel mixer"
             />
             <figcaption>
-              Perform view (<kbd>F2</kbd>): Dual 4-level WebGPU spectral waveforms, phrase markers,
+              Pro Decks view (<kbd>F2</kbd>): Dual 4-level WebGPU spectral waveforms, phrase markers,
               beat-phase jog platters, 4-stem pads, and LR4 isolator channel strips.
             </figcaption>
           </figure>

@@ -1,6 +1,6 @@
 # CueDeck Systems and DSP Architecture
 
-This document details the four-thread real-time architecture, lock-free telemetry layout, WebGPU waveform pipeline, bar-by-bar Acoustic DNA extraction, Cross-Deck Auto-Carve DSP, 10-lane piecewise choreography, and exact signal-processing equations implemented across `crates/opendj-dsp`, `crates/opendj-waveform`, `crates/opendj-engine`, `crates/opendj-napi`, and `apps/desktop`.
+This document details the four-thread real-time architecture, lock-free telemetry layout, WebGPU waveform pipeline, bar-by-bar Acoustic DNA extraction, Cross-Deck Auto-Carve DSP, 10-lane piecewise choreography, and exact signal-processing equations implemented in CueDeck `v0.3.0` across `crates/opendj-dsp`, `crates/opendj-waveform`, `crates/opendj-engine`, `crates/opendj-napi`, and `apps/desktop`.
 
 ---
 

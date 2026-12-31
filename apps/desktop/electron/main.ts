@@ -9,7 +9,7 @@ if (process.platform === 'win32') {
 }
 import { buildPhrases, WavFallbackEngine } from './wavFallbackEngine';
 import { GhostOverrideTracker, parseRustDeckId } from './ghostOverrideTracker';
-import { FallbackSessionWavRecorder, renderArrangeTransitionWav } from './mixdownWav';
+import { FallbackSessionWavRecorder, renderArrangeTransitionWav, renderPlaylistAutoMixWav } from './mixdownWav';
 import { McpJsonRpcRouter, McpRuntimeContext, startMcpHttpServer } from './mcpServer';
 import {
   clearEncryptedApiKey,
@@ -41,6 +41,7 @@ import {
   McpCapabilityConfig,
   MipmapLevelData,
   MipmapLevelSamples,
+  MixVibeId,
   NativeBackendMode,
   PersistedPreferences,
   RecordingResult,
@@ -265,15 +266,21 @@ function mapTransportFromCode(code: number, loaded: boolean): TransportState {
 function mapBackendDriverLabel(
   mode: NativeBackendMode,
 ): EngineHealthSnapshot['audioDriver'] {
+  if (process.platform === 'darwin') {
+    return 'CoreAudio (macOS)';
+  }
+  if (process.platform === 'linux') {
+    return 'PipeWire / ALSA';
+  }
   switch (mode) {
     case 'wasapi_exclusive':
       return 'WASAPI Exclusive';
     case 'wasapi_shared':
       return 'WASAPI Shared';
     case 'core_audio':
-      return 'CoreAudio Hog';
+      return 'CoreAudio (macOS)';
     case 'pipe_wire_alsa':
-      return 'PipeWire RT';
+      return 'PipeWire / ALSA';
     default:
       return 'WASAPI Shared';
   }
@@ -374,6 +381,11 @@ function tryLoadNativeEngine(): {
               deck: dk,
               enabled: id === 'B',
             });
+            engine.dispatchCommand({
+              type: 'set_on_air_lock',
+              deck: dk,
+              enabled: false,
+            });
           }
           engine.dispatchCommand({ type: 'set_master_deck', deck: 'deck_a' });
           const devices =
@@ -392,7 +404,7 @@ function synthesizeDemoClubWav(
   filePath: string,
   bpm: number,
   rootHz: number,
-  durationSec = 16,
+  durationSec = 40,
 ): void {
   if (fs.existsSync(filePath)) return;
   const sampleRate = 48000;
@@ -416,33 +428,66 @@ function synthesizeDemoClubWav(
   buf.writeUInt32LE(dataBytes, 40);
 
   const beatDur = 60 / bpm;
+  const chordRatios = [1.0, 0.7937, 0.8909, 0.9438];
+  const leadScale = [2.0, 2.3784, 2.6697, 2.9966, 3.5636];
   let noiseSeed = Math.round(rootHz * 97);
 
   for (let i = 0; i < totalFrames; i++) {
     const t = i / sampleRate;
-    const beatPos = (t % beatDur) / beatDur;
-    const barPos = (t % (beatDur * 4)) / (beatDur * 4);
+    const totalBeats = t / beatDur;
+    const beatIdx = Math.floor(totalBeats);
+    const beatPos = totalBeats - beatIdx;
+    const barIdx = Math.floor(beatIdx / 4);
+    const sixteenthPos = (totalBeats * 4) % 1;
 
-    // Sub-bass kick transient + steady deep bass
-    const kickEnv = Math.exp(-beatPos * 10.5);
-    const kickFreq = 46 + 96 * Math.exp(-beatPos * 26);
-    const kick = Math.sin(2 * Math.PI * kickFreq * t) * kickEnv * 0.62;
+    // 1. Punchy sub-bass kick + rolling octave bassline
+    const kickEnv = Math.exp(-beatPos * 10.0);
+    const kickFreq = 45 + 102 * Math.exp(-beatPos * 28);
+    const kick = Math.sin(2 * Math.PI * kickFreq * t) * kickEnv * 0.56;
 
-    // Warm minor chord pad + offbeat synth pluck
-    const chord =
-      (Math.sin(2 * Math.PI * rootHz * t) * 0.16 +
-        Math.sin(2 * Math.PI * rootHz * 1.1892 * t) * 0.11 +
-        Math.sin(2 * Math.PI * rootHz * 1.4983 * t) * 0.10) *
-      (0.7 + 0.3 * Math.sin(2 * Math.PI * barPos));
+    const chordBase = rootHz * chordRatios[barIdx % chordRatios.length];
+    const bassEnv = beatPos > 0.45 ? Math.exp(-(beatPos - 0.45) * 6.5) : 0.25;
+    const bass = Math.sin(2 * Math.PI * (chordBase * 0.5) * t) * bassEnv * 0.24;
 
-    // Crisp offbeat hi-hat pulse
+    // 2. Crisp snare/clap on beats 2 & 4
     noiseSeed = (noiseSeed * 1664525 + 1013904223) >>> 0;
-    const noise = ((noiseSeed & 0xffff) / 32768 - 1) * 0.12;
-    const hatEnv = beatPos > 0.48 && beatPos < 0.62 ? Math.exp(-(beatPos - 0.48) * 32) : 0;
-    const hat = noise * hatEnv;
+    const white = (noiseSeed & 0xffff) / 32768 - 1;
+    const isBackbeat = beatIdx % 2 === 1;
+    const clapEnv = isBackbeat ? Math.exp(-beatPos * 18.0) : 0;
+    const clap = (white * 0.26 + Math.sin(2 * Math.PI * 195 * t) * 0.14) * clapEnv;
 
-    const l = Math.max(-0.95, Math.min(0.95, kick + chord + hat * 0.85));
-    const r = Math.max(-0.95, Math.min(0.95, kick + chord * 0.96 - hat * 0.85));
+    // 3. 16th-note hi-hats
+    const hatEnv = Math.exp(-sixteenthPos * 22.0) * (beatPos > 0.44 && beatPos < 0.58 ? 0.16 : 0.08);
+    const hat = white * hatEnv;
+
+    // 4. Warm stereo chord pad
+    const padL =
+      (Math.sin(2 * Math.PI * chordBase * t) * 0.13 +
+        Math.sin(2 * Math.PI * chordBase * 1.1892 * t) * 0.09 +
+        Math.sin(2 * Math.PI * chordBase * 1.4983 * t) * 0.08) *
+      (0.75 + 0.25 * Math.sin(2 * Math.PI * (t / (beatDur * 4))));
+    const padR =
+      (Math.sin(2 * Math.PI * (chordBase * 1.003) * t) * 0.13 +
+        Math.sin(2 * Math.PI * (chordBase * 1.192) * t) * 0.09 +
+        Math.sin(2 * Math.PI * (chordBase * 1.501) * t) * 0.08) *
+      (0.75 + 0.25 * Math.cos(2 * Math.PI * (t / (beatDur * 4))));
+
+    // 5. Distinct melodic lead phrase in bars 5..16 (for Auto-Carve & Vocal Mashup showcase)
+    let lead = 0;
+    if (barIdx >= 4 && barIdx < 16) {
+      const noteStep = Math.floor(totalBeats * 2) % 8;
+      const noteGate = (totalBeats * 2) % 1;
+      const leadFreq = chordBase * leadScale[(noteStep + barIdx) % leadScale.length];
+      const leadEnv = noteGate < 0.72 ? Math.exp(-noteGate * 3.8) : 0;
+      lead =
+        (Math.sin(2 * Math.PI * leadFreq * t) * 0.11 +
+          Math.sin(2 * Math.PI * leadFreq * 2.0 * t) * 0.03) *
+        leadEnv;
+    }
+
+    const fade = Math.min(1, t / 0.05, Math.max(0, (durationSec - t) / 0.25));
+    const l = Math.max(-0.94, Math.min(0.94, (kick + bass + clap * 0.9 + hat * 0.8 + padL + lead * 0.92) * fade));
+    const r = Math.max(-0.94, Math.min(0.94, (kick + bass + clap * 1.05 - hat * 0.8 + padR + lead * 1.05) * fade));
     const off = 44 + i * 4;
     buf.writeInt16LE(Math.round(l * 32767), off);
     buf.writeInt16LE(Math.round(r * 32767), off + 2);
@@ -462,10 +507,22 @@ function getDemoTracksDir(): string {
 
 function ensureSynthesizedDemoTracks(dir: string): void {
   try {
-    synthesizeDemoClubWav(path.join(dir, 'cuedeck_demo_obsidian_pulse.wav'), 124, 110, 16);
-    synthesizeDemoClubWav(path.join(dir, 'cuedeck_demo_subterranean_drift.wav'), 128, 123.47, 16);
+    synthesizeDemoClubWav(path.join(dir, 'cuedeck_demo_v3_midnight_drive.wav'), 124, 110, 40);
+    synthesizeDemoClubWav(path.join(dir, 'cuedeck_demo_v3_velvet_horizon.wav'), 126, 123.47, 40);
+    synthesizeDemoClubWav(path.join(dir, 'cuedeck_demo_v3_solar_echo.wav'), 128, 130.81, 40);
   } catch {
     // Non-fatal if userData is read-only
+  }
+}
+
+function scanUserMusicLibrary(): void {
+  try {
+    const musicDir = app.getPath('music');
+    if (musicDir && fs.existsSync(musicDir)) {
+      fallbackEngine.addMusicFolderShallow(musicDir, 60);
+    }
+  } catch {
+    // Ignore if ~/Music is unavailable in headless env
   }
 }
 
@@ -495,7 +552,8 @@ if (!app.isPackaged) {
     fallbackEngine.addWatchedFolder(devParentRoot);
   }
 }
-if (fallbackEngine.listTracks().length < 2) {
+scanUserMusicLibrary();
+if (fallbackEngine.listTracks().length < 3) {
   const demoDir = getDemoTracksDir();
   ensureSynthesizedDemoTracks(demoDir);
   fallbackEngine.addWatchedFolder(demoDir);
@@ -506,6 +564,24 @@ let nativeEngine: NativeOpenDjEngine | null = loadedNative.engine;
 const nativeAudioDevices: string[] = loadedNative.devices;
 
 function detectInitialDriverMode(): PersistedPreferences['audioDriverMode'] {
+  if (process.platform === 'darwin') {
+    if (nativeEngine) {
+      try {
+        const bm = String(((nativeEngine.getSnapshot().telemetry ?? {}) as Record<string, unknown>).backend_mode ?? '').toLowerCase();
+        if (bm === 'null_clock') return 'Null Clock';
+      } catch { /* ignore */ }
+    }
+    return 'CoreAudio (macOS)';
+  }
+  if (process.platform === 'linux') {
+    if (nativeEngine) {
+      try {
+        const bm = String(((nativeEngine.getSnapshot().telemetry ?? {}) as Record<string, unknown>).backend_mode ?? '').toLowerCase();
+        if (bm === 'null_clock') return 'Null Clock';
+      } catch { /* ignore */ }
+    }
+    return 'PipeWire / ALSA';
+  }
   if (!nativeEngine) return 'WASAPI Shared';
   try {
     const snap = nativeEngine.getSnapshot();
@@ -576,6 +652,12 @@ function loadPersistedPreferences(): void {
     if (fs.existsSync(file)) {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<PersistedPreferences>;
       persistedPreferences = { ...persistedPreferences, ...parsed };
+      if (
+        (process.platform === 'darwin' || process.platform === 'linux') &&
+        persistedPreferences.audioDriverMode.startsWith('WASAPI')
+      ) {
+        persistedPreferences.audioDriverMode = detectInitialDriverMode();
+      }
       for (const dir of persistedPreferences.watchedFolders) {
         fallbackEngine.addWatchedFolder(dir);
       }
@@ -1140,6 +1222,45 @@ function registerIpcHandlers(): void {
     }
     return listMergedTracks();
   });
+
+  ipcMain.handle('opendj:scan-music-folder', (): TrackMetadata[] => {
+    scanUserMusicLibrary();
+    return listMergedTracks();
+  });
+
+  ipcMain.handle(
+    'opendj:export-playlist-mix',
+    async (_event, req: { trackIds: string[]; vibe: MixVibeId }): Promise<RecordingResult> => {
+      try {
+        const all = listMergedTracks();
+        const byId = new Map(all.map((t) => [t.id, t]));
+        const queue = (req.trackIds ?? [])
+          .map((id) => byId.get(id))
+          .filter((t): t is TrackMetadata => Boolean(t));
+        const selected = queue.length > 0 ? queue : all;
+        const win = activeWindow ?? BrowserWindow.getFocusedWindow() ?? undefined;
+        const recDir = persistedPreferences.recordingsDir || getDefaultRecordingsDir();
+        fs.mkdirSync(recDir, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
+        const saveRes = await dialog.showSaveDialog(win as BrowserWindow, {
+          title: 'Export CueDeck AutoMix (.wav)',
+          defaultPath: path.join(recDir, `cuedeck-automix-${stamp}.wav`),
+          filters: [{ name: 'WAV Audio', extensions: ['wav'] }],
+        });
+        if (saveRes.canceled || !saveRes.filePath) {
+          return { ok: false, error: 'Export cancelled' };
+        }
+        const rendered = renderPlaylistAutoMixWav({
+          tracks: selected.map((t) => ({ filePath: t.filePath, bpm: t.bpm })),
+          vibe: req.vibe ?? 'smooth_blend',
+          outFilePath: saveRes.filePath,
+        });
+        return { ok: true, filePath: rendered.filePath, durationSec: rendered.durationSec };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
 
   ipcMain.handle('opendj:get-preferences', (): PersistedPreferences => {
     const prov: AiProviderId = persistedPreferences.aiProvider ?? 'acoustic_solver';
@@ -2059,8 +2180,9 @@ function buildNativeApplicationMenu(): void {
     {
       label: 'File',
       submenu: [
-        { label: 'Import Audio Files...', accelerator: 'CmdOrCtrl+O', click: () => sendAction('import-files') },
-        { label: 'Import Music Folder...', click: () => sendAction('import-folder') },
+        { label: 'Add Songs...', accelerator: 'CmdOrCtrl+O', click: () => sendAction('import-files') },
+        { label: 'Add Music Folder...', click: () => sendAction('import-folder') },
+        { label: 'Scan ~/Music Library', click: () => sendAction('scan-music') },
         { type: 'separator' },
         { label: 'Start / Stop Mix Recording', accelerator: 'CmdOrCtrl+R', click: () => sendAction('toggle-recording') },
         { type: 'separator' },
@@ -2072,9 +2194,10 @@ function buildNativeApplicationMenu(): void {
     {
       label: 'View',
       submenu: [
-        { label: 'Perform (Booth)', accelerator: 'F2', click: () => sendAction('view-perform') },
-        { label: 'Library (Crate)', accelerator: 'F1', click: () => sendAction('view-library') },
-        { label: 'Arrange (Timeline)', accelerator: 'F3', click: () => sendAction('view-arrange') },
+        { label: 'AutoMix (Home)', click: () => sendAction('view-automix') },
+        { label: 'Library', accelerator: 'F1', click: () => sendAction('view-library') },
+        { label: 'Studio (Timeline)', accelerator: 'F3', click: () => sendAction('view-arrange') },
+        { label: 'Pro Decks (Manual DJ)', accelerator: 'F2', click: () => sendAction('view-perform') },
         { type: 'separator' },
         { label: 'Toggle 2-Deck / 4-Deck', accelerator: 'Shift+F2', click: () => sendAction('toggle-4deck') },
         { label: 'Toggle Quick Crate Drawer', click: () => sendAction('toggle-quick-crate') },
@@ -2085,8 +2208,11 @@ function buildNativeApplicationMenu(): void {
       ],
     },
     {
-      label: 'Deck',
+      label: 'Playback',
       submenu: [
+        { label: 'Play / Pause AutoMix', click: () => sendAction('toggle-automix-play') },
+        { label: 'Mix Next Song Now', click: () => sendAction('mix-next-now') },
+        { type: 'separator' },
         { label: 'Emergency Manual Override', accelerator: 'Shift+Esc', click: () => sendAction('panic-override') },
       ],
     },
@@ -2101,7 +2227,7 @@ function buildNativeApplicationMenu(): void {
     {
       label: 'AI',
       submenu: [
-        { label: 'AI Command Spotlight', accelerator: 'CmdOrCtrl+K', click: () => sendAction('open-ai-spotlight') },
+        { label: 'AI Mix Assistant', accelerator: 'CmdOrCtrl+K', click: () => sendAction('open-ai-spotlight') },
         { label: 'Stage 16-Bar Bass Swap', click: () => sendAction('stage-ghost') },
         { label: 'Approve Staged Ghost', click: () => sendAction('approve-ghost') },
         { label: 'Abort Staged Ghost', click: () => sendAction('abort-ghost') },
@@ -2123,9 +2249,9 @@ function buildNativeApplicationMenu(): void {
             void dialog.showMessageBox(win as BrowserWindow, {
               type: 'info',
               title: 'About CueDeck',
-              message: 'CueDeck v0.2.0',
+              message: 'CueDeck v0.3.0',
               detail:
-                'Real-Time Rust Audio Mixing, 4-Stem Isolation & Beat-Quantized AI MCP Workstation\n\nLicense: MIT OR Apache-2.0\nhttps://github.com/Pratham-Solanki911/cuedeck',
+                'Effortless AI AutoMix Player & Real-Time Rust Audio Mixing Studio\n\nLicense: MIT OR Apache-2.0\nhttps://github.com/Pratham-Solanki911/cuedeck',
               icon: iconImg && !iconImg.isEmpty() ? iconImg : undefined,
               buttons: ['OK'],
             });

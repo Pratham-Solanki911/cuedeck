@@ -19,12 +19,17 @@ import {
   OVERRIDE_LANE_DECK_B_LOW,
   SharedTelemetryView,
 } from '../bridge/sharedMemory';
-import { BoothStore, computeDeckAudibleWeight } from '../engine/boothStore';
+import {
+  BoothStore,
+  computeDeckAudibleWeight,
+  detectDefaultDriverMode,
+} from '../engine/boothStore';
 import { sampleAtCursorX } from '../engine/waveformMath';
 import { WaveformWebGpuRenderer } from '../gpu/WaveformWebGpuRenderer';
 import { resolveHudMatchTrack } from '../components/BoothView';
 import { CenterMixer } from '../components/CenterMixer';
 import { GlobalTopRail } from '../components/GlobalTopRail';
+import { AutoMixView } from '../components/AutoMixView';
 import { computeLoudnessRangeLu } from '../components/MasterDrawer';
 import {
   MAIN_CURVE_Y_BOTTOM,
@@ -112,25 +117,27 @@ describe('CueDeck Desktop Booth Physics, Safety Interlocks & Bridge Suite', () =
     document.body.removeChild(searchInput);
   });
 
-  it('(b) Space key in F2 Booth triggers 0 transport mutations (while enabled in F3 Timeline)', () => {
+  it('(b) Spacebar toggles Play/Pause across AutoMix, Library, Pro Decks & Studio cleanly', () => {
     const store = new BoothStore(STANDALONE_FIXTURE_TRACKS);
     const controller = new BoothKeyboardController(store);
-    expect(store.getState().activeView).toBe('F2');
+    expect(store.getState().activeView).toBe('automix');
+    expect(store.getState().onAirLockEnabled).toBe(false);
 
-    let mutationsInF2 = 0;
-    const unsub = store.subscribe(() => {
-      mutationsInF2++;
-    });
-
+    // Spacebar starts AutoMix playback immediately on home screen
     controller.handleKeyDown(makeKeyEvent('keydown', ' ', { code: 'Space' }));
-    controller.handleKeyUp(makeKeyEvent('keyup', ' ', { code: 'Space' }));
-    unsub();
+    expect(store.getState().autoMix.runState).toBe('playing');
+    expect(store.getState().decks.A.transportState).toBe('PLAYING_LATCHED');
 
-    expect(mutationsInF2).toBe(0);
-    expect(store.getState().decks.A.transportState).toBe('STOPPED_AT_CUE');
-    expect(store.getState().decks.B.transportState).toBe('STOPPED_AT_CUE');
+    // Spacebar pauses AutoMix playback
+    controller.handleKeyDown(makeKeyEvent('keydown', ' ', { code: 'Space' }));
+    expect(store.getState().autoMix.runState).toBe('paused');
 
-    // Switch to F3 Timeline and verify Space toggles timeline audition cleanly
+    // Switch to F2 Pro Decks and verify Spacebar toggles Deck A directly when AutoMix is paused
+    store.setView('F2');
+    controller.handleKeyDown(makeKeyEvent('keydown', ' ', { code: 'Space' }));
+    expect(store.getState().decks.A.transportState).toBe('PLAYING_LATCHED');
+
+    // Switch to F3 Studio and verify Space toggles timeline audition cleanly
     store.setView('F3');
     expect(store.getState().timelinePlaying).toBe(false);
     controller.handleKeyDown(makeKeyEvent('keydown', ' ', { code: 'Space' }));
@@ -164,22 +171,30 @@ describe('CueDeck Desktop Booth Physics, Safety Interlocks & Bridge Suite', () =
     expect(store.getState().decks.A.transportState).toBe('PLAYING_LATCHED');
   });
 
-  it('(d) On-Air Lock blocks unmodified A when audible weight > 0.05 and allows Shift+A', () => {
+  it('(d) On-Air Lock is OFF by default for normal playback, and protects playing decks when opted in', () => {
     const store = new BoothStore(STANDALONE_FIXTURE_TRACKS);
     const controller = new BoothKeyboardController(store);
+    expect(store.getState().onAirLockEnabled).toBe(false);
 
-    // Start Deck A playing at audible weight > 0.05 (fader=1.0, crossfader=0.0 -> weight ~0.707)
+    // Play -> Seek -> Pause works immediately without Shift when On-Air Lock is OFF
+    controller.handleKeyDown(makeKeyEvent('keydown', 'a', { code: 'KeyA' }));
+    expect(store.getState().decks.A.transportState).toBe('PLAYING_LATCHED');
+    expect(store.seekOverviewNeedleDrop('A', 96000, false)).toBe(true);
+    controller.handleKeyDown(makeKeyEvent('keydown', 'a', { code: 'KeyA' }));
+    expect(store.getState().decks.A.transportState).toBe('PAUSED_AWAY');
+
+    // Enable On-Air Lock -> unmodified 'A' blocked while audible weight > 0.05; Shift+A overrides
+    store.toggleOnAirLock();
+    expect(store.getState().onAirLockEnabled).toBe(true);
     controller.handleKeyDown(makeKeyEvent('keydown', 'a', { code: 'KeyA' }));
     expect(store.getState().decks.A.transportState).toBe('PLAYING_LATCHED');
     const audibleWeight = computeDeckAudibleWeight(store.getState(), 'A');
     expect(audibleWeight).toBeGreaterThan(0.05);
 
-    // Unmodified 'A' MUST be blocked by On-Air Lock
     controller.handleKeyDown(makeKeyEvent('keydown', 'a', { code: 'KeyA', shiftKey: false }));
     expect(store.getState().decks.A.transportState).toBe('PLAYING_LATCHED');
     expect(store.getState().decks.A.lockNotice).toBe('ON-AIR LOCKED: HOLD SHIFT');
 
-    // Shift + A MUST override On-Air Lock and pause Deck A cleanly
     controller.handleKeyDown(makeKeyEvent('keydown', 'A', { code: 'KeyA', shiftKey: true }));
     expect(store.getState().decks.A.transportState).toBe('PAUSED_AWAY');
   });
@@ -1529,5 +1544,70 @@ describe('CueDeck Desktop Booth Physics, Safety Interlocks & Bridge Suite', () =
     const appCss = fs.readFileSync(path.resolve(__dirname, '../styles/app.css'), 'utf8');
     expect(appCss).toContain('.ghost-seam-bar.is-drawer-open');
     expect(appCss).toContain('.arrange-set-queue-scroll');
+  });
+
+  it('(y) v0.3.0 Consumer AutoMix Home, Platform Driver Labels, Mix Next Now & Continuous Track1->Track2->Track3 Transitions', () => {
+    // 1. Platform-accurate audio driver labels
+    expect(detectDefaultDriverMode('MacIntel')).toBe('CoreAudio (macOS)');
+    expect(detectDefaultDriverMode('darwin')).toBe('CoreAudio (macOS)');
+    expect(detectDefaultDriverMode('Linux x86_64')).toBe('PipeWire / ALSA');
+    expect(detectDefaultDriverMode('Win32')).toBe('WASAPI Shared');
+
+    // 2. Default home screen is AutoMix with On-Air Lock OFF
+    const store = new BoothStore(STANDALONE_FIXTURE_TRACKS);
+    expect(store.getState().activeView).toBe('automix');
+    expect(store.getState().onAirLockEnabled).toBe(false);
+    expect(store.getState().autoMix.queueTrackIds.length).toBe(4);
+
+    // 3. Start AutoMix -> plays Track 1 on Deck A and preloads Track 2 on Deck B
+    store.toggleAutoMixPlay();
+    expect(store.getState().autoMix.runState).toBe('playing');
+    expect(store.getState().decks.A.track?.id).toBe('track1');
+    expect(store.getState().decks.B.track?.id).toBe('track2');
+    expect(store.getState().autoCarve.enabled).toBe(true);
+
+    // 4. Click Mix Next Now -> triggers live 8s transition into Track 2 immediately
+    store.setMixVibe('vocal_mashup');
+    expect(store.mixNextNow()).toBe(true);
+    expect(store.getState().autoMix.runState).toBe('transitioning');
+    expect(store.getState().autoMix.transitionTargetTrackId).toBe('track2');
+    expect(store.getState().decks.B.transportState).toBe('PLAYING_LATCHED');
+
+    // Advance 8.6 seconds across frames -> Track 2 becomes activeDeck 'B' and Track 3 preloads onto Deck A!
+    for (let i = 0; i < 86; i++) {
+      store.stepFrame(0.1);
+    }
+    expect(store.getState().autoMix.runState).toBe('playing');
+    expect(store.getState().autoMix.activeDeck).toBe('B');
+    expect(store.getState().decks.B.track?.id).toBe('track2');
+    expect(store.getState().decks.A.track?.id).toBe('track3');
+    expect(store.getState().decks.A.channelFader).toBe(0);
+
+    // 5. AutoMixView renders cleanly with 0 <select> elements and named controls
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      flushSync(() => {
+        root.render(
+          React.createElement(AutoMixView, {
+            isActive: true,
+            state: store.getState(),
+            store,
+            tracks: STANDALONE_FIXTURE_TRACKS,
+            pyramids: {},
+          }),
+        );
+      });
+      expect(host.querySelectorAll('select').length).toBe(0);
+      expect(host.querySelector('input[aria-label="Seek Track Position"]')).not.toBeNull();
+      expect(host.querySelector('input[aria-label="Master Volume"]')).not.toBeNull();
+      expect(host.querySelector('input[aria-label="AI Mix Prompt"]')).not.toBeNull();
+    } finally {
+      flushSync(() => {
+        root.unmount();
+      });
+      document.body.removeChild(host);
+    }
   });
 });

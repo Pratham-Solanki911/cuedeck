@@ -1,6 +1,30 @@
 export type DeckId = 'A' | 'B' | 'C' | 'D';
-export type ViewId = 'F1' | 'F2' | 'F3';
+export type ViewId = 'automix' | 'F1' | 'F2' | 'F3';
 export type ThemeMode = 'dark';
+export type MixVibeId = 'smooth_blend' | 'party_drop' | 'vocal_mashup' | 'chill_radio';
+export type AutoMixRunState = 'idle' | 'playing' | 'transitioning' | 'paused';
+export type AudioDriverMode =
+  | 'CoreAudio (macOS)'
+  | 'PipeWire / ALSA'
+  | 'WASAPI Shared'
+  | 'WASAPI Exclusive'
+  | 'Null Clock';
+
+export interface AutoMixState {
+  queueTrackIds: string[];
+  queueIndex: number;
+  activeDeck: 'A' | 'B';
+  runState: AutoMixRunState;
+  vibe: MixVibeId;
+  transitionProgress: number;
+  transitionRemainingSec: number;
+  transitionTargetTrackId: string | null;
+  transitionDurationSec: number;
+  transitionStartSec: number;
+  plainEnglishReason: string;
+  smartOrdered: boolean;
+  aiPromptNotice: string | null;
+}
 
 export type TransportState =
   | 'UNLOADED'
@@ -350,7 +374,14 @@ export interface McpAuditEntry {
 
 export interface EngineHealthSnapshot {
   backendName: 'opendj-napi (Rust Native)' | 'Node WAV Mipmap Simulation Bridge';
-  audioDriver: 'WASAPI Exclusive' | 'WASAPI Shared' | 'ASIO' | 'CoreAudio Hog' | 'PipeWire RT';
+  audioDriver:
+    | 'CoreAudio (macOS)'
+    | 'PipeWire / ALSA'
+    | 'WASAPI Exclusive'
+    | 'WASAPI Shared'
+    | 'ASIO'
+    | 'CoreAudio Hog'
+    | 'PipeWire RT';
   nativeAddonLoaded?: boolean;
   nativeBackendMode?: NativeBackendMode;
   sampleRateHz: number;
@@ -390,7 +421,7 @@ export interface ArrangeExportRequest {
 }
 
 export interface PersistedPreferences {
-  audioDriverMode: 'WASAPI Exclusive' | 'WASAPI Shared' | 'Null Clock';
+  audioDriverMode: AudioDriverMode;
   audioDevice: string;
   splitCueMono: boolean;
   autoGainTargetLufs: number;
@@ -419,6 +450,8 @@ export interface OpenDjPreloadApi {
   startRecording?: (stateSnapshot?: Record<string, unknown>) => Promise<RecordingResult>;
   stopRecording?: (stateSnapshot?: Record<string, unknown>) => Promise<RecordingResult>;
   exportArrangeMix?: (req: ArrangeExportRequest) => Promise<RecordingResult>;
+  exportPlaylistMix?: (req: { trackIds: string[]; vibe: MixVibeId }) => Promise<RecordingResult>;
+  scanMusicFolder?: () => Promise<TrackMetadata[]>;
   exportCueSheet?: (plan: SetArchitectPlan) => Promise<RecordingResult>;
   getPreferences?: () => Promise<PersistedPreferences>;
   savePreferences?: (prefs: Partial<PersistedPreferences>) => Promise<PersistedPreferences>;

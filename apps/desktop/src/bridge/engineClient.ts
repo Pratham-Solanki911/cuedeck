@@ -14,6 +14,7 @@ import {
   McpAuditEntry,
   MipmapLevelData,
   MipmapLevelSamples,
+  MixVibeId,
   PersistedPreferences,
   PhraseSegment,
   RecordingResult,
@@ -216,7 +217,12 @@ export class EngineBridgeClient {
     }
     return {
       backendName: 'Node WAV Mipmap Simulation Bridge',
-      audioDriver: 'WASAPI Exclusive',
+      audioDriver:
+        typeof navigator !== 'undefined' && /mac/i.test(navigator.platform)
+          ? 'CoreAudio (macOS)'
+          : typeof navigator !== 'undefined' && /linux/i.test(navigator.platform)
+            ? 'PipeWire / ALSA'
+            : 'WASAPI Shared',
       sampleRateHz: 48000,
       bufferFrames: 128,
       roundTripLatencyMs: 2.67,
@@ -413,6 +419,31 @@ export class EngineBridgeClient {
       return window.opendjBridge.exportArrangeMix(req);
     }
     return { ok: false, error: 'WAV mixdown requires Electron desktop runtime' };
+  }
+
+  public async exportPlaylistMix(req: {
+    trackIds: string[];
+    vibe: MixVibeId;
+  }): Promise<RecordingResult> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.exportPlaylistMix === 'function'
+    ) {
+      return window.opendjBridge.exportPlaylistMix(req);
+    }
+    return { ok: false, error: 'Playlist WAV export requires Electron desktop runtime' };
+  }
+
+  public async scanMusicFolder(): Promise<TrackMetadata[]> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.scanMusicFolder === 'function'
+    ) {
+      return window.opendjBridge.scanMusicFolder();
+    }
+    return [];
   }
 
   public async exportCueSheet(plan: SetArchitectPlan): Promise<RecordingResult> {

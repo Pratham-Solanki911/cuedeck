@@ -1,18 +1,27 @@
 import React from 'react';
 import { BoothEngineState, BoothStore } from '../engine/boothStore';
-import { ViewId } from '../bridge/types';
-import { CommandGlyph, GearGlyph, LockGlyph, RecordDotGlyph } from './Icons';
+import { MixVibeId, ViewId } from '../bridge/types';
+import { CommandGlyph, GearGlyph, LockGlyph, PlusGlyph, RecordDotGlyph } from './Icons';
 
 interface GlobalTopRailProps {
   state: BoothEngineState;
   store: BoothStore;
+  onAddMusic?: () => void;
 }
 
 const WORKSPACE_TABS: Array<{ id: ViewId; label: string }> = [
-  { id: 'F2', label: 'Perform' },
+  { id: 'automix', label: 'AutoMix' },
   { id: 'F1', label: 'Library' },
-  { id: 'F3', label: 'Arrange' },
+  { id: 'F3', label: 'Studio' },
+  { id: 'F2', label: 'Pro Decks' },
 ];
+
+const VIBE_LABELS: Record<MixVibeId, string> = {
+  smooth_blend: 'Smooth Blend',
+  party_drop: 'Party Drop',
+  vocal_mashup: 'Vocal Mashup',
+  chill_radio: 'Chill Radio',
+};
 
 function formatRecTimer(sec: number): string {
   const m = Math.floor(sec / 60);
@@ -20,16 +29,18 @@ function formatRecTimer(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-export const GlobalTopRail: React.FC<GlobalTopRailProps> = ({ state, store }) => {
+export const GlobalTopRail: React.FC<GlobalTopRailProps> = ({ state, store, onAddMusic }) => {
   const leftLevel = Math.max(state.decks.A.peakMeterL, state.decks.B.peakMeterL);
   const rightLevel = Math.max(state.decks.A.peakMeterR, state.decks.B.peakMeterR);
   const ghostStaged = state.ghostTransition.status !== 'NONE';
+  const isProDecks = state.activeView === 'F2';
+  const am = state.autoMix;
 
   return (
     <header className="global-rail" role="banner">
-      {/* Cluster 1 (Left): CueDeck Brand Mark + Pure 3-Workspace Switcher + 2D|4D Segment */}
+      {/* Left: CueDeck Brand Mark + 4 Progressive Workspace Tabs + Pro Decks 2D/4D */}
       <div className="rail-zone rail-zone-left">
-        <div className="rail-brand-lockup" title="CueDeck — Real-Time Audio Mixing Workstation">
+        <div className="rail-brand-lockup" title="CueDeck — AI AutoMix & Audio Studio">
           <img
             src="./brand/cuedeck-mark.svg"
             width={18}
@@ -60,7 +71,7 @@ export const GlobalTopRail: React.FC<GlobalTopRailProps> = ({ state, store }) =>
           })}
         </nav>
 
-        {state.activeView === 'F2' && (
+        {isProDecks && (
           <div className="rail-deck-layout-switch" role="group" aria-label="Deck Layout Mode">
             <button
               type="button"
@@ -88,71 +99,104 @@ export const GlobalTopRail: React.FC<GlobalTopRailProps> = ({ state, store }) =>
         )}
       </div>
 
-      {/* Cluster 2 (Center): Master Tempo + Restrained Quantize + Live Mix Recorder */}
+      {/* Center: Pro Tempo/REC in Pro Decks, Calm Vibe Status in Consumer Tabs */}
       <div className="rail-zone rail-zone-center">
-        <div className="hw-pill rail-bpm-pill" title="Master Tempo Clock">
-          <span className="telemetry-num">{state.masterBpm.toFixed(2)} BPM</span>
-        </div>
+        {isProDecks ? (
+          <>
+            <div className="hw-pill rail-bpm-pill" title="Master Tempo Clock">
+              <span className="telemetry-num">{state.masterBpm.toFixed(2)} BPM</span>
+            </div>
 
-        <button
-          type="button"
-          className={`hw-btn rail-q-btn ${state.globalQuantize ? 'is-q-armed' : ''}`}
-          aria-pressed={state.globalQuantize}
-          title="Toggle Beat Quantize (Shift+Q)"
-          onClick={() => store.toggleGlobalQuantize()}
-        >
-          <span className={`q-led-dot ${state.globalQuantize ? 'is-on' : ''}`} aria-hidden="true" />
-          <span className="telemetry-num">Q</span>
-        </button>
+            <button
+              type="button"
+              className={`hw-btn rail-q-btn ${state.globalQuantize ? 'is-q-armed' : ''}`}
+              aria-pressed={state.globalQuantize}
+              title="Toggle Beat Quantize (Shift+Q)"
+              onClick={() => store.toggleGlobalQuantize()}
+            >
+              <span className={`q-led-dot ${state.globalQuantize ? 'is-on' : ''}`} aria-hidden="true" />
+              <span className="telemetry-num">Q</span>
+            </button>
 
-        <button
-          type="button"
-          className={`hw-btn rail-rec-btn ${state.recordingActive ? 'is-clip-active' : ''}`}
-          aria-pressed={state.recordingActive}
-          title={
-            state.lastRecordingNotice ??
-            'Record Live Mix to Stereo WAV (Ctrl+R)'
-          }
-          onClick={() => store.toggleRecording()}
-        >
-          <RecordDotGlyph active={state.recordingActive} size={10} />
-          <span>REC</span>
-          {state.recordingActive && (
-            <span className="telemetry-num">{formatRecTimer(state.recordingElapsedSec)}</span>
-          )}
-        </button>
+            <button
+              type="button"
+              className={`hw-btn rail-rec-btn ${state.recordingActive ? 'is-clip-active' : ''}`}
+              aria-pressed={state.recordingActive}
+              title={
+                state.lastRecordingNotice ??
+                'Record Live Mix to Stereo WAV (Ctrl+R)'
+              }
+              onClick={() => store.toggleRecording()}
+            >
+              <RecordDotGlyph active={state.recordingActive} size={10} />
+              <span>REC</span>
+              {state.recordingActive && (
+                <span className="telemetry-num">{formatRecTimer(state.recordingElapsedSec)}</span>
+              )}
+            </button>
+          </>
+        ) : (
+          <div
+            className={`hw-pill rail-vibe-pill ${
+              am.runState === 'transitioning' ? 'is-ghost-active' : ''
+            }`}
+          >
+            <span className="rail-divider-span">
+              {am.runState === 'transitioning'
+                ? `Mixing Now · ${Math.round(am.transitionProgress * 100)}%`
+                : VIBE_LABELS[am.vibe]}
+            </span>
+            <span className="telemetry-num">
+              {Math.round(state.masterBpm)} BPM
+            </span>
+          </div>
+        )}
       </div>
 
-      {/* Cluster 3–5 (Right): Live Headroom Pill | AI | Deck Lock | Preferences Cog */}
+      {/* Right: Pro Metering + LOCK in Pro Decks; + Add Music, AI & Preferences everywhere */}
       <div className="rail-zone rail-zone-right">
-        <button
-          type="button"
-          className={`hw-btn rail-meter-pill ${
-            state.masterDrawerOpen ? 'is-play-active' : ''
-          }`}
-          aria-expanded={state.masterDrawerOpen}
-          title="Toggle Master & Metering Drawer (F4)"
-          onClick={() => store.toggleMasterDrawer()}
-        >
-          <span className="mini-stereo-bars" aria-hidden="true">
-            <span className="mini-bar-track">
-              <span
-                className="mini-bar-fill"
-                style={{ width: `${Math.min(100, Math.round(leftLevel * 100))}%` }}
-              />
+        {!isProDecks && onAddMusic && (
+          <button
+            type="button"
+            className="hw-btn"
+            title="Add songs from your computer (Ctrl+O)"
+            onClick={onAddMusic}
+          >
+            <PlusGlyph size={12} />
+            <span>Add Music</span>
+          </button>
+        )}
+
+        {isProDecks && (
+          <button
+            type="button"
+            className={`hw-btn rail-meter-pill ${
+              state.masterDrawerOpen ? 'is-play-active' : ''
+            }`}
+            aria-expanded={state.masterDrawerOpen}
+            title="Toggle Master & Metering Drawer (F4)"
+            onClick={() => store.toggleMasterDrawer()}
+          >
+            <span className="mini-stereo-bars" aria-hidden="true">
+              <span className="mini-bar-track">
+                <span
+                  className="mini-bar-fill"
+                  style={{ width: `${Math.min(100, Math.round(leftLevel * 100))}%` }}
+                />
+              </span>
+              <span className="mini-bar-track">
+                <span
+                  className="mini-bar-fill"
+                  style={{ width: `${Math.min(100, Math.round(rightLevel * 100))}%` }}
+                />
+              </span>
             </span>
-            <span className="mini-bar-track">
-              <span
-                className="mini-bar-fill"
-                style={{ width: `${Math.min(100, Math.round(rightLevel * 100))}%` }}
-              />
+            <span className="telemetry-num rail-divider-span">
+              {state.masterLufsIntegrated.toFixed(1)} LUFS
             </span>
-          </span>
-          <span className="telemetry-num rail-divider-span">
-            {state.masterLufsIntegrated.toFixed(1)} LUFS
-          </span>
-          <span className="telemetry-num">{state.masterDbtp.toFixed(1)} dBTP</span>
-        </button>
+            <span className="telemetry-num">{state.masterDbtp.toFixed(1)} dBTP</span>
+          </button>
+        )}
 
         <button
           type="button"
@@ -160,7 +204,7 @@ export const GlobalTopRail: React.FC<GlobalTopRailProps> = ({ state, store }) =>
             ghostStaged || state.aiSpotlightOpen ? 'is-ghost-active' : ''
           }`}
           aria-expanded={state.aiSpotlightOpen}
-          title="Open AI Command Spotlight (\ or Ctrl+K)"
+          title="Open AI Mix Assistant (\ or Ctrl+K)"
           onClick={() => store.toggleAiSpotlight(true)}
         >
           <CommandGlyph size={12} />
@@ -179,24 +223,26 @@ export const GlobalTopRail: React.FC<GlobalTopRailProps> = ({ state, store }) =>
           </button>
         )}
 
-        <button
-          type="button"
-          className={`hw-btn rail-lock-btn ${state.onAirLockEnabled ? 'is-lock-armed' : ''}`}
-          aria-pressed={state.onAirLockEnabled}
-          aria-label="On-Air Deck Lock"
-          title="On-Air Deck Lock (Hold Shift to cue/load playing decks >5% audible)"
-          onClick={() => store.toggleOnAirLock()}
-        >
-          <LockGlyph size={12} />
-          <span className="rail-lock-label">LOCK</span>
-        </button>
+        {isProDecks && (
+          <button
+            type="button"
+            className={`hw-btn rail-lock-btn ${state.onAirLockEnabled ? 'is-lock-armed' : ''}`}
+            aria-pressed={state.onAirLockEnabled}
+            aria-label="On-Air Deck Lock"
+            title="On-Air Deck Lock (Optional gig guard — Hold Shift to stop/load playing decks)"
+            onClick={() => store.toggleOnAirLock()}
+          >
+            <LockGlyph size={12} />
+            <span className="rail-lock-label">LOCK</span>
+          </button>
+        )}
 
         <button
           type="button"
           className={`hw-btn rail-icon-btn ${state.preferencesOpen ? 'is-cue-active' : ''}`}
           aria-label="Preferences"
           aria-expanded={state.preferencesOpen}
-          title="Preferences & MCP Bridge (Ctrl+,)"
+          title="Preferences (Ctrl+,)"
           onClick={() => store.openPreferences()}
         >
           <GearGlyph size={14} />

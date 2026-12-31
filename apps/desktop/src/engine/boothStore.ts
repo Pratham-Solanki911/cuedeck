@@ -1,5 +1,7 @@
 import {
+  AudioDriverMode,
   AutoCarveState,
+  AutoMixState,
   ChoreographyLane,
   CrossfaderCurve,
   DeckId,
@@ -9,6 +11,7 @@ import {
   LiveEngineTelemetryPacket,
   McpAuditEntry,
   McpCapabilityConfig,
+  MixVibeId,
   NativeBackendMode,
   PadMode,
   PitchRangePct,
@@ -20,6 +23,27 @@ import {
   TransportState,
   ViewId,
 } from '../bridge/types';
+
+export function detectDefaultDriverMode(platformOverride?: string): AudioDriverMode {
+  const plat =
+    platformOverride ??
+    (typeof navigator !== 'undefined' ? navigator.platform || '' : '');
+  if (/darwin|mac/i.test(plat)) return 'CoreAudio (macOS)';
+  if (/linux/i.test(plat)) return 'PipeWire / ALSA';
+  return 'WASAPI Shared';
+}
+
+export function getVibeTransitionWindowSec(vibe: MixVibeId, trackDurSec: number): number {
+  const base =
+    vibe === 'party_drop'
+      ? 9
+      : vibe === 'chill_radio'
+        ? 22
+        : vibe === 'vocal_mashup'
+          ? 18
+          : 16;
+  return Math.min(base, Math.max(4, Math.round(Math.max(12, trackDurSec) * 0.35)));
+}
 import { engineBridge } from '../bridge/engineClient';
 import {
   OVERRIDE_ALL_MANUAL_PANIC,
@@ -205,7 +229,7 @@ export interface BoothEngineState {
   splitCueMono: boolean;
   lowMidCrossoverHz: number;
   midHighCrossoverHz: number;
-  audioDriverMode: 'WASAPI Exclusive' | 'WASAPI Shared' | 'Null Clock';
+  audioDriverMode: AudioDriverMode;
   nativeEngineActive: boolean;
   nativeBackendMode: NativeBackendMode;
   sampleRateHz: number;
@@ -230,6 +254,8 @@ export interface BoothEngineState {
   crateSearchQuery: string;
   aiCommandQuery: string;
   selectedCrateTrackId: string | null;
+  availableTracks: TrackMetadata[];
+  autoMix: AutoMixState;
   ghostTransition: GhostTransitionState;
   manualOverrideActive: boolean;
   autoCarve: AutoCarveState;
@@ -429,8 +455,10 @@ export function createInitialBoothState(initialTracks: TrackMetadata[] = []): Bo
     decks.D = { ...loadTrackIntoDeckObject(decks.D, track4), channelFader: 0.0 };
   }
 
+  const initialWinSec = getVibeTransitionWindowSec('smooth_blend', track1?.durationSeconds ?? 40);
+
   return {
-    activeView: 'F2',
+    activeView: 'automix',
     theme: 'dark',
     fourDeckMode: false,
     leftFocusDeck: 'A',
@@ -449,7 +477,7 @@ export function createInitialBoothState(initialTracks: TrackMetadata[] = []): Bo
     globalQuantize: true,
     quantizeGrid: '1',
     syncMode: 'Beat',
-    onAirLockEnabled: true,
+    onAirLockEnabled: false,
     recordingActive: false,
     recordingElapsedSec: 0,
     crossfader: 0.0,
@@ -460,7 +488,7 @@ export function createInitialBoothState(initialTracks: TrackMetadata[] = []): Bo
     splitCueMono: false,
     lowMidCrossoverHz: 250,
     midHighCrossoverHz: 2500,
-    audioDriverMode: 'WASAPI Shared',
+    audioDriverMode: detectDefaultDriverMode(),
     nativeEngineActive: false,
     nativeBackendMode: 'js_fallback',
     sampleRateHz: 48000,
@@ -485,6 +513,22 @@ export function createInitialBoothState(initialTracks: TrackMetadata[] = []): Bo
     crateSearchQuery: '',
     aiCommandQuery: '',
     selectedCrateTrackId: track1?.id ?? null,
+    availableTracks: [...initialTracks],
+    autoMix: {
+      queueTrackIds: initialTracks.map((t) => t.id),
+      queueIndex: 0,
+      activeDeck: 'A',
+      runState: 'idle',
+      vibe: 'smooth_blend',
+      transitionProgress: 0,
+      transitionRemainingSec: 0,
+      transitionTargetTrackId: track2?.id ?? initialTracks[1]?.id ?? null,
+      transitionDurationSec: initialWinSec,
+      transitionStartSec: Math.max(0, (track1?.durationSeconds ?? 40) - initialWinSec),
+      plainEnglishReason: 'Ready to blend your playlist seamlessly with vocal-clash guard.',
+      smartOrdered: false,
+      aiPromptNotice: null,
+    },
     ghostTransition: {
       id: 'ghost-16bar-bass-swap',
       status: 'NONE',
@@ -567,6 +611,7 @@ export class BoothStore {
   private activeNativeGhostTxId: string | null = null;
   private lastGhostActionMs = 0;
   private lastAutoCarveCmdMs = 0;
+  private lastAutoMixRtDispatchMs = 0;
   private idleTelemetryCounter = 0;
 
   constructor(initialTracks: TrackMetadata[] = []) {
@@ -677,10 +722,32 @@ export class BoothStore {
       nextDecks.D = { ...nextDecks.D, track: t4 };
     }
 
+    const validIds = new Set(tracks.map((t) => t.id));
+    const existingQueue = this.state.autoMix.queueTrackIds.filter((id) => validIds.has(id));
+    const appendedIds = tracks.map((t) => t.id).filter((id) => !existingQueue.includes(id));
+    const nextQueue = existingQueue.length > 0 ? [...existingQueue, ...appendedIds] : tracks.map((t) => t.id);
+    const qIdx = Math.max(0, Math.min(nextQueue.length - 1, this.state.autoMix.queueIndex));
+    const curTrack = tracks.find((t) => t.id === nextQueue[qIdx]) ?? t1;
+    const winSec = getVibeTransitionWindowSec(this.state.autoMix.vibe, curTrack?.durationSeconds ?? 40);
+    const nextTargetId =
+      nextQueue.length >= 2 ? nextQueue[(qIdx + 1) % nextQueue.length] : null;
+
     this.commit({
       ...this.state,
       masterBpm: nextDecks.A.track?.bpm ?? this.state.masterBpm,
       selectedCrateTrackId: this.state.selectedCrateTrackId ?? t1?.id ?? null,
+      availableTracks: tracks,
+      autoMix: {
+        ...this.state.autoMix,
+        queueTrackIds: nextQueue,
+        queueIndex: qIdx,
+        transitionTargetTrackId:
+          this.state.autoMix.runState === 'transitioning'
+            ? this.state.autoMix.transitionTargetTrackId
+            : nextTargetId,
+        transitionDurationSec: winSec,
+        transitionStartSec: Math.max(0, (curTrack?.durationSeconds ?? 40) - winSec),
+      },
       decks: nextDecks,
     });
   }
@@ -2288,8 +2355,524 @@ export class BoothStore {
     }
   }
 
-  public setAudioDriverMode(mode: 'WASAPI Exclusive' | 'WASAPI Shared' | 'Null Clock'): void {
+  public setAudioDriverMode(mode: AudioDriverMode): void {
     this.commit({ ...this.state, audioDriverMode: mode });
+  }
+
+  public setMixVibe(vibe: MixVibeId): void {
+    const activeDeck = this.state.decks[this.state.autoMix.activeDeck];
+    const durSec = activeDeck.track?.durationSeconds ?? 40;
+    const winSec = getVibeTransitionWindowSec(vibe, durSec);
+    const reasonMap: Record<MixVibeId, string> = {
+      smooth_blend: 'Smooth Blend · 16s tempo glide & equal-power bass swap · Auto-Carve active',
+      party_drop: 'Party Drop · 9s dub echo riser into crisp beat drop · Auto-Carve active',
+      vocal_mashup: 'Vocal Mashup · Isolates outgoing vocals + echo over incoming beat',
+      chill_radio: 'Chill Radio · 22s gentle harmonic crossfade · Auto-Carve active',
+    };
+    this.commit({
+      ...this.state,
+      autoMix: {
+        ...this.state.autoMix,
+        vibe,
+        transitionDurationSec:
+          this.state.autoMix.runState === 'transitioning'
+            ? this.state.autoMix.transitionDurationSec
+            : winSec,
+        transitionStartSec: Math.max(0, durSec - winSec),
+        plainEnglishReason: reasonMap[vibe],
+      },
+    });
+  }
+
+  public setAutoMixPromptNotice(notice: string | null): void {
+    this.commit({
+      ...this.state,
+      autoMix: { ...this.state.autoMix, aiPromptNotice: notice },
+    });
+  }
+
+  public reorderAutoMixQueue(
+    orderedTrackIds: string[],
+    smartOrdered = false,
+    aiPromptNotice?: string | null,
+  ): void {
+    const validIds = new Set(this.state.availableTracks.map((t) => t.id));
+    const deduped = Array.from(new Set(orderedTrackIds.filter((id) => validIds.has(id))));
+    for (const t of this.state.availableTracks) {
+      if (!deduped.includes(t.id)) deduped.push(t.id);
+    }
+    if (deduped.length === 0) return;
+
+    const activeId = this.state.decks[this.state.autoMix.activeDeck].track?.id;
+    const nextIdx = activeId ? Math.max(0, deduped.indexOf(activeId)) : 0;
+    const nextTargetId =
+      deduped.length >= 2 ? deduped[(nextIdx + 1) % deduped.length] : null;
+
+    this.commit({
+      ...this.state,
+      autoMix: {
+        ...this.state.autoMix,
+        queueTrackIds: deduped,
+        queueIndex: nextIdx,
+        smartOrdered,
+        transitionTargetTrackId:
+          this.state.autoMix.runState === 'transitioning'
+            ? this.state.autoMix.transitionTargetTrackId
+            : nextTargetId,
+        aiPromptNotice:
+          aiPromptNotice !== undefined ? aiPromptNotice : this.state.autoMix.aiPromptNotice,
+      },
+    });
+
+    if (this.state.autoMix.runState !== 'transitioning' && nextTargetId) {
+      const standbyDeck: 'A' | 'B' = this.state.autoMix.activeDeck === 'A' ? 'B' : 'A';
+      const nextTrack = this.findTrackById(nextTargetId);
+      if (nextTrack && this.state.decks[standbyDeck].track?.id !== nextTrack.id) {
+        this.loadTrackToDeck(standbyDeck, nextTrack, true);
+        this.resetDeckUnity(standbyDeck, 0.0);
+      }
+    }
+  }
+
+  public moveAutoMixTrack(index: number, delta: -1 | 1): void {
+    const q = [...this.state.autoMix.queueTrackIds];
+    const target = index + delta;
+    if (index < 0 || index >= q.length || target < 0 || target >= q.length) return;
+    const tmp = q[index];
+    q[index] = q[target];
+    q[target] = tmp;
+    this.reorderAutoMixQueue(q, false);
+  }
+
+  private findTrackById(trackId: string | null): TrackMetadata | null {
+    if (!trackId) return null;
+    return (
+      this.state.availableTracks.find((t) => t.id === trackId) ??
+      (this.state.decks.A.track?.id === trackId ? this.state.decks.A.track : null) ??
+      (this.state.decks.B.track?.id === trackId ? this.state.decks.B.track : null) ??
+      null
+    );
+  }
+
+  private resetDeckUnity(deckId: DeckId, faderValue: number): void {
+    const rustDeck = toRustDeck(deckId);
+    this.markLocalDeckCommand(deckId);
+    this.updateDeck(deckId, (d) => ({
+      ...d,
+      channelFader: faderValue,
+      eqLowDb: 0,
+      eqMidDb: 0,
+      eqHighDb: 0,
+      killLow: false,
+      killMid: false,
+      killHigh: false,
+      filterBipolar: 0,
+      dubEchoSend: 0,
+      syncEnabled: false,
+      stems: {
+        drums: { muted: false, soloed: false },
+        bass: { muted: false, soloed: false },
+        vocals: { muted: false, soloed: false },
+        other: { muted: false, soloed: false },
+      },
+    }));
+    engineBridge.dispatchRtCommand({
+      type: 'set_channel_fader',
+      deck: rustDeck,
+      value: faderValue,
+      from_hardware: false,
+    });
+    engineBridge.dispatchRtCommand({ type: 'set_eq_band_db', deck: rustDeck, band: 'low', db: 0, from_hardware: false });
+    engineBridge.dispatchRtCommand({ type: 'set_eq_band_db', deck: rustDeck, band: 'mid', db: 0, from_hardware: false });
+    engineBridge.dispatchRtCommand({ type: 'set_eq_band_db', deck: rustDeck, band: 'high', db: 0, from_hardware: false });
+    engineBridge.dispatchRtCommand({ type: 'set_filter_norm', deck: rustDeck, norm: 0, from_hardware: false });
+    engineBridge.dispatchRtCommand({ type: 'set_dub_echo_send', deck: rustDeck, send: 0 });
+    for (const s of ['drums', 'bass', 'vocals', 'other'] as StemId[]) {
+      engineBridge.dispatchRtCommand({
+        type: 'set_stem_gain',
+        deck: rustDeck,
+        stem: s,
+        gain: 1.0,
+        from_hardware: false,
+      });
+    }
+  }
+
+  public toggleAutoMixPlay(): boolean {
+    const am = this.state.autoMix;
+    if (am.runState === 'playing' || am.runState === 'transitioning') {
+      for (const id of ['A', 'B'] as const) {
+        if (this.state.decks[id].transportState === 'PLAYING_LATCHED') {
+          this.pressPlayPause(id, true);
+        }
+      }
+      this.commit({
+        ...this.state,
+        autoMix: { ...this.state.autoMix, runState: 'paused' },
+      });
+      return true;
+    }
+
+    const activeDeck = am.activeDeck;
+    const standbyDeck: 'A' | 'B' = activeDeck === 'A' ? 'B' : 'A';
+    const queue = am.queueTrackIds;
+    const curId = queue[am.queueIndex] ?? queue[0] ?? this.state.availableTracks[0]?.id ?? null;
+    const curTrack = this.findTrackById(curId);
+    if (!curTrack) return false;
+
+    if (!this.state.autoCarve.enabled) {
+      this.setAutoCarve(true, 3.5, 4.0);
+    }
+    this.setCrossfader(0);
+
+    if (am.runState === 'idle' || this.state.decks[activeDeck].track?.id !== curTrack.id) {
+      this.loadTrackToDeck(activeDeck, curTrack, true);
+      this.resetDeckUnity(activeDeck, 1.0);
+      this.setMasterDeck(activeDeck);
+
+      const nextId = queue.length >= 2 ? queue[(am.queueIndex + 1) % queue.length] : null;
+      const nextTrack = this.findTrackById(nextId);
+      if (nextTrack) {
+        this.loadTrackToDeck(standbyDeck, nextTrack, true);
+        this.resetDeckUnity(standbyDeck, 0.0);
+      }
+    }
+
+    if (this.state.decks[activeDeck].transportState !== 'PLAYING_LATCHED') {
+      this.pressPlayPause(activeDeck, true);
+    }
+    if (am.runState === 'paused' && am.transitionTargetTrackId && am.transitionProgress > 0 && am.transitionProgress < 1) {
+      if (this.state.decks[standbyDeck].transportState !== 'PLAYING_LATCHED') {
+        this.pressPlayPause(standbyDeck, true);
+      }
+      this.commit({
+        ...this.state,
+        autoMix: { ...this.state.autoMix, runState: 'transitioning' },
+      });
+      return true;
+    }
+
+    const durSec = curTrack.durationSeconds || 40;
+    const winSec = getVibeTransitionWindowSec(am.vibe, durSec);
+    this.commit({
+      ...this.state,
+      autoMix: {
+        ...this.state.autoMix,
+        runState: 'playing',
+        transitionDurationSec: winSec,
+        transitionStartSec: Math.max(0, durSec - winSec),
+        plainEnglishReason: `Playing ${curTrack.title} · Auto-Carve vocal guard active`,
+      },
+    });
+    return true;
+  }
+
+  public seekAutoMixActiveTrack(fraction01: number): boolean {
+    const activeDeck = this.state.autoMix.activeDeck;
+    const d = this.state.decks[activeDeck];
+    if (!d.track) return false;
+    const clamped = Math.max(0, Math.min(0.995, fraction01));
+    return this.seekOverviewNeedleDrop(
+      activeDeck,
+      Math.round(clamped * d.track.totalSamples),
+      true,
+    );
+  }
+
+  public mixNextNow(targetTrackId?: string): boolean {
+    const am = this.state.autoMix;
+    const queue = am.queueTrackIds;
+    if (queue.length === 0) return false;
+
+    let targetIdx = targetTrackId ? queue.indexOf(targetTrackId) : (am.queueIndex + 1) % queue.length;
+    if (targetIdx < 0) {
+      if (targetTrackId && this.findTrackById(targetTrackId)) {
+        const nextQ = [...queue, targetTrackId];
+        targetIdx = nextQ.length - 1;
+        this.commit({
+          ...this.state,
+          autoMix: { ...this.state.autoMix, queueTrackIds: nextQ },
+        });
+      } else {
+        targetIdx = (am.queueIndex + 1) % queue.length;
+      }
+    }
+
+    const resolvedTargetId = this.state.autoMix.queueTrackIds[targetIdx];
+    const targetTrack = this.findTrackById(resolvedTargetId);
+    if (!targetTrack) return false;
+
+    const activeDeck = this.state.autoMix.activeDeck;
+    const standbyDeck: 'A' | 'B' = activeDeck === 'A' ? 'B' : 'A';
+    const isCurrentlyPlaying =
+      this.state.decks[activeDeck].transportState === 'PLAYING_LATCHED' &&
+      (am.runState === 'playing' || am.runState === 'transitioning');
+
+    if (!isCurrentlyPlaying || this.state.autoMix.queueTrackIds.length < 2) {
+      this.loadTrackToDeck(activeDeck, targetTrack, true);
+      this.resetDeckUnity(activeDeck, 1.0);
+      this.setMasterDeck(activeDeck);
+      if (this.state.decks[activeDeck].transportState !== 'PLAYING_LATCHED') {
+        this.pressPlayPause(activeDeck, true);
+      }
+      const nextFollow =
+        this.state.autoMix.queueTrackIds.length >= 2
+          ? this.findTrackById(
+              this.state.autoMix.queueTrackIds[
+                (targetIdx + 1) % this.state.autoMix.queueTrackIds.length
+              ],
+            )
+          : null;
+      if (nextFollow) {
+        this.loadTrackToDeck(standbyDeck, nextFollow, true);
+        this.resetDeckUnity(standbyDeck, 0.0);
+      }
+      const durSec = targetTrack.durationSeconds || 40;
+      const winSec = getVibeTransitionWindowSec(am.vibe, durSec);
+      this.commit({
+        ...this.state,
+        autoMix: {
+          ...this.state.autoMix,
+          queueIndex: targetIdx,
+          runState: 'playing',
+          transitionProgress: 0,
+          transitionRemainingSec: 0,
+          transitionTargetTrackId: nextFollow?.id ?? null,
+          transitionDurationSec: winSec,
+          transitionStartSec: Math.max(0, durSec - winSec),
+          plainEnglishReason: `Playing ${targetTrack.title} · Auto-Carve vocal guard active`,
+        },
+      });
+      return true;
+    }
+
+    return this.beginAutoMixTransition(targetTrack, 8, targetIdx);
+  }
+
+  private beginAutoMixTransition(
+    targetTrack: TrackMetadata,
+    durationSec: number,
+    explicitTargetIdx?: number,
+  ): boolean {
+    const am = this.state.autoMix;
+    const outDeck = am.activeDeck;
+    const inDeck: 'A' | 'B' = outDeck === 'A' ? 'B' : 'A';
+    const outTrack = this.state.decks[outDeck].track;
+
+    if (!this.state.autoCarve.enabled) {
+      this.setAutoCarve(true, 3.5, 4.0);
+    }
+    this.setCrossfader(0);
+    this.setMasterDeck(outDeck);
+
+    if (this.state.decks[inDeck].track?.id !== targetTrack.id) {
+      this.loadTrackToDeck(inDeck, targetTrack, true);
+    }
+    this.resetDeckUnity(inDeck, 0.0);
+
+    // Cue incoming track to optimalMixInBar (when >= 2 and < 1/3 track) or bar 1
+    if (targetTrack.optimalMixInBar && targetTrack.optimalMixInBar > 1) {
+      const spb = (targetTrack.sampleRate * 60) / Math.max(60, targetTrack.bpm || 126);
+      const cueSample = Math.round((targetTrack.optimalMixInBar - 1) * 4 * spb);
+      if (cueSample < targetTrack.totalSamples * 0.35) {
+        this.seekOverviewNeedleDrop(inDeck, cueSample, true);
+      }
+    }
+
+    if (!this.state.decks[inDeck].syncEnabled) {
+      this.toggleDeckSync(inDeck);
+    }
+    if (this.state.decks[inDeck].transportState !== 'PLAYING_LATCHED') {
+      this.pressPlayPause(inDeck, true);
+    }
+
+    const bpmFrom = Math.round(outTrack?.bpm ?? 124);
+    const bpmTo = Math.round(targetTrack.bpm ?? 126);
+    const vibeLine =
+      am.vibe === 'vocal_mashup'
+        ? 'Floating outgoing vocals + echo over incoming beat'
+        : am.vibe === 'party_drop'
+          ? 'Dub echo riser into crisp beat drop'
+          : am.vibe === 'chill_radio'
+            ? 'Extended harmonic crossfade glide'
+            : 'Smooth tempo glide & bass swap';
+
+    const resolvedIdx =
+      explicitTargetIdx !== undefined
+        ? explicitTargetIdx
+        : Math.max(0, am.queueTrackIds.indexOf(targetTrack.id));
+
+    this.commit({
+      ...this.state,
+      autoMix: {
+        ...this.state.autoMix,
+        queueIndex: resolvedIdx >= 0 ? resolvedIdx : am.queueIndex,
+        runState: 'transitioning',
+        transitionProgress: 0,
+        transitionRemainingSec: durationSec,
+        transitionTargetTrackId: targetTrack.id,
+        transitionDurationSec: Math.max(3, durationSec),
+        plainEnglishReason: `Matching ${bpmFrom} to ${bpmTo} BPM · ${vibeLine} · Auto-Carve active`,
+      },
+    });
+    return true;
+  }
+
+  private stepAutoMixDirector(dt: number): void {
+    const am = this.state.autoMix;
+    if (am.runState !== 'playing' && am.runState !== 'transitioning') {
+      return;
+    }
+
+    const outDeckId = am.activeDeck;
+    const inDeckId: 'A' | 'B' = outDeckId === 'A' ? 'B' : 'A';
+
+    if (am.runState === 'playing') {
+      const activeDeck = this.state.decks[outDeckId];
+      if (!activeDeck.track) return;
+      const sr = Math.max(8000, activeDeck.track.sampleRate);
+      const posSec = activeDeck.playheadSample / sr;
+      const durSec =
+        activeDeck.track.durationSeconds || activeDeck.track.totalSamples / sr;
+      const remSec = Math.max(0, durSec - posSec);
+      const winSec = getVibeTransitionWindowSec(am.vibe, durSec);
+
+      if (remSec <= winSec && am.queueTrackIds.length >= 2) {
+        const nextIdx = (am.queueIndex + 1) % am.queueTrackIds.length;
+        const nextTrack = this.findTrackById(am.queueTrackIds[nextIdx]);
+        if (nextTrack) {
+          this.beginAutoMixTransition(nextTrack, winSec, nextIdx);
+        }
+      }
+      return;
+    }
+
+    // Active transition interpolation
+    const t = Math.min(1, am.transitionProgress + dt / Math.max(1, am.transitionDurationSec));
+    const rem = Math.max(0, (1 - t) * am.transitionDurationSec);
+
+    let faderOut = Math.cos(t * Math.PI * 0.5);
+    let faderIn = Math.sin(t * Math.PI * 0.5);
+    let lowOut = t < 0.3 ? 0 : -24 * ((t - 0.3) / 0.7);
+    let lowIn = t < 0.45 ? -22 : -22 * (1 - (t - 0.45) / 0.55);
+    let filterOut = 0;
+    let echoOut = 0;
+    let drumsOut = 1;
+    let bassOut = 1;
+    let vocalsOut = 1;
+
+    if (am.vibe === 'party_drop') {
+      echoOut = t < 0.6 ? (t / 0.6) * 0.35 : 0.35 * (1 - (t - 0.6) / 0.4);
+      filterOut = t < 0.65 ? (t / 0.65) * 0.42 : 0.42;
+      faderOut = t < 0.55 ? 1 - 0.25 * (t / 0.55) : Math.max(0, 0.75 * (1 - (t - 0.55) / 0.45));
+      faderIn = t < 0.5 ? 0.35 * (t / 0.5) : 0.35 + 0.65 * ((t - 0.5) / 0.5);
+      lowOut = t > 0.5 ? -24 * ((t - 0.5) / 0.5) : 0;
+      lowIn = t < 0.52 ? -24 : 0;
+    } else if (am.vibe === 'vocal_mashup') {
+      faderOut = t < 0.85 ? 1 - 0.15 * (t / 0.85) : Math.max(0, 0.85 * (1 - (t - 0.85) / 0.15));
+      faderIn = Math.min(1, t / 0.35);
+      drumsOut = t < 0.25 ? 1 - t / 0.25 : 0;
+      bassOut = t < 0.2 ? 1 - t / 0.2 : 0;
+      vocalsOut = t < 0.82 ? 1.0 : Math.max(0, 1 - (t - 0.82) / 0.18);
+      echoOut = t > 0.2 && t < 0.9 ? 0.22 : 0;
+      lowOut = -18 * Math.min(1, t * 2.5);
+      lowIn = t < 0.25 ? -16 * (1 - t / 0.25) : 0;
+    } else if (am.vibe === 'chill_radio') {
+      faderOut = Math.pow(Math.cos(t * Math.PI * 0.5), 1.35);
+      faderIn = Math.pow(Math.sin(t * Math.PI * 0.5), 1.35);
+      lowOut = -10 * t;
+      lowIn = -10 * (1 - t);
+    }
+
+    const outDeck = this.state.decks[outDeckId];
+    const inDeck = this.state.decks[inDeckId];
+    const nextDecks = {
+      ...this.state.decks,
+      [outDeckId]: {
+        ...outDeck,
+        channelFader: faderOut,
+        eqLowDb: lowOut,
+        filterBipolar: filterOut,
+        dubEchoSend: echoOut,
+      },
+      [inDeckId]: {
+        ...inDeck,
+        channelFader: faderIn,
+        eqLowDb: lowIn,
+      },
+    };
+
+    const nowMs = performance.now();
+    if (nowMs - this.lastAutoMixRtDispatchMs >= 33 || t >= 1) {
+      this.lastAutoMixRtDispatchMs = nowMs;
+      const rOut = toRustDeck(outDeckId);
+      const rIn = toRustDeck(inDeckId);
+      engineBridge.dispatchRtCommand({ type: 'set_channel_fader', deck: rOut, value: faderOut, from_hardware: false });
+      engineBridge.dispatchRtCommand({ type: 'set_channel_fader', deck: rIn, value: faderIn, from_hardware: false });
+      engineBridge.dispatchRtCommand({ type: 'set_eq_band_db', deck: rOut, band: 'low', db: lowOut, from_hardware: false });
+      engineBridge.dispatchRtCommand({ type: 'set_eq_band_db', deck: rIn, band: 'low', db: lowIn, from_hardware: false });
+      engineBridge.dispatchRtCommand({ type: 'set_filter_norm', deck: rOut, norm: filterOut, from_hardware: false });
+      engineBridge.dispatchRtCommand({ type: 'set_dub_echo_send', deck: rOut, send: echoOut });
+      if (am.vibe === 'vocal_mashup') {
+        engineBridge.dispatchRtCommand({ type: 'set_stem_gain', deck: rOut, stem: 'drums', gain: drumsOut, from_hardware: false });
+        engineBridge.dispatchRtCommand({ type: 'set_stem_gain', deck: rOut, stem: 'bass', gain: bassOut, from_hardware: false });
+        engineBridge.dispatchRtCommand({ type: 'set_stem_gain', deck: rOut, stem: 'vocals', gain: vocalsOut, from_hardware: false });
+      }
+    }
+
+    if (t >= 1) {
+      // Transition complete -> promote incoming deck & cue next track onto standby deck!
+      this.commit({
+        ...this.state,
+        decks: nextDecks,
+      });
+      if (this.state.decks[outDeckId].transportState === 'PLAYING_LATCHED') {
+        this.pressPlayPause(outDeckId, true);
+      }
+      this.resetDeckUnity(outDeckId, 0.0);
+      this.resetDeckUnity(inDeckId, 1.0);
+      this.setMasterDeck(inDeckId);
+
+      const curIdx = am.queueIndex;
+      const nextFollowId =
+        am.queueTrackIds.length >= 2
+          ? am.queueTrackIds[(curIdx + 1) % am.queueTrackIds.length]
+          : null;
+      const nextFollowTrack = this.findTrackById(nextFollowId);
+      if (nextFollowTrack && am.queueTrackIds.length >= 2) {
+        this.loadTrackToDeck(outDeckId, nextFollowTrack, true);
+        this.resetDeckUnity(outDeckId, 0.0);
+      }
+
+      const promotedTrack = this.state.decks[inDeckId].track;
+      const durSec = promotedTrack?.durationSeconds ?? 40;
+      const winSec = getVibeTransitionWindowSec(am.vibe, durSec);
+      this.commit({
+        ...this.state,
+        autoMix: {
+          ...this.state.autoMix,
+          activeDeck: inDeckId,
+          runState: 'playing',
+          transitionProgress: 0,
+          transitionRemainingSec: 0,
+          transitionTargetTrackId: nextFollowId,
+          transitionDurationSec: winSec,
+          transitionStartSec: Math.max(0, durSec - winSec),
+          plainEnglishReason: `Playing ${promotedTrack?.title ?? 'Next Track'} · Auto-Carve vocal guard active`,
+        },
+      });
+      return;
+    }
+
+    this.commit({
+      ...this.state,
+      autoMix: {
+        ...this.state.autoMix,
+        transitionProgress: t,
+        transitionRemainingSec: Number(rem.toFixed(1)),
+      },
+      decks: nextDecks,
+    });
   }
 
   public setAutoCarve(
@@ -2626,8 +3209,18 @@ export class BoothStore {
       }
     }
 
-    const driverMode: 'WASAPI Exclusive' | 'WASAPI Shared' =
-      pkt.backendMode === 'wasapi_exclusive' ? 'WASAPI Exclusive' : 'WASAPI Shared';
+    const driverMode: AudioDriverMode =
+      pkt.backendMode === 'null_clock'
+        ? 'Null Clock'
+        : pkt.backendMode === 'core_audio'
+          ? 'CoreAudio (macOS)'
+          : pkt.backendMode === 'pipe_wire_alsa'
+            ? 'PipeWire / ALSA'
+            : detectDefaultDriverMode() !== 'WASAPI Shared'
+              ? detectDefaultDriverMode()
+              : pkt.backendMode === 'wasapi_exclusive'
+                ? 'WASAPI Exclusive'
+                : 'WASAPI Shared';
 
     const inGhostGrace = now - this.lastGhostActionMs < 120;
     const nextManualOverride = inGhostGrace
@@ -2750,6 +3343,7 @@ export class BoothStore {
           recordingElapsedSec: this.state.recordingElapsedSec + dt,
         });
       }
+      this.stepAutoMixDirector(dt);
       return;
     }
 
@@ -2904,6 +3498,8 @@ export class BoothStore {
         decks: nextDecks,
       });
     }
+
+    this.stepAutoMixDirector(dt);
   }
 }
 
