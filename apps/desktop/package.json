@@ -1,10 +1,13 @@
 {
   "name": "@cuedeck/desktop",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "productName": "CueDeck",
   "description": "CueDeck — Real-Time Rust Audio Mixing, 4-Stem Isolation & Beat-Quantized AI MCP Workstation",
-  "author": "CueDeck Contributors",
+  "author": {
+    "name": "CueDeck Contributors",
+    "email": "opensource@cuedeck.studio"
+  },
   "license": "MIT OR Apache-2.0",
   "homepage": "https://pratham-solanki911.github.io/cuedeck/",
   "repository": "https://github.com/Pratham-Solanki911/cuedeck",
@@ -43,6 +46,7 @@
   "build": {
     "appId": "com.cuedeck.studio",
     "productName": "CueDeck",
+    "afterPack": "./scripts/afterPack.cjs",
     "directories": {
       "buildResources": "build",
       "output": "release"
@@ -101,6 +105,14 @@
     },
     "mac": {
       "icon": "build/icon.icns",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "CueDeck uses audio input for DVS/line-in monitoring and optional voice commands."
+      },
       "target": [
         "dmg",
         "zip"
@@ -112,7 +124,9 @@
         "AppImage",
         "deb"
       ],
-      "category": "AudioVideo"
+      "category": "AudioVideo",
+      "maintainer": "CueDeck Contributors <opensource@cuedeck.studio>",
+      "synopsis": "Real-time Rust DJ mixing, 4-stem isolation, and AI MCP workstation"
     }
   }
 }

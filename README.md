@@ -16,7 +16,7 @@
   <a href="./CONTRIBUTING.md">Contributing</a>
 </p>
 
-**CueDeck** (`v0.2.0`, licensed under `MIT OR Apache-2.0`) is a cross-platform desktop DJ workstation pairing a zero-allocation Rust audio engine with an Electron and Dawn WebGPU interface for Windows, macOS, and Linux. It combines real-time 4-stem isolation, Cross-Deck Auto-Carve DSP, bar-by-bar Acoustic DNA analysis, a built-in multi-provider tool-calling DJ agent, a 14-tool Model Context Protocol (MCP) server, and an AI Set Architect timeline.
+**CueDeck** (`v0.2.1`, licensed under `MIT OR Apache-2.0`) is a cross-platform desktop DJ workstation pairing a zero-allocation Rust audio engine with an Electron and Dawn WebGPU interface for Windows, macOS, and Linux. It combines real-time 4-stem isolation, Cross-Deck Auto-Carve DSP, bar-by-bar Acoustic DNA analysis, a built-in multi-provider tool-calling DJ agent, a 14-tool Model Context Protocol (MCP) server, and an AI Set Architect timeline.
 
 ---
 
@@ -48,7 +48,7 @@ Loopback JSON-RPC 2.0 MCP server at `http://127.0.0.1:49200/mcp` and stdio bridg
 
 ---
 
-## Verified Capabilities (`v0.2.0`)
+## Verified Capabilities (`v0.2.1`)
 
 | Subsystem | Implementation in Shipped Codebase | Key Parameters and Bounds |
 |---|---|---|
@@ -63,9 +63,27 @@ Loopback JSON-RPC 2.0 MCP server at `http://127.0.0.1:49200/mcp` and stdio bridg
 
 ---
 
+## macOS Installation (Apple Silicon & Intel)
+
+Open-source CueDeck macOS builds are ad-hoc code-signed rather than paid Apple Developer ID notarized, so browsers (`Brave`, `Safari`, `Chrome`) attach a `com.apple.quarantine` flag to downloaded `.dmg` files that triggers Gatekeeper's warning.
+
+1. **1-Line Terminal Install (No Gatekeeper Quarantine):**
+
+```bash
+curl -fsSL https://pratham-solanki911.github.io/cuedeck/install.sh | bash
+```
+
+2. **If You Downloaded the `.dmg` via a Browser:** Move `CueDeck.app` to `/Applications`, then clear the browser quarantine attribute once:
+
+```bash
+xattr -cr /Applications/CueDeck.app
+```
+
+---
+
 ## Build From Source
 
-CueDeck (`v0.2.0`) distributes Windows (`CueDeck-Setup-0.2.0-x64.exe` NSIS installer and `CueDeck-0.2.0-win-x64.zip` portable archive), macOS (`.dmg` and `.zip`), and Linux (`.AppImage` and `.deb`) packages via [GitHub Releases](https://github.com/Pratham-Solanki911/cuedeck/releases/latest), and builds natively from source across all three platforms.
+CueDeck (`v0.2.1`) distributes Windows (`CueDeck-Setup-0.2.1-x64.exe` NSIS installer and `CueDeck-0.2.1-win-x64.zip` portable archive), macOS (`.dmg` and `.zip`), and Linux (`.AppImage` and `.deb`) packages via [GitHub Releases](https://github.com/Pratham-Solanki911/cuedeck/releases/latest), and builds natively from source across all three platforms.
 
 ### Prerequisites
 

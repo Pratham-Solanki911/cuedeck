@@ -217,11 +217,19 @@ fn test_rt_callback_zero_alloc() {
 
     let mut out_buf = [0.0_f32; 256]; // 128 stereo frames
 
+    // Drain initial TrackLoad handoffs cleanly and verify both decks are loaded before the zero-alloc soak
+    rt_core.process_interleaved_pure(&mut out_buf, 2);
+    assert!(
+        rt_core.decks[0].track.is_some() && rt_core.decks[1].track.is_some(),
+        "Expected Deck A and Deck B tracks loaded before soak"
+    );
+
     RT_ALLOC_COUNT.store(0, Ordering::SeqCst);
     RT_DEALLOC_COUNT.store(0, Ordering::SeqCst);
 
     const TOTAL_CALLBACKS: usize = 100_000;
     let mut non_silent_callbacks = 0_usize;
+    let mut nan_callbacks = 0_usize;
 
     for cb in 0..TOTAL_CALLBACKS {
         // Simulated UI / AI / Disk worker actions outside Thread 1
@@ -415,7 +423,10 @@ fn test_rt_callback_zero_alloc() {
             rt_core.process_interleaved_pure(&mut out_buf, 2);
         }
 
-        if out_buf.iter().any(|&s| s.abs() > 1e-6) {
+        if out_buf.iter().any(|&s| !s.is_finite()) {
+            nan_callbacks += 1;
+        }
+        if out_buf.iter().any(|&s| s.is_finite() && s.abs() > 1e-6) {
             non_silent_callbacks += 1;
         }
 
@@ -435,10 +446,14 @@ fn test_rt_callback_zero_alloc() {
     let dealloc_count = RT_DEALLOC_COUNT.load(Ordering::SeqCst);
 
     println!(
-        "RT Zero-Alloc Verification: callbacks={} non_silent={} alloc_count={} dealloc_count={}",
-        TOTAL_CALLBACKS, non_silent_callbacks, alloc_count, dealloc_count
+        "RT Zero-Alloc Verification: callbacks={} non_silent={} nan={} alloc_count={} dealloc_count={}",
+        TOTAL_CALLBACKS, non_silent_callbacks, nan_callbacks, alloc_count, dealloc_count
     );
 
+    assert_eq!(
+        nan_callbacks, 0,
+        "Non-finite audio samples occurred in {nan_callbacks} callbacks!"
+    );
     assert!(
         non_silent_callbacks > 90_000,
         "Expected active audio across soak, got {non_silent_callbacks}"
