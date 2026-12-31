@@ -1,9 +1,9 @@
 {
   "name": "@cuedeck/desktop",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "productName": "CueDeck",
-  "description": "CueDeck — Real-Time Rust Audio Mixing, 4-Stem Isolation & Beat-Quantized AI MCP Workstation",
+  "description": "CueDeck — Effortless AI AutoMix Player & Real-Time Rust Mixing Studio",
   "author": {
     "name": "CueDeck Contributors",
     "email": "opensource@cuedeck.studio"

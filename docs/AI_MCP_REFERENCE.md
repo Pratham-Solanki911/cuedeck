@@ -1,6 +1,6 @@
 # CueDeck AI and Model Context Protocol (MCP) Reference
 
-CueDeck (`v0.2.1`) includes a built-in multi-provider tool-calling DJ Agent (`apps/desktop/electron/aiAgent.ts`), a 1-click `.bak`-backed external client installer (`apps/desktop/electron/mcpInstaller.ts`), and a 14-tool loopback **Model Context Protocol (MCP)** JSON-RPC 2.0 server (`cuedeck-mcp`, protocol version `2024-11-05`) at `http://127.0.0.1:49200/mcp` paired with a zero-dependency stdio bridge at `apps/desktop/scripts/mcp-bridge.mjs`.
+CueDeck (`v0.3.0`) includes a built-in multi-provider tool-calling DJ Agent (`apps/desktop/electron/aiAgent.ts`), a 1-click `.bak`-backed external client installer (`apps/desktop/electron/mcpInstaller.ts`), and a 14-tool loopback **Model Context Protocol (MCP)** JSON-RPC 2.0 server (`cuedeck-mcp`, protocol version `2024-11-05`) at `http://127.0.0.1:49200/mcp` paired with a zero-dependency stdio bridge at `apps/desktop/scripts/mcp-bridge.mjs`.
 
 ---
 

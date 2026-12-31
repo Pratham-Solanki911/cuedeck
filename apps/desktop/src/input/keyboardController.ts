@@ -50,6 +50,20 @@ export function isEditableFocusTarget(target: EventTarget | null): boolean {
   return false;
 }
 
+function isButtonFocusTarget(target: EventTarget | null): boolean {
+  const el =
+    (target && typeof (target as Element).tagName === 'string' ? (target as Element) : null) ??
+    (typeof document !== 'undefined' ? document.activeElement : null);
+  if (!el) return false;
+  const tag = el.tagName.toUpperCase();
+  if (tag === 'BUTTON') return true;
+  if (tag === 'INPUT') {
+    const t = ((el as HTMLInputElement).type || '').toLowerCase();
+    return t === 'button' || t === 'submit' || t === 'checkbox' || t === 'range';
+  }
+  return false;
+}
+
 function normalizeToken(e: KeyboardEvent): string {
   const code = e.code || '';
   if (code.startsWith('Key') && code.length === 4) {
@@ -225,16 +239,29 @@ export class BoothKeyboardController {
       return;
     }
 
-    // 5. Space Key Safety: STRICTLY UNBOUND in F2 Live Booth! Only enabled in F3 Timeline.
+    // 5. Spacebar Universal Play/Pause across AutoMix, Library, Pro Decks, and Studio!
+    // (Respect focused buttons so Space clicks the focused button naturally)
     if (token === ' ' || key === ' ') {
-      if (state.activeView === 'F2') {
-        e.preventDefault();
+      if (isButtonFocusTarget(e.target)) {
         return;
       }
+      e.preventDefault();
       if (state.activeView === 'F3') {
-        e.preventDefault();
         this.store.toggleTimelinePlay();
+        return;
       }
+      if (state.activeView === 'F2') {
+        if (
+          state.autoMix.runState === 'playing' ||
+          state.autoMix.runState === 'transitioning'
+        ) {
+          this.store.toggleAutoMixPlay();
+        } else {
+          this.store.pressPlayPause(state.leftFocusDeck, false);
+        }
+        return;
+      }
+      this.store.toggleAutoMixPlay();
       return;
     }
 

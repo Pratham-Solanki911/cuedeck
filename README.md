@@ -16,17 +16,39 @@
   <a href="./CONTRIBUTING.md">Contributing</a>
 </p>
 
-**CueDeck** (`v0.2.1`, licensed under `MIT OR Apache-2.0`) is a cross-platform desktop DJ workstation pairing a zero-allocation Rust audio engine with an Electron and Dawn WebGPU interface for Windows, macOS, and Linux. It combines real-time 4-stem isolation, Cross-Deck Auto-Carve DSP, bar-by-bar Acoustic DNA analysis, a built-in multi-provider tool-calling DJ agent, a 14-tool Model Context Protocol (MCP) server, and an AI Set Architect timeline.
+**CueDeck** (`v0.3.0`, licensed under `MIT OR Apache-2.0`) turns any folder of songs into a continuous, beatmatched DJ mix powered by a zero-allocation Rust audio engine on Windows, macOS, and Linux. Drop in MP3, WAV, FLAC, OGG, or M4A tracks (or auto-load `~/Music`), click **`Play AutoMix`**, pick a Vibe (**`Smooth Blend`**, **`Party Drop`**, **`Vocal Mashup`**, or **`Chill Radio`**) or steer with Claude, ChatGPT, Gemini, or local Ollama, and export full mixed `.wav` sets.
+
+When you want direct control over individual transitions or live hardware, **`Library`**, **`Studio`** (multi-track transition timeline), and **`Pro Decks`** (full dual-platter DJ console and broadcast scopes) are one click away in the top rail.
+
+---
+
+## Quick Install (`v0.3.0`)
+
+- **macOS (Apple Silicon and Intel, 1-line terminal install):**
+
+```bash
+curl -fsSL https://pratham-solanki911.github.io/cuedeck/install.sh | bash
+```
+
+- **Windows:** Download `CueDeck-Setup-0.3.0-x64.exe` (NSIS installer) or `CueDeck-0.3.0-win-x64.zip` (portable ZIP) from [GitHub Releases](https://github.com/Pratham-Solanki911/cuedeck/releases/latest).
+- **macOS Disk Image:** `CueDeck-0.3.0-arm64.dmg`.
+- **Linux:** `CueDeck-0.3.0-linux-x86_64.AppImage` or `CueDeck-0.3.0-linux-amd64.deb`.
 
 ---
 
 ## Screenshots
 
-### Perform Console (2-Deck and 4-Deck Booth)
+### AutoMix Playlist Player (Default Home Screen)
 
-![CueDeck Perform Console showing dual WebGPU spectral waveforms, jog platters, 4-stem pads, and channel strips](./docs/assets/perform-console.png)
+![CueDeck AutoMix home screen showing Now Playing waveform, Up Next card, 4 Mix Vibes, AI prompt bar, and AutoMix Queue](./docs/assets/automix-home.png)
 
-Dual 4-level WebGPU spectral waveforms (`128`, `512`, `4096`, and `32768` samples per texel), phrase bands (`INTRO`, `BUILD`, `DROP`, `BREAKDOWN`, `OUTRO`), jog platters with beat-phase arcs, 4-stem mute and solo pads, and channel strips with LR4 isolator EQ.
+`AutoMix` mode: Drop in any folder or click `Scan ~/Music`, pick a Mix Vibe (`Smooth Blend`, `Party Drop`, `Vocal Mashup`, or `Chill Radio`), reorder harmonically with `Smart Harmonic Order`, trigger `Mix Next Now` on beat, or export an entire blended set to `.wav`.
+
+### Pro Decks Console (2-Deck and 4-Deck Booth)
+
+![CueDeck Pro Decks Console showing dual WebGPU spectral waveforms, jog platters, 4-stem pads, and channel strips](./docs/assets/perform-console.png)
+
+`Pro Decks` mode: Dual 4-level WebGPU spectral waveforms (`128`, `512`, `4096`, and `32768` samples per texel), phrase bands (`INTRO`, `BUILD`, `DROP`, `BREAKDOWN`, `OUTRO`), jog platters with beat-phase arcs, 4-stem mute and solo pads, and channel strips with LR4 isolator EQ.
 
 ### Master Metering Drawer
 
@@ -34,24 +56,25 @@ Dual 4-level WebGPU spectral waveforms (`128`, `512`, `4096`, and `32768` sample
 
 Live `ITU-R BS.1770-4` Integrated, Short-Term (`3.0 s`), and Momentary (`400 ms`) LUFS readouts, `4x` oversampled True-Peak ceiling (`dBTP`), `64-band` log-frequency FFT spectrum (`20 Hz` to `20 kHz`), polar `L/R` and `M/S` Lissajous vectorscope with Pearson phase correlation, and live `LR4 24 dB/octave` crossover tuning (`250 Hz` and `2500 Hz` defaults).
 
-### Arrange Transition Timeline
+### Studio Transition Timeline
 
-![CueDeck Arrange view showing multi-lane transition curves, EQ automation, summed mixdown preview, and WAV export](./docs/assets/arrange-timeline.png)
+![CueDeck Studio view showing multi-lane transition curves, EQ automation, summed mixdown preview, and WAV export](./docs/assets/arrange-timeline.png)
 
-Bar-snapped transition editor (`8`, `16`, or `32` bars) with preset envelopes (`Bass Swap`, `Equal Power`, `Dub Wash Out`, `Smooth Blend`), dry-run True-Peak verification, direct `Stage to Perform Ghost (F2)` handoff, and offline `16-bit PCM` stereo WAV rendering.
+`Studio` multi-track transition editor (`8`, `16`, or `32` bars overlap) with **`AI Architect Crate Mix`**, preset curves (`Bass Swap`, `Equal Power`, `Dub Wash Out`, `Smooth Blend`), dry-run True-Peak verification, and offline `16-bit PCM` stereo `.wav` and `.cue` tracklist export.
 
 ### Embedded MCP Bridge and AI Control
 
 ![CueDeck Preferences AI and MCP Bridge tab with 1-click client configs, capability scopes, and live JSON-RPC audit log](./docs/assets/mcp-bridge.png)
 
-Loopback JSON-RPC 2.0 MCP server at `http://127.0.0.1:49200/mcp` and stdio bridge (`apps/desktop/scripts/mcp-bridge.mjs`) with per-scope capability toggles, enforced On-Air Lock protection (`force_on_air` rejected at schema deserialization), and a live tool audit table.
+Loopback JSON-RPC 2.0 MCP server at `http://127.0.0.1:49200/mcp` and stdio bridge (`apps/desktop/scripts/mcp-bridge.mjs`) with 1-click `.bak`-backed installation for Claude Desktop, Cursor, Claude Code, and Codex CLI, per-scope capability toggles, and a live tool audit log.
 
 ---
 
-## Verified Capabilities (`v0.2.1`)
+## Verified Capabilities (`v0.3.0`)
 
 | Subsystem | Implementation in Shipped Codebase | Key Parameters and Bounds |
 |---|---|---|
+| **AutoMix Home Player & Vibes** | Default listener-first workflow with `~/Music` auto-scan, **`Play AutoMix`**, **`Mix Next Now`**, **`Smart Harmonic Order`**, and 4 Mix Vibes (`Smooth Blend`, `Party Drop`, `Vocal Mashup`, `Chill Radio`) | 1-click waveform seek, `Spacebar` Play/Pause (`On-Air Lock` off by default in AutoMix), automatic BPM matching and vocal collision avoidance |
 | **Hard Real-Time Audio Core** | Rust `RtEngineCore` over `cpal` / WASAPI Exclusive and Shared / CoreAudio / PipeWire-ALSA / `NullClock`, elevated with Windows MMCSS `Pro Audio` | `0` heap allocations and `0` deallocations verified across `100,000` callbacks (`cargo test --test rt_zero_alloc`), `2.67 ms` nominal buffer at `128 frames / 48 kHz` |
 | **Real-Time 4-Stem Isolator & Discrete Cache** | `RtStemIsolator` (`crates/opendj-dsp/src/stems_rt.rs`) with `LR4 200 Hz` crossover, `1.5 ms` vs `35 ms` transient mask, and optional discrete `Demucs` `.wav` stem loading | `S_bass + S_drums + S_vocals + S_other = AP2(200 Hz, [L, R])` within `1e-5`; bit-exact `0.0 dB` bypass when all 4 stem gains equal `1.0` |
 | **Cross-Deck Auto-Carve & Acoustic DNA** | `CrossDeckAutoCarver` (`crates/opendj-dsp/src/clash_carve.rs`) and `BarAcousticPoint` bar profiler (`crates/opendj-waveform/src/lib.rs`) | `1850 Hz` Mid peaking pocket (up to `-4.5 dB` default) and `< 145 Hz` sub-bass ducking (up to `-4.0 dB` default) with `10 ms` attack / `150 ms` release; `0.0 dB` solo bypass |
@@ -59,31 +82,13 @@ Loopback JSON-RPC 2.0 MCP server at `http://127.0.0.1:49200/mcp` and stdio bridg
 | **Time-Stretch and Scrub** | C++17 FFI wrapper over MIT-licensed `Signalsmith Stretch` (`crates/opendj-dsp/cpp/stretch_bridge.cpp`) paired with 4-point cubic Hermite interpolation | Key-lock tempo scaling, `-12` to `+12` semitone shift with formant preservation, `[-8.0x, +8.0x]` vinyl scrub, `180 ms` platter inertia, `-1.0x` Censor reverse |
 | **3/16 Dotted Dub Echo** | `DubEchoDelay` (`crates/opendj-dsp/src/dub_echo.rs`) pre-allocated stereo ping-pong delay (`192,000` frames max capacity, `2.0 s` at `96 kHz`) | Delay locked to `0.75 * 60 / BPM` seconds, feedback conditioned with `260 Hz` HPF, `4.2 kHz` LPF, and `tanh` soft saturation at `0.58` feedback |
 | **Broadcast Metering and Limiter** | `RealtimeLoudnessMeter` + `MasterVisualAnalyzer` + `TruePeakLimiter` on a `64-bit f64` summing bus | `ITU-R BS.1770-4` loudness (`-14.0 LUFS` auto-gain target, `+9.0 dB` max boost), `2048-point` Hann radix-2 FFT, `4x` windowed-sinc True-Peak limiter (`-1.0 dBTP` default ceiling, `3.0 ms` lookahead) |
-| **AI Set Architect, Tool-Calling Co-Pilot & 14-Tool MCP** | `electron/aiAgent.ts` (up to `6` tool turns, `safeStorage` keychain), `mcpInstaller.ts` (1-click `.bak` client setup), `McpJsonRpcRouter` (14 tools), and `Arrange` `.wav`/`.cue` export | Supports Acoustic Solver (0-key offline), Claude, OpenAI, Gemini, OpenRouter, and Ollama; `10-lane` piecewise choreography (`64` compiled segments); `Shift + Esc` panic override |
-
----
-
-## macOS Installation (Apple Silicon & Intel)
-
-Open-source CueDeck macOS builds are ad-hoc code-signed rather than paid Apple Developer ID notarized, so browsers (`Brave`, `Safari`, `Chrome`) attach a `com.apple.quarantine` flag to downloaded `.dmg` files that triggers Gatekeeper's warning.
-
-1. **1-Line Terminal Install (No Gatekeeper Quarantine):**
-
-```bash
-curl -fsSL https://pratham-solanki911.github.io/cuedeck/install.sh | bash
-```
-
-2. **If You Downloaded the `.dmg` via a Browser:** Move `CueDeck.app` to `/Applications`, then clear the browser quarantine attribute once:
-
-```bash
-xattr -cr /Applications/CueDeck.app
-```
+| **AI Co-Pilot, Studio Architect & 14-Tool MCP** | `electron/aiAgent.ts` (up to `6` tool turns, `safeStorage` keychain), `mcpInstaller.ts` (1-click `.bak` client setup), `McpJsonRpcRouter` (14 tools), and `Studio` `.wav`/`.cue` export | Supports Acoustic Solver (0-key offline), Claude, OpenAI, Gemini, OpenRouter, and Ollama; `10-lane` piecewise choreography (`64` compiled segments); `Shift + Esc` panic override |
 
 ---
 
 ## Build From Source
 
-CueDeck (`v0.2.1`) distributes Windows (`CueDeck-Setup-0.2.1-x64.exe` NSIS installer and `CueDeck-0.2.1-win-x64.zip` portable archive), macOS (`.dmg` and `.zip`), and Linux (`.AppImage` and `.deb`) packages via [GitHub Releases](https://github.com/Pratham-Solanki911/cuedeck/releases/latest), and builds natively from source across all three platforms.
+CueDeck (`v0.3.0`) builds natively on Windows, macOS, and Linux from a single Rust workspace and Electron desktop package.
 
 ### Prerequisites
 
@@ -98,7 +103,7 @@ sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
 
 ### Build and Run Commands
 
-Run all commands from the repository root (`opendj/`):
+Run all commands from the repository root:
 
 ```bash
 # 1. Run Rust unit, DSP, and zero-allocation real-time tests
@@ -125,8 +130,8 @@ npm --prefix apps/desktop run electron
 ## Documentation
 
 - **Web Portal:** [pratham-solanki911.github.io/cuedeck](https://pratham-solanki911.github.io/cuedeck/)
-- **User Guide (Beginners, Club DJs, Mastering Engineers):** [docs/USER_GUIDE.md](./docs/USER_GUIDE.md)
-- **AI and MCP Reference (Claude, Codex, Cursor, Ollama):** [docs/AI_MCP_REFERENCE.md](./docs/AI_MCP_REFERENCE.md)
+- **User Guide (AutoMix Home Player, Studio, Pro Decks, Mastering Scopes):** [docs/USER_GUIDE.md](./docs/USER_GUIDE.md)
+- **AI and MCP Reference (Co-Pilot, Claude, Codex, Cursor, Ollama):** [docs/AI_MCP_REFERENCE.md](./docs/AI_MCP_REFERENCE.md)
 - **Systems and DSP Architecture:** [docs/ARCHITECTURE_DSP.md](./docs/ARCHITECTURE_DSP.md)
 - **Contributing and Real-Time Contract:** [CONTRIBUTING.md](./CONTRIBUTING.md)
 

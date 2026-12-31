@@ -42,6 +42,30 @@ const TRACK_CURATION_DEFAULTS: Record<
     lufs: -14.1,
     dbtp: -1.0,
   },
+  'cuedeck_demo_v3_midnight_drive.wav': {
+    title: 'Midnight Drive',
+    artist: 'CueDeck Sessions',
+    bpm: 124.0,
+    camelotKey: '8A',
+    lufs: -13.8,
+    dbtp: -1.1,
+  },
+  'cuedeck_demo_v3_velvet_horizon.wav': {
+    title: 'Velvet Horizon',
+    artist: 'CueDeck Sessions',
+    bpm: 126.0,
+    camelotKey: '9A',
+    lufs: -14.0,
+    dbtp: -1.0,
+  },
+  'cuedeck_demo_v3_solar_echo.wav': {
+    title: 'Solar Echo',
+    artist: 'CueDeck Sessions',
+    bpm: 128.0,
+    camelotKey: '10A',
+    lufs: -13.9,
+    dbtp: -1.1,
+  },
   'cuedeck_demo_obsidian_pulse.wav': {
     title: 'Obsidian Pulse (Demo Club Mix)',
     artist: 'CueDeck Sound Lab',
@@ -211,6 +235,47 @@ export class WavFallbackEngine {
     }
   }
 
+  /**
+   * Scans root + 1 subfolder level (up to maxFiles audio tracks), skipping CueDeck Recordings.
+   */
+  public addMusicFolderShallow(musicDir: string, maxFiles = 60): number {
+    const resolved = path.resolve(musicDir);
+    if (!fs.existsSync(resolved)) return 0;
+
+    const collected: string[] = [];
+    const scanDir = (dir: string, depth: number) => {
+      if (collected.length >= maxFiles) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (collected.length >= maxFiles) break;
+        const full = path.join(dir, ent.name);
+        if (ent.isFile()) {
+          const ext = path.extname(ent.name).toLowerCase();
+          if (SUPPORTED_AUDIO_EXTS.has(ext)) {
+            collected.push(full);
+          }
+        } else if (ent.isDirectory() && depth === 0) {
+          const lowerName = ent.name.toLowerCase();
+          if (lowerName === 'cuedeck recordings' || ent.name.startsWith('.')) {
+            continue;
+          }
+          scanDir(full, depth + 1);
+        }
+      }
+    };
+
+    scanDir(resolved, 0);
+    for (const file of collected) {
+      this.importedFiles.add(file);
+    }
+    return collected.length;
+  }
+
   public addImportedPaths(paths: string[]): TrackMetadata[] {
     const added: TrackMetadata[] = [];
     for (const p of paths) {
@@ -236,9 +301,15 @@ export class WavFallbackEngine {
   }
 
   public getStatus(): EngineHealthSnapshot {
+    const audioDriver: EngineHealthSnapshot['audioDriver'] =
+      process.platform === 'darwin'
+        ? 'CoreAudio (macOS)'
+        : process.platform === 'linux'
+          ? 'PipeWire / ALSA'
+          : 'WASAPI Shared';
     return {
       backendName: 'Node WAV Mipmap Simulation Bridge',
-      audioDriver: 'WASAPI Exclusive',
+      audioDriver,
       sampleRateHz: 48000,
       bufferFrames: 128,
       roundTripLatencyMs: 2.67,

@@ -201,6 +201,12 @@ impl OpenDjEngineHandle {
             .unwrap_or(self.config.buffer_frames)
     }
 
+    pub fn backend_error(&self) -> Option<&str> {
+        self.backend_stream
+            .as_ref()
+            .and_then(ActiveAudioStream::backend_error)
+    }
+
     pub fn set_audio_backend_mode(&mut self, target_mode: AudioBackendMode) -> AudioBackendMode {
         if self.backend_mode() == target_mode {
             return target_mode;
@@ -213,6 +219,7 @@ impl OpenDjEngineHandle {
                     launch_audio_backend_mode(rt_core, req_sr, req_frames, target_mode);
                 let actual_mode = next_stream.mode();
                 let actual_sr = next_stream.sample_rate();
+                self.disk_worker.set_sample_rate(actual_sr);
                 self.recorder.set_sample_rate(actual_sr);
                 self.latest_telemetry.backend_mode = actual_mode;
                 self.latest_telemetry.sample_rate = actual_sr;
@@ -1018,5 +1025,135 @@ mod tests {
         engine.approve_transaction(&tx_id).expect("approve choreography");
         let snap = engine.poll_telemetry();
         assert_eq!(snap.xruns, 0);
+    }
+
+    #[test]
+    fn test_continuous_automix_3_song_cycle_resets_incoming_deck_dsp() {
+        use crate::commands::{EqBand, StemKind};
+        let (mut core, mut cmd_tx, _auto_tx, mut load_tx, mut retire_rx, _ev_rx) =
+            make_headless_rt_harness(48_000, 128);
+        let mut out = [0.0_f32; 256];
+
+        let t1 = DecodedTrack::synthetic_beat_track(48_000, 8.0, 124.0, 220.0);
+        let t2 = DecodedTrack::synthetic_beat_track(48_000, 8.0, 126.0, 330.0);
+        let t3 = DecodedTrack::synthetic_beat_track(48_000, 8.0, 128.0, 440.0);
+
+        load_tx
+            .push(LoadedDeckAsset {
+                deck: DeckIndex::DeckA,
+                track: t1,
+                shift_override: true,
+            })
+            .unwrap();
+        load_tx
+            .push(LoadedDeckAsset {
+                deck: DeckIndex::DeckB,
+                track: t2,
+                shift_override: true,
+            })
+            .unwrap();
+        core.process_interleaved_pure(&mut out, 2);
+
+        // Simulate Track 1 exit-wash on Deck A: Low EQ -26 dB, Bass stem 0.0, Filter +0.7, Dub Echo 0.55
+        cmd_tx
+            .push(RtCommand::SetEqBandDb {
+                deck: DeckIndex::DeckA,
+                band: EqBand::Low,
+                db: -26.0,
+                from_hardware: false,
+            })
+            .unwrap();
+        cmd_tx
+            .push(RtCommand::SetStemGain {
+                deck: DeckIndex::DeckA,
+                stem: StemKind::Bass,
+                gain: 0.0,
+                from_hardware: false,
+            })
+            .unwrap();
+        cmd_tx
+            .push(RtCommand::SetFilterNorm {
+                deck: DeckIndex::DeckA,
+                norm: 0.7,
+                from_hardware: false,
+            })
+            .unwrap();
+        cmd_tx
+            .push(RtCommand::SetDubEchoSend {
+                deck: DeckIndex::DeckA,
+                send: 0.55,
+            })
+            .unwrap();
+        core.process_interleaved_pure(&mut out, 2);
+        assert!((core.decks[0].eq.gains_db().0 + 26.0).abs() < 1e-4);
+        assert!((core.decks[0].stem_gains[1].target() - 0.0).abs() < 1e-4);
+        assert!((core.decks[0].filter.current_norm() - 0.7).abs() < 1e-4);
+        assert!((core.decks[0].fx_dub_echo_send.target() - 0.55).abs() < 1e-4);
+
+        // Load Track 3 onto off-air Deck A -> must reset EQ, Stems, Filter, and Dub Echo cleanly to unity!
+        load_tx
+            .push(LoadedDeckAsset {
+                deck: DeckIndex::DeckA,
+                track: t3,
+                shift_override: false,
+            })
+            .unwrap();
+        core.process_interleaved_pure(&mut out, 2);
+        while let Ok(r) = retire_rx.pop() {
+            drop(r);
+        }
+        assert_eq!(core.decks[0].eq.gains_db(), (0.0, 0.0, 0.0));
+        assert_eq!(core.decks[0].eq.kills(), (false, false, false));
+        assert!((core.decks[0].filter.current_norm() - 0.0).abs() < 1e-6);
+        for s in 0..4 {
+            assert!((core.decks[0].stem_gains[s].current() - 1.0).abs() < 1e-6);
+        }
+        assert!((core.decks[0].fx_dub_echo_send.current() - 0.0).abs() < 1e-6);
+
+        // Verify Handle-level alternating A -> B and B -> A custom choreography staging clears HumanOverrideBitmask
+        let mut engine = OpenDjEngineHandle::new(EngineConfig {
+            sample_rate: 48_000,
+            buffer_frames: 128,
+            prefer_hardware_audio: false,
+            require_explicit_approve: false,
+        });
+        engine
+            .dispatch_command(RtCommand::SetChannelFader {
+                deck: DeckIndex::DeckA,
+                value: 0.9,
+                from_hardware: true,
+            })
+            .unwrap();
+        let start = std::time::Instant::now();
+        while engine.human_override().load() == 0 && start.elapsed() < std::time::Duration::from_millis(250) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_ne!(engine.human_override().load(), 0);
+
+        let a_to_b = engine.analyze_deck_transition(DeckIndex::DeckA, DeckIndex::DeckB, 16, None, None);
+        let tx1 = engine
+            .stage_custom_choreography(
+                DeckIndex::DeckA,
+                4,
+                16,
+                "AutoMix 1: A -> B".to_string(),
+                &a_to_b.choreography_lanes,
+            )
+            .expect("stage A->B");
+        assert_eq!(engine.human_override().load(), 0);
+        engine.abort_transaction(&tx1).unwrap();
+
+        let b_to_a = engine.analyze_deck_transition(DeckIndex::DeckB, DeckIndex::DeckA, 16, None, None);
+        let tx2 = engine
+            .stage_custom_choreography(
+                DeckIndex::DeckB,
+                4,
+                16,
+                "AutoMix 2: B -> A".to_string(),
+                &b_to_a.choreography_lanes,
+            )
+            .expect("stage B->A");
+        assert_eq!(engine.human_override().load(), 0);
+        assert_ne!(tx1, tx2);
     }
 }

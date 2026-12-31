@@ -672,6 +672,25 @@ impl TransactionManager {
         mut tx: ScheduledTransaction,
         current_deck_beats: [f64; 4],
     ) -> Result<(StagedTransactionRecord, Option<AutomationBlock>), ValidationError> {
+        // Keep history bounded across long multi-hour AutoMix sessions
+        if self.records.len() >= 24 {
+            let finished_count = self
+                .records
+                .iter()
+                .filter(|r| matches!(r.status, TxStatus::Completed | TxStatus::Aborted))
+                .count();
+            let mut drop_budget = finished_count.saturating_sub(8);
+            if drop_budget > 0 {
+                self.records.retain(|r| {
+                    if drop_budget > 0 && matches!(r.status, TxStatus::Completed | TxStatus::Aborted) {
+                        drop_budget -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
         if self.active_count() >= MAX_STAGED_TRANSACTIONS {
             return Err(ValidationError::QueueFull {
                 hint: "Abort or wait for one of the 8 active Ghost-Fader transactions before staging a new one.".to_string(),

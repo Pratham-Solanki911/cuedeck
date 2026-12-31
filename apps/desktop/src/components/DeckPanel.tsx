@@ -886,20 +886,20 @@ export const DeckPanel: React.FC<DeckPanelProps> = ({
               />
             </div>
 
-            {deck.softTakeoverLocked ? (
-              <span
-                className="hw-pill is-cue-active telemetry-num"
-                title="Soft-Takeover Locked: Move fader toward target within 0.15% to pick up"
-              >
-                <ChevronGlyph direction={deck.pitchPctSw < deck.pitchPctHw ? 'up' : 'down'} />
-                <span>PICK</span>
-              </span>
-            ) : (
+            <div className="pitch-readout-row">
               <span className="telemetry-num pitch-readout">
                 {deck.pitchPctSw >= 0 ? '+' : ''}
                 {deck.pitchPctSw.toFixed(2)}%
               </span>
-            )}
+              {deck.softTakeoverLocked && (
+                <span
+                  className="pitch-pickup-hint telemetry-num"
+                  title="Soft-Takeover Locked: Move fader toward target within 0.15% to pick up"
+                >
+                  <ChevronGlyph direction={deck.pitchPctSw < deck.pitchPctHw ? 'up' : 'down'} size={10} />
+                </span>
+              )}
+            </div>
           </div>
         </div>
       </div>

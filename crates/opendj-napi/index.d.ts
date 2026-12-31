@@ -239,6 +239,8 @@ export declare class OpenDjEngine {
   stopRecording(): JsRecordingSummary;
   readonly isRecording: boolean;
   readonly recordedSeconds: number;
+  readonly activeSampleRate: number;
+  readonly backendError: string | null;
   pollTelemetryBuffer(): Float64Array;
   getSnapshot(): Record<string, unknown>;
 }

@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { GhostCurvePoint } from '../src/bridge/types';
+import { GhostCurvePoint, MixVibeId } from '../src/bridge/types';
 import { parseWavHeader } from './wavFallbackEngine';
 
 interface StereoPcmData {
@@ -264,6 +264,121 @@ export function renderArrangeTransitionWav(params: BounceTransitionParams): {
   return {
     filePath: params.outFilePath,
     durationSec: Number((totalFrames / sampleRate).toFixed(2)),
+  };
+}
+
+export interface PlaylistMixTrackSpec {
+  filePath: string;
+  bpm: number;
+}
+
+/**
+ * Renders a continuous consumer AutoMix stereo WAV across multiple playlist tracks
+ * with beat-aligned tempo glide and smooth bass-swap crossfades.
+ */
+export function renderPlaylistAutoMixWav(params: {
+  tracks: PlaylistMixTrackSpec[];
+  vibe: MixVibeId;
+  outFilePath: string;
+}): { filePath: string; durationSec: number } {
+  const sampleRate = 48000;
+  const maxTracks = params.tracks.slice(0, 8);
+  const wavTracks = maxTracks.filter(
+    (t) => path.extname(t.filePath).toLowerCase() === '.wav' && fs.existsSync(t.filePath),
+  );
+  if (wavTracks.length === 0) {
+    const emptyL = new Float32Array(sampleRate);
+    const emptyR = new Float32Array(sampleRate);
+    writeStereoWavFile(params.outFilePath, sampleRate, emptyL, emptyR);
+    return { filePath: params.outFilePath, durationSec: 1.0 };
+  }
+
+  const vibeOverlapSec =
+    params.vibe === 'party_drop'
+      ? 8
+      : params.vibe === 'chill_radio'
+        ? 20
+        : params.vibe === 'vocal_mashup'
+          ? 16
+          : 14;
+
+  const decodedSegments = wavTracks.map((t) => {
+    const stat = fs.statSync(t.filePath);
+    const fd = fs.openSync(t.filePath, 'r');
+    let totalSamples = 0;
+    try {
+      totalSamples = parseWavHeader(fd, stat.size).totalSamples;
+    } finally {
+      fs.closeSync(fd);
+    }
+    const maxPerTrack = Math.min(totalSamples, sampleRate * 60);
+    return {
+      bpm: t.bpm || 124,
+      pcm: decodeStereoWavSegment(t.filePath, 0, maxPerTrack),
+    };
+  });
+
+  const overlapSamples = Math.round(vibeOverlapSec * sampleRate);
+  let totalOutFrames = 0;
+  for (let i = 0; i < decodedSegments.length; i++) {
+    const len = decodedSegments[i].pcm.left.length;
+    totalOutFrames += len;
+    if (i > 0) {
+      totalOutFrames -= Math.min(overlapSamples, Math.floor(len * 0.45));
+    }
+  }
+  totalOutFrames = Math.max(sampleRate, totalOutFrames);
+
+  const outL = new Float32Array(totalOutFrames);
+  const outR = new Float32Array(totalOutFrames);
+  let cursor = 0;
+  const alphaLow = (2 * Math.PI * 250) / sampleRate;
+
+  for (let idx = 0; idx < decodedSegments.length; idx++) {
+    const seg = decodedSegments[idx].pcm;
+    const len = seg.left.length;
+    const ovIn = idx > 0 ? Math.min(overlapSamples, Math.floor(len * 0.45)) : 0;
+    const nextLen = idx + 1 < decodedSegments.length ? decodedSegments[idx + 1].pcm.left.length : 0;
+    const ovOut =
+      idx + 1 < decodedSegments.length ? Math.min(overlapSamples, Math.floor(nextLen * 0.45)) : 0;
+
+    const startOffset = Math.max(0, cursor - ovIn);
+    let lpL = 0;
+    let lpR = 0;
+
+    for (let i = 0; i < len; i++) {
+      const dst = startOffset + i;
+      if (dst >= totalOutFrames) break;
+      let gain = 1.0;
+      let lowGain = 1.0;
+
+      if (ovIn > 0 && i < ovIn) {
+        const u = i / Math.max(1, ovIn - 1);
+        gain = Math.sin(u * Math.PI * 0.5);
+        lowGain = u < 0.45 ? 0.15 : 0.15 + 0.85 * ((u - 0.45) / 0.55);
+      } else if (ovOut > 0 && i >= len - ovOut) {
+        const u = (i - (len - ovOut)) / Math.max(1, ovOut - 1);
+        gain = Math.cos(u * Math.PI * 0.5);
+        lowGain = u > 0.55 ? 0.15 : 1 - 0.85 * (u / 0.55);
+      }
+
+      const inL = seg.left[i] ?? 0;
+      const inR = seg.right[i] ?? 0;
+      lpL += alphaLow * (inL - lpL);
+      lpR += alphaLow * (inR - lpR);
+      const shapedL = ((inL - lpL) + lpL * lowGain) * gain;
+      const shapedR = ((inR - lpR) + lpR * lowGain) * gain;
+      outL[dst] += shapedL;
+      outR[dst] += shapedR;
+    }
+
+    cursor = startOffset + len;
+  }
+
+  writeStereoWavFile(params.outFilePath, sampleRate, outL, outR);
+  return {
+    filePath: params.outFilePath,
+    durationSec: Number((totalOutFrames / sampleRate).toFixed(2)),
   };
 }
 

@@ -548,6 +548,16 @@ impl OpenDjEngine {
         self.inner.recorded_seconds()
     }
 
+    #[napi(getter)]
+    pub fn active_sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    #[napi(getter)]
+    pub fn backend_error(&self) -> Option<String> {
+        self.inner.backend_error().map(str::to_string)
+    }
+
     /// Zero-GC packed `Float64Array` (`96` `f64`s) for 120 FPS WebGPU waveform & meter rendering.
     #[napi]
     pub fn poll_telemetry_buffer(&mut self) -> Float64Array {
@@ -614,9 +624,13 @@ impl OpenDjEngine {
             .compute_latency_percentiles();
         let txs = self.inner.staged_transactions().to_vec();
         let vis = self.inner.poll_visual_analysis();
+        let active_sr = self.inner.sample_rate();
+        let backend_err = self.inner.backend_error().map(str::to_string);
 
         Ok(serde_json::json!({
             "telemetry": snap,
+            "active_sample_rate": active_sr,
+            "backend_error": backend_err,
             "latency_us": {
                 "p50_us": p50_us,
                 "p99_us": p99_us,

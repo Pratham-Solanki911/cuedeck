@@ -223,8 +223,11 @@ async function main() {
     snap.telemetry.xruns <= maxAllowedXruns,
     `Expected xruns <= ${maxAllowedXruns}, got ${snap.telemetry.xruns}`
   );
-  assert(snap.telemetry.decks[0].playhead_sample > 0);
+  assert.strictEqual(snap.telemetry.decks[0].playhead_sample > 0, true);
   assert.strictEqual(snap.auto_carve.enabled, true, 'auto_carve enabled in snapshot');
+  assert(typeof engine.activeSampleRate === 'number' && engine.activeSampleRate >= 8000);
+  assert.strictEqual(snap.active_sample_rate, engine.activeSampleRate);
+  assert('backend_error' in snap && (engine.backendError === null || typeof engine.backendError === 'string'));
 
   // Verify live Cross-Deck Auto-Carve on real simultaneous Deck A + Deck B playback with positive duck dB inputs
   engine.dispatchCommand({ type: 'set_stem_gain', deck: 'deck_a', stem: 'bass', gain: 1.0 });

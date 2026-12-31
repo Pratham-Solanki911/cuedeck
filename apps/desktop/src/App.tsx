@@ -5,12 +5,15 @@ import {
   BoothEngineState,
   BoothStore,
   computeDeckAudibleWeight,
+  detectDefaultDriverMode,
   getDeckEffectiveBpm,
   isDeckOnAirLocked,
 } from './engine/boothStore';
 import { BoothKeyboardController } from './input/keyboardController';
+import { WebAudioFallbackPlayer } from './engine/webAudioFallback';
 import { GLOBAL_HUMAN_OVERRIDE_MASK } from './bridge/sharedMemory';
 import { GlobalTopRail } from './components/GlobalTopRail';
+import { AutoMixView } from './components/AutoMixView';
 import { BoothView } from './components/BoothView';
 import { CrateView } from './components/CrateView';
 import { TimelineView } from './components/TimelineView';
@@ -44,6 +47,8 @@ export function areViewPropsEqualWhenActiveViewChanges<
     a.lowMidCrossoverHz === b.lowMidCrossoverHz &&
     a.midHighCrossoverHz === b.midHighCrossoverHz &&
     a.manualOverrideActive === b.manualOverrideActive &&
+    a.masterLevelDb === b.masterLevelDb &&
+    a.autoMix === b.autoMix &&
     a.ghostTransition === b.ghostTransition &&
     a.mcpCapabilities === b.mcpCapabilities &&
     a.decks === b.decks;
@@ -121,6 +126,10 @@ export const App: React.FC = () => {
   const shellRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const aiInputRef = useRef<HTMLInputElement | null>(null);
+  const webFallbackRef = useRef<WebAudioFallbackPlayer | null>(null);
+  if (!webFallbackRef.current) {
+    webFallbackRef.current = new WebAudioFallbackPlayer();
+  }
   const tracksRef = useRef<TrackMetadata[]>(tracks);
   tracksRef.current = tracks;
 
@@ -236,6 +245,20 @@ export const App: React.FC = () => {
             if (next.length > 0) void hydrateDiscoveredTracks(next);
           });
           break;
+        case 'scan-music':
+          void engineBridge.scanMusicFolder().then((next) => {
+            if (next.length > 0) void hydrateDiscoveredTracks(next);
+          });
+          break;
+        case 'toggle-automix-play':
+          store.toggleAutoMixPlay();
+          break;
+        case 'mix-next-now':
+          store.mixNextNow();
+          break;
+        case 'view-automix':
+          store.setView('automix');
+          break;
         case 'toggle-recording':
           store.toggleRecording();
           break;
@@ -329,12 +352,15 @@ export const App: React.FC = () => {
       if (loadedPrefs?.audioDriverMode) {
         store.setAudioDriverMode(loadedPrefs.audioDriverMode);
       } else if (statusSnap.nativeBackendMode) {
+        const hostDefault = detectDefaultDriverMode();
         store.setAudioDriverMode(
-          statusSnap.nativeBackendMode === 'wasapi_exclusive'
-            ? 'WASAPI Exclusive'
-            : statusSnap.nativeBackendMode === 'null_clock'
-              ? 'Null Clock'
-              : 'WASAPI Shared',
+          statusSnap.nativeBackendMode === 'null_clock'
+            ? 'Null Clock'
+            : hostDefault !== 'WASAPI Shared'
+              ? hostDefault
+              : statusSnap.nativeBackendMode === 'wasapi_exclusive'
+                ? 'WASAPI Exclusive'
+                : 'WASAPI Shared',
         );
       }
 
@@ -389,10 +415,17 @@ export const App: React.FC = () => {
     return controller.attach(window);
   }, [store]);
 
-  // Sync SharedArrayBuffer telemetry + MCP live snapshot
+  // Sync SharedArrayBuffer telemetry + WebAudio Zero-Silence Safety Net
   useEffect(() => {
     syncSharedTelemetry(state);
+    webFallbackRef.current?.sync(state);
   }, [state]);
+
+  useEffect(() => {
+    return () => {
+      webFallbackRef.current?.dispose();
+    };
+  }, []);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -455,13 +488,34 @@ export const App: React.FC = () => {
 
   return (
     <div ref={shellRef} className="app-shell" tabIndex={-1}>
-      <GlobalTopRail state={state} store={store} />
+      <GlobalTopRail
+        state={state}
+        store={store}
+        onAddMusic={() => {
+          void engineBridge.openFilesDialog().then((next) => {
+            if (next.length > 0) void hydrateDiscoveredTracks(next);
+          });
+        }}
+      />
 
       {/* Workspace + Docked Master & Metering Column */}
       <div className="workspace-with-drawer">
         <div className="workspace-main-col">
           {(
             [
+              {
+                id: 'automix' as const,
+                node: (
+                  <AutoMixView
+                    isActive={state.activeView === 'automix'}
+                    state={state}
+                    store={store}
+                    tracks={tracks}
+                    pyramids={pyramids}
+                    onTracksImported={(next) => void hydrateDiscoveredTracks(next)}
+                  />
+                ),
+              },
               {
                 id: 'F2' as const,
                 node: (

@@ -1341,7 +1341,7 @@ const TimelineViewInner: React.FC<TimelineViewProps> = ({
                   store.setView('F2');
                 }}
               >
-                Stage to Perform Ghost (F2)
+                Stage to Pro Decks
               </button>
             </div>
           </div>
@@ -1400,9 +1400,9 @@ const TimelineViewInner: React.FC<TimelineViewProps> = ({
           <button
             type="button"
             className="hw-btn is-play-active"
-            onClick={() => store.setView('F2')}
+            onClick={() => store.setView('automix')}
           >
-            Return to Perform (F2)
+            Back to AutoMix
           </button>
         </div>
       </footer>

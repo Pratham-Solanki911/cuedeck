@@ -3,10 +3,12 @@ import { BoothEngineState, BoothStore, PreferencesTabId } from '../engine/boothS
 import { engineBridge } from '../bridge/engineClient';
 import {
   AiProviderId,
+  AudioDriverMode,
   ExternalMcpClientStatus,
   PersistedPreferences,
   StemCacheInfo,
 } from '../bridge/types';
+import { detectDefaultDriverMode } from '../engine/boothStore';
 import { CloseGlyph } from './Icons';
 import { StudioSelect } from './StudioSelect';
 
@@ -322,14 +324,26 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
 
                 <div className="prefs-row">
                   <span className="prefs-field-label">Backend Mode</span>
-                  <StudioSelect
+                  <StudioSelect<AudioDriverMode>
                     ariaLabel="Audio Backend Mode"
                     value={prefs.audioDriverMode}
-                    options={[
-                      { value: 'WASAPI Shared', label: 'WASAPI Shared (OS Mixer)' },
-                      { value: 'WASAPI Exclusive', label: 'WASAPI Exclusive (Low Latency)' },
-                      { value: 'Null Clock', label: 'Null Clock (Offline)' },
-                    ]}
+                    options={
+                      detectDefaultDriverMode() === 'CoreAudio (macOS)'
+                        ? [
+                            { value: 'CoreAudio (macOS)', label: 'CoreAudio (macOS)' },
+                            { value: 'Null Clock', label: 'Null Clock (Offline)' },
+                          ]
+                        : detectDefaultDriverMode() === 'PipeWire / ALSA'
+                          ? [
+                              { value: 'PipeWire / ALSA', label: 'PipeWire / ALSA' },
+                              { value: 'Null Clock', label: 'Null Clock (Offline)' },
+                            ]
+                          : [
+                              { value: 'WASAPI Shared', label: 'WASAPI Shared (OS Mixer)' },
+                              { value: 'WASAPI Exclusive', label: 'WASAPI Exclusive (Low Latency)' },
+                              { value: 'Null Clock', label: 'Null Clock (Offline)' },
+                            ]
+                    }
                     onChange={(val) => {
                       updatePref('audioDriverMode', val);
                       store.setAudioDriverMode(val);
@@ -470,7 +484,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                     checked={state.onAirLockEnabled}
                     onChange={() => store.toggleOnAirLock()}
                   />
-                  <span>On-Air Deck Lock (Require Shift to stop/load playing decks)</span>
+                  <span>On-Air Deck Lock (Default OFF — Pro Decks Gig Safety)</span>
                 </label>
               </section>
 

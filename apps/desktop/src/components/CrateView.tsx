@@ -242,6 +242,16 @@ const CrateViewInner: React.FC<CrateViewProps> = ({
               >
                 + Folder
               </button>
+              <button
+                type="button"
+                className="hw-btn"
+                onClick={async () => {
+                  const next = await engineBridge.scanMusicFolder();
+                  if (next.length > 0) onTracksImported?.(next);
+                }}
+              >
+                Scan ~/Music
+              </button>
             </div>
           </div>
 
@@ -412,14 +422,26 @@ const CrateViewInner: React.FC<CrateViewProps> = ({
                       </td>
                       <td>
                         <div className="crate-load-group">
-                          {(['A', 'B', 'C', 'D'] as DeckId[]).map((deckId) => (
+                          <button
+                            type="button"
+                            className="hw-btn is-ghost-active crate-load-btn"
+                            title={`Smoothly mix into ${track.title} now`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              store.mixNextNow(track.id);
+                              store.setView('automix');
+                            }}
+                          >
+                            Mix
+                          </button>
+                          {(['A', 'B'] as DeckId[]).map((deckId) => (
                             <button
                               key={deckId}
                               type="button"
                               className={`hw-btn crate-load-btn ${
                                 state.decks[deckId].track?.id === track.id ? 'is-play-active' : ''
                               }`}
-                              title={`Load ${track.fileName} to Deck ${deckId} (Hold Shift to override On-Air Lock)`}
+                              title={`Load ${track.fileName} to Deck ${deckId} (Pro Decks)`}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 store.loadTrackToDeck(deckId, track, e.shiftKey);
@@ -766,9 +788,9 @@ const CrateViewInner: React.FC<CrateViewProps> = ({
           <button
             type="button"
             className="hw-btn is-play-active"
-            onClick={() => store.setView('F2')}
+            onClick={() => store.setView('automix')}
           >
-            Return to Perform (F2)
+            Back to AutoMix
           </button>
         </div>
       </footer>

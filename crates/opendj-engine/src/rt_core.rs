@@ -255,6 +255,30 @@ impl RtEngineCore {
         })
     }
 
+    /// Updates active sample rate safely (called off-thread when hardware audio backend initializes/switches).
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let sr = sample_rate.max(8000);
+        if self.sample_rate == sr {
+            return;
+        }
+        self.sample_rate = sr;
+        self.telemetry_period_samples = ((sr / 120) as usize).max(128);
+        for d in self.decks.iter_mut() {
+            d.set_sample_rate(sr as f32);
+        }
+        let v_db = self.auto_carver.vocal_duck_db;
+        let b_db = self.auto_carver.bass_duck_db;
+        let en = self.auto_carver.enabled;
+        self.auto_carver = CrossDeckAutoCarver::new(sr as f32);
+        self.auto_carver.set_params(en, v_db, b_db);
+        let ceil = self.master_bus.limiter.ceiling_dbtp();
+        let lvl = self.master_bus.master_level;
+        self.master_bus = MasterSummingBus::new(sr as f32);
+        self.master_bus.master_level = lvl;
+        self.master_bus.limiter.set_ceiling_dbtp(ceil);
+        self.master_lufs_meter = RealtimeLoudnessMeter::new(sr as f32);
+    }
+
     /// Processes a callback buffer with `Instant` timing telemetry for OS audio streams (`cpal` / WASAPI).
     pub fn process_interleaved_timed(&mut self, out: &mut [f32], channels: usize) {
         let t0 = Instant::now();

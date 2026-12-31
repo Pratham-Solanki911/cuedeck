@@ -119,6 +119,7 @@ pub enum ActiveAudioStream {
         join_handle: Option<JoinHandle<Option<Box<RtEngineCore>>>>,
         sample_rate: u32,
         buffer_frames: u32,
+        last_error: Option<String>,
     },
 }
 
@@ -192,6 +193,13 @@ impl ActiveAudioStream {
             Self::NullClock { buffer_frames, .. } => *buffer_frames,
         }
     }
+
+    pub fn backend_error(&self) -> Option<&str> {
+        match self {
+            Self::NullClock { last_error, .. } => last_error.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 impl Drop for ActiveAudioStream {
@@ -244,6 +252,7 @@ pub fn launch_audio_backend(
     requested_frames: u32,
     prefer_hardware: bool,
 ) -> ActiveAudioStream {
+    let mut fallback_err: Option<String> = None;
     if prefer_hardware {
         #[cfg(target_os = "windows")]
         {
@@ -257,16 +266,17 @@ pub fn launch_audio_backend(
 
         match try_launch_cpal_shared(rt_core, requested_sample_rate, requested_frames) {
             Ok(cpal_stream) => return cpal_stream,
-            Err(returned_core) => {
+            Err((returned_core, err_msg)) => {
                 rt_core = returned_core;
+                fallback_err = Some(err_msg);
             }
         }
     }
 
     rt_core.backend_mode = AudioBackendMode::NullClock;
-    rt_core.sample_rate = requested_sample_rate;
+    rt_core.set_sample_rate(requested_sample_rate);
     rt_core.buffer_frames = requested_frames;
-    spawn_null_clock_stream(rt_core, requested_sample_rate, requested_frames)
+    spawn_null_clock_stream(rt_core, requested_sample_rate, requested_frames, fallback_err)
 }
 
 /// Switches to an explicit backend mode (`WasapiExclusive`, `WasapiShared`, or `NullClock`),
@@ -280,20 +290,25 @@ pub fn launch_audio_backend_mode(
     match target_mode {
         AudioBackendMode::NullClock => {
             rt_core.backend_mode = AudioBackendMode::NullClock;
-            rt_core.sample_rate = requested_sample_rate;
+            rt_core.set_sample_rate(requested_sample_rate);
             rt_core.buffer_frames = requested_frames;
-            spawn_null_clock_stream(rt_core, requested_sample_rate, requested_frames)
+            spawn_null_clock_stream(rt_core, requested_sample_rate, requested_frames, None)
         }
         AudioBackendMode::WasapiShared
         | AudioBackendMode::CoreAudio
         | AudioBackendMode::PipeWireAlsa => {
             match try_launch_cpal_shared(rt_core, requested_sample_rate, requested_frames) {
                 Ok(cpal_stream) => cpal_stream,
-                Err(mut returned_core) => {
+                Err((mut returned_core, err_msg)) => {
                     returned_core.backend_mode = AudioBackendMode::NullClock;
-                    returned_core.sample_rate = requested_sample_rate;
+                    returned_core.set_sample_rate(requested_sample_rate);
                     returned_core.buffer_frames = requested_frames;
-                    spawn_null_clock_stream(returned_core, requested_sample_rate, requested_frames)
+                    spawn_null_clock_stream(
+                        returned_core,
+                        requested_sample_rate,
+                        requested_frames,
+                        Some(err_msg),
+                    )
                 }
             }
         }
@@ -680,23 +695,47 @@ fn windows_wasapi_exclusive_thread(
     }
 }
 
+fn render_cpal_f32(
+    core: &mut RtEngineCore,
+    data: &mut [f32],
+    ch_usize: usize,
+    req_f: usize,
+) {
+    let os_frames = data.len() / ch_usize.max(1);
+    let os_budget_us =
+        ((os_frames as u64 * 1_000_000) / (core.sample_rate.max(1) as u64)) as u32;
+    let cb_t0 = Instant::now();
+    let step_samples = (req_f * ch_usize).max(ch_usize).max(1);
+    for chunk in data.chunks_mut(step_samples) {
+        let chunk_t0 = Instant::now();
+        core.process_interleaved_pure(chunk, ch_usize);
+        let chunk_us = chunk_t0.elapsed().as_micros() as u32;
+        // Record 128-frame DSP slice latency without false XRUN against larger OS shared quantum
+        core.shared_atomics.record_callback_us(chunk_us, u32::MAX);
+    }
+    let total_cb_us = cb_t0.elapsed().as_micros() as u32;
+    if total_cb_us > os_budget_us.max(1) {
+        core.shared_atomics.xruns.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn try_launch_cpal_shared(
     mut rt_core: Box<RtEngineCore>,
     requested_sr: u32,
     requested_frames: u32,
-) -> Result<ActiveAudioStream, Box<RtEngineCore>> {
+) -> Result<ActiveAudioStream, (Box<RtEngineCore>, String)> {
     let host = cpal::default_host();
     let Some(device) = host.default_output_device() else {
-        return Err(rt_core);
+        return Err((rt_core, "No default audio output device found".to_string()));
     };
     let Some((channels, sr, sample_format, supports_fixed)) =
         pick_best_device_config(&device, requested_sr, requested_frames)
     else {
-        return Err(rt_core);
+        return Err((
+            rt_core,
+            "No compatible F32/I16/U16 output stream config found on default device".to_string(),
+        ));
     };
-    if sample_format != SampleFormat::F32 {
-        return Err(rt_core);
-    }
 
     let platform_mode = if cfg!(target_os = "windows") {
         AudioBackendMode::WasapiShared
@@ -716,63 +755,113 @@ fn try_launch_cpal_shared(
         },
     };
 
-    // Ownership-safe AtomicPtr bridge: `rt_core` is only boxed & published AFTER `build_output_stream` succeeds!
-    let rt_ptr = Arc::new(AtomicPtr::<RtEngineCore>::new(std::ptr::null_mut()));
-    let rt_ptr_cb = Arc::clone(&rt_ptr);
-    let ch_usize = channels as usize;
-    let req_f = requested_frames as usize;
-    let mut mmcss_done = false;
-    let mut mmcss_handle: isize = 0;
+    rt_core.backend_mode = platform_mode;
+    rt_core.set_sample_rate(sr);
+    rt_core.buffer_frames = requested_frames;
 
-    let stream = match device.build_output_stream(
-        &cfg,
-        move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-            elevate_current_thread_pro_audio_once(&mut mmcss_done, &mut mmcss_handle);
-            let raw = rt_ptr_cb.load(Ordering::Acquire);
-            if raw.is_null() {
-                data.fill(0.0);
-                return;
-            }
-            let core = unsafe { &mut *raw };
-            let os_frames = data.len() / ch_usize;
-            let os_budget_us =
-                ((os_frames as u64 * 1_000_000) / (core.sample_rate.max(1) as u64)) as u32;
-            let cb_t0 = Instant::now();
-            let step_samples = (req_f * ch_usize).max(ch_usize);
-            for chunk in data.chunks_mut(step_samples) {
-                let chunk_t0 = Instant::now();
-                core.process_interleaved_pure(chunk, ch_usize);
-                let chunk_us = chunk_t0.elapsed().as_micros() as u32;
-                // Record 128-frame DSP slice latency without false XRUN against smaller sub-slice when OS shared quantum is larger
-                core.shared_atomics
-                    .record_callback_us(chunk_us, u32::MAX);
-            }
-            let total_cb_us = cb_t0.elapsed().as_micros() as u32;
-            if total_cb_us > os_budget_us.max(1) {
-                core.shared_atomics.xruns.fetch_add(1, Ordering::Relaxed);
-            }
-        },
-        |_err| {
-            // Zero syscalls/logging on RT error callback
-        },
-        None,
-    ) {
-        Ok(s) => s,
-        Err(_) => return Err(rt_core),
+    // Ownership-safe AtomicPtr bridge: `rt_core` is only published AFTER `build_output_stream` succeeds!
+    let rt_ptr = Arc::new(AtomicPtr::<RtEngineCore>::new(std::ptr::null_mut()));
+    let ch_usize = channels.max(1) as usize;
+    let req_f = requested_frames as usize;
+
+    let stream = match sample_format {
+        SampleFormat::F32 => {
+            let rt_ptr_cb = Arc::clone(&rt_ptr);
+            let mut mmcss_done = false;
+            let mut mmcss_handle: isize = 0;
+            device.build_output_stream(
+                &cfg,
+                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    elevate_current_thread_pro_audio_once(&mut mmcss_done, &mut mmcss_handle);
+                    let raw = rt_ptr_cb.load(Ordering::Acquire);
+                    if raw.is_null() {
+                        data.fill(0.0);
+                        return;
+                    }
+                    let core = unsafe { &mut *raw };
+                    render_cpal_f32(core, data, ch_usize, req_f);
+                },
+                |_err| {},
+                None,
+            )
+        }
+        SampleFormat::I16 => {
+            let rt_ptr_cb = Arc::clone(&rt_ptr);
+            let mut mmcss_done = false;
+            let mut mmcss_handle: isize = 0;
+            let mut f32_scratch = vec![0.0_f32; 8192 * ch_usize];
+            device.build_output_stream(
+                &cfg,
+                move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                    elevate_current_thread_pro_audio_once(&mut mmcss_done, &mut mmcss_handle);
+                    let raw = rt_ptr_cb.load(Ordering::Acquire);
+                    if raw.is_null() {
+                        data.fill(0);
+                        return;
+                    }
+                    let n = data.len();
+                    if f32_scratch.len() < n {
+                        f32_scratch.resize(n, 0.0);
+                    }
+                    let core = unsafe { &mut *raw };
+                    render_cpal_f32(core, &mut f32_scratch[..n], ch_usize, req_f);
+                    for (dst, &src) in data.iter_mut().zip(f32_scratch[..n].iter()) {
+                        *dst = (src.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                    }
+                },
+                |_err| {},
+                None,
+            )
+        }
+        SampleFormat::U16 => {
+            let rt_ptr_cb = Arc::clone(&rt_ptr);
+            let mut mmcss_done = false;
+            let mut mmcss_handle: isize = 0;
+            let mut f32_scratch = vec![0.0_f32; 8192 * ch_usize];
+            device.build_output_stream(
+                &cfg,
+                move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
+                    elevate_current_thread_pro_audio_once(&mut mmcss_done, &mut mmcss_handle);
+                    let raw = rt_ptr_cb.load(Ordering::Acquire);
+                    if raw.is_null() {
+                        data.fill(32768);
+                        return;
+                    }
+                    let n = data.len();
+                    if f32_scratch.len() < n {
+                        f32_scratch.resize(n, 0.0);
+                    }
+                    let core = unsafe { &mut *raw };
+                    render_cpal_f32(core, &mut f32_scratch[..n], ch_usize, req_f);
+                    for (dst, &src) in data.iter_mut().zip(f32_scratch[..n].iter()) {
+                        *dst = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0).round() as u16;
+                    }
+                },
+                |_err| {},
+                None,
+            )
+        }
+        other => {
+            return Err((
+                rt_core,
+                format!("Unsupported cpal sample format: {other:?}"),
+            ));
+        }
     };
 
-    rt_core.backend_mode = platform_mode;
-    rt_core.sample_rate = sr;
-    rt_core.buffer_frames = requested_frames;
+    let stream = match stream {
+        Ok(s) => s,
+        Err(e) => return Err((rt_core, format!("build_output_stream failed: {e}"))),
+    };
 
     let boxed_ptr = Box::into_raw(rt_core);
     rt_ptr.store(boxed_ptr, Ordering::Release);
 
-    if stream.play().is_err() {
+    if let Err(e) = stream.play() {
         drop(stream);
         let reclaimed_ptr = rt_ptr.swap(std::ptr::null_mut(), Ordering::AcqRel);
         let recovered = unsafe { Box::from_raw(reclaimed_ptr) };
-        return Err(recovered);
+        return Err((recovered, format!("stream.play failed: {e}")));
     }
 
     Ok(ActiveAudioStream::Cpal {
@@ -784,39 +873,72 @@ fn try_launch_cpal_shared(
     })
 }
 
+fn supports_fixed_frames(buf: &cpal::SupportedBufferSize, requested_frames: u32) -> bool {
+    match buf {
+        cpal::SupportedBufferSize::Range { min, max } => {
+            requested_frames >= *min && requested_frames <= *max
+        }
+        cpal::SupportedBufferSize::Unknown => false,
+    }
+}
+
 fn pick_best_device_config(
     device: &cpal::Device,
     requested_sr: u32,
     requested_frames: u32,
 ) -> Option<(u16, u32, SampleFormat, bool)> {
-    if let Ok(def) = device.default_output_config() {
-        if def.sample_format() == SampleFormat::F32 {
-            let sr = def.sample_rate().0;
-            let supports_fixed = match def.buffer_size() {
-                cpal::SupportedBufferSize::Range { min, max } => {
-                    requested_frames >= *min && requested_frames <= *max
-                }
-                cpal::SupportedBufferSize::Unknown => false,
-            };
-            let _ = requested_sr;
-            return Some((def.channels(), sr, SampleFormat::F32, supports_fixed));
-        }
-    }
-
+    // 1. Prefer exact stereo F32 at requested_sr (48,000 Hz) if supported cleanly (critical for Mac speakers at 44.1 kHz default!)
     if let Ok(configs) = device.supported_output_configs() {
         for range in configs {
             if range.sample_format() == SampleFormat::F32
+                && range.channels() == 2
                 && requested_sr >= range.min_sample_rate().0
                 && requested_sr <= range.max_sample_rate().0
             {
-                let supports_fixed = match range.buffer_size() {
-                    cpal::SupportedBufferSize::Range { min, max } => {
-                        requested_frames >= *min && requested_frames <= *max
-                    }
-                    cpal::SupportedBufferSize::Unknown => false,
-                };
-                return Some((range.channels(), requested_sr, SampleFormat::F32, supports_fixed));
+                let fixed = supports_fixed_frames(range.buffer_size(), requested_frames);
+                return Some((2, requested_sr, SampleFormat::F32, fixed));
             }
+        }
+    }
+
+    // 2. Fall back to device default config if F32, I16, or U16
+    if let Ok(def) = device.default_output_config() {
+        let fmt = def.sample_format();
+        if matches!(fmt, SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16) {
+            let sr = def.sample_rate().0;
+            let fixed = supports_fixed_frames(def.buffer_size(), requested_frames);
+            return Some((def.channels(), sr, fmt, fixed));
+        }
+    }
+
+    // 3. Last resort: pick any F32, I16, or U16 config (preferring stereo and closest sample rate)
+    if let Ok(configs) = device.supported_output_configs() {
+        let mut best: Option<(u8, u16, u32, SampleFormat, bool)> = None;
+        for range in configs {
+            let fmt = range.sample_format();
+            let fmt_rank = match fmt {
+                SampleFormat::F32 => 0_u8,
+                SampleFormat::I16 => 1_u8,
+                SampleFormat::U16 => 2_u8,
+                _ => continue,
+            };
+            let ch_penalty = if range.channels() == 2 {
+                0_u8
+            } else if range.channels() > 2 {
+                1_u8
+            } else {
+                2_u8
+            };
+            let sr = requested_sr.clamp(range.min_sample_rate().0, range.max_sample_rate().0);
+            let sr_penalty = if sr == requested_sr { 0_u8 } else { 3_u8 };
+            let rank = fmt_rank * 10 + ch_penalty * 2 + sr_penalty;
+            let fixed = supports_fixed_frames(range.buffer_size(), requested_frames);
+            if best.map(|b| rank < b.0).unwrap_or(true) {
+                best = Some((rank, range.channels(), sr, fmt, fixed));
+            }
+        }
+        if let Some((_, ch, sr, fmt, fixed)) = best {
+            return Some((ch, sr, fmt, fixed));
         }
     }
     None
@@ -826,6 +948,7 @@ fn spawn_null_clock_stream(
     mut rt_core: Box<RtEngineCore>,
     sample_rate: u32,
     buffer_frames: u32,
+    last_error: Option<String>,
 ) -> ActiveAudioStream {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop_flag);
@@ -871,5 +994,6 @@ fn spawn_null_clock_stream(
         join_handle: Some(join_handle),
         sample_rate,
         buffer_frames,
+        last_error,
     }
 }
