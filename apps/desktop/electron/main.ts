@@ -164,6 +164,7 @@ interface NativeOpenDjEngine {
     shiftOverride?: boolean,
   ) => Promise<JsLoadedTrack>;
   dispatchCommand(cmd: Record<string, unknown> | string): void;
+  dispatchCommandsBatch?(cmds: Array<Record<string, unknown>> | string): number;
   stageTransaction(tx: Record<string, unknown> | string): Record<string, unknown>;
   approveTransaction(txId: string): void;
   abortTransaction(txId: string): void;
@@ -189,7 +190,7 @@ interface NativeOpenDjEngine {
     vectorscopePairs: Float32Array;
   };
   pollTelemetryBuffer(): Float64Array;
-  getSnapshot(): Record<string, unknown>;
+  getSnapshot(includeVisual?: boolean): Record<string, unknown>;
   startRecording?: (outPath: string) => void;
   stopRecording?: () => {
     filePath?: string;
@@ -515,6 +516,23 @@ function ensureSynthesizedDemoTracks(dir: string): void {
   }
 }
 
+let initialMusicScanPromise: Promise<void> | null = null;
+
+function scanUserMusicLibraryAsync(): Promise<void> {
+  if (initialMusicScanPromise) return initialMusicScanPromise;
+  initialMusicScanPromise = (async () => {
+    try {
+      const musicDir = app.getPath('music');
+      if (musicDir && fs.existsSync(musicDir)) {
+        await fallbackEngine.addMusicFolderShallowAsync(musicDir, 60);
+      }
+    } catch {
+      // Ignore if ~/Music is unavailable in headless env
+    }
+  })();
+  return initialMusicScanPromise;
+}
+
 function scanUserMusicLibrary(): void {
   try {
     const musicDir = app.getPath('music');
@@ -552,7 +570,6 @@ if (!app.isPackaged) {
     fallbackEngine.addWatchedFolder(devParentRoot);
   }
 }
-scanUserMusicLibrary();
 if (fallbackEngine.listTracks().length < 3) {
   const demoDir = getDemoTracksDir();
   ensureSynthesizedDemoTracks(demoDir);
@@ -567,7 +584,7 @@ function detectInitialDriverMode(): PersistedPreferences['audioDriverMode'] {
   if (process.platform === 'darwin') {
     if (nativeEngine) {
       try {
-        const bm = String(((nativeEngine.getSnapshot().telemetry ?? {}) as Record<string, unknown>).backend_mode ?? '').toLowerCase();
+        const bm = String(((nativeEngine.getSnapshot(false).telemetry ?? {}) as Record<string, unknown>).backend_mode ?? '').toLowerCase();
         if (bm === 'null_clock') return 'Null Clock';
       } catch { /* ignore */ }
     }
@@ -576,7 +593,7 @@ function detectInitialDriverMode(): PersistedPreferences['audioDriverMode'] {
   if (process.platform === 'linux') {
     if (nativeEngine) {
       try {
-        const bm = String(((nativeEngine.getSnapshot().telemetry ?? {}) as Record<string, unknown>).backend_mode ?? '').toLowerCase();
+        const bm = String(((nativeEngine.getSnapshot(false).telemetry ?? {}) as Record<string, unknown>).backend_mode ?? '').toLowerCase();
         if (bm === 'null_clock') return 'Null Clock';
       } catch { /* ignore */ }
     }
@@ -584,7 +601,7 @@ function detectInitialDriverMode(): PersistedPreferences['audioDriverMode'] {
   }
   if (!nativeEngine) return 'WASAPI Shared';
   try {
-    const snap = nativeEngine.getSnapshot();
+    const snap = nativeEngine.getSnapshot(false);
     const tel = (snap.telemetry ?? {}) as Record<string, unknown>;
     const bm = String(tel.backend_mode ?? 'wasapi_shared').toLowerCase();
     if (bm === 'wasapi_exclusive') return 'WASAPI Exclusive';
@@ -608,6 +625,7 @@ let activeWindow: BrowserWindow | null = null;
 let telemetryTimer: ReturnType<typeof setInterval> | null = null;
 let lastFullSnap: Record<string, unknown> | null = null;
 let telemetryTickCount = 0;
+let visualMeteringActive = false;
 let mcpServerHandle: { close: () => void; port: number } | null = null;
 let activeRecordingPath: string | null = null;
 let latestRendererSnapshot: Record<string, unknown> = {};
@@ -796,9 +814,9 @@ function pollNativeTelemetry(): {
   if (!nativeEngine) return null;
 
   const raw96 = nativeEngine.pollTelemetryBuffer();
-  const snapIsFresh = !lastFullSnap || telemetryTickCount % 2 === 0;
+  const snapIsFresh = !lastFullSnap || telemetryTickCount % 5 === 0;
   if (snapIsFresh) {
-    lastFullSnap = nativeEngine.getSnapshot();
+    lastFullSnap = nativeEngine.getSnapshot(false);
   }
   telemetryTickCount++;
 
@@ -943,7 +961,7 @@ function pollNativeTelemetry(): {
   let spectrumDb: number[] | undefined;
   let vectorscopePairs: number[] | undefined;
 
-  if (typeof nativeEngine.pollVisualAnalysis === 'function') {
+  if (visualMeteringActive && typeof nativeEngine.pollVisualAnalysis === 'function') {
     try {
       const vis = nativeEngine.pollVisualAnalysis();
       if (vis) {
@@ -960,17 +978,6 @@ function pollNativeTelemetry(): {
     } catch {
       // Fallback to snapshot visual block if pollVisualAnalysis throws
     }
-  }
-
-  const snapVisual = (snapObj.visual ?? {}) as Record<string, unknown>;
-  if (!spectrumDb && Array.isArray(snapVisual.spectrum_db)) {
-    spectrumDb = snapVisual.spectrum_db as number[];
-  }
-  if (!vectorscopePairs && Array.isArray(snapVisual.vectorscope_pairs)) {
-    vectorscopePairs = snapVisual.vectorscope_pairs as number[];
-  }
-  if (phaseCorrelation === 0 && Number.isFinite(Number(snapVisual.phase_correlation))) {
-    phaseCorrelation = Math.max(-1, Math.min(1, Number(snapVisual.phase_correlation)));
   }
 
   const snapRec = (snapObj.recording ?? {}) as Record<string, unknown>;
@@ -1057,7 +1064,6 @@ function broadcastTelemetryNow(): void {
   if (nativeEngine) {
     const polled = pollNativeTelemetry();
     if (!polled) return;
-    activeWindow.webContents.send('opendj:telemetry-sync', polled.flat64);
     activeWindow.webContents.send('opendj:live-telemetry', polled.packet);
     return;
   }
@@ -1074,7 +1080,7 @@ function startTelemetryPump(win: BrowserWindow): void {
   }
   if (!nativeEngine) return;
 
-  // 120 Hz (~8 ms) telemetry broadcaster from Rust lock-free SharedAtomicTelemetry & rtrb ring
+  // ~30 Hz (33 ms) merged telemetry broadcaster (full snapshot every ~165 ms; visual FFT strictly gated)
   telemetryTimer = setInterval(() => {
     if (!nativeEngine || win.isDestroyed() || win.webContents.isDestroyed()) {
       return;
@@ -1084,9 +1090,8 @@ function startTelemetryPump(win: BrowserWindow): void {
     }
     const polled = pollNativeTelemetry();
     if (!polled) return;
-    win.webContents.send('opendj:telemetry-sync', polled.flat64);
     win.webContents.send('opendj:live-telemetry', polled.packet);
-  }, 8);
+  }, 33);
 }
 
 function stopTelemetryPump(): void {
@@ -1180,7 +1185,8 @@ function registerIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle('opendj:list-tracks', (): TrackMetadata[] => {
+  ipcMain.handle('opendj:list-tracks', async (): Promise<TrackMetadata[]> => {
+    await scanUserMusicLibraryAsync();
     return listMergedTracks();
   });
 
@@ -1223,8 +1229,15 @@ function registerIpcHandlers(): void {
     return listMergedTracks();
   });
 
-  ipcMain.handle('opendj:scan-music-folder', (): TrackMetadata[] => {
-    scanUserMusicLibrary();
+  ipcMain.handle('opendj:scan-music-folder', async (): Promise<TrackMetadata[]> => {
+    try {
+      const musicDir = app.getPath('music');
+      if (musicDir && fs.existsSync(musicDir)) {
+        await fallbackEngine.addMusicFolderShallowAsync(musicDir, 60);
+      }
+    } catch {
+      scanUserMusicLibrary();
+    }
     return listMergedTracks();
   });
 
@@ -1478,7 +1491,7 @@ function registerIpcHandlers(): void {
       }
     }
 
-    const snap = nativeEngine.getSnapshot();
+    const snap = nativeEngine.getSnapshot(false);
     const existingTxs = Array.isArray(snap.ghost_transactions)
       ? (snap.ghost_transactions as Array<Record<string, unknown>>)
       : [];
@@ -1643,6 +1656,32 @@ function registerIpcHandlers(): void {
     return ensureIpcClonablePyramid(fallbackEngine.loadTrackMipmaps(trackId), 'ipc-wav');
   });
 
+  ipcMain.on('opendj:set-visual-metering', (_event, active: boolean): void => {
+    visualMeteringActive = Boolean(active);
+    if (!visualMeteringActive) {
+      lastFullSnap = null;
+    }
+  });
+
+  ipcMain.on('opendj:commands-batch', (_event, rawCmds: unknown): void => {
+    if (!Array.isArray(rawCmds) || rawCmds.length === 0) return;
+    const normalizedBatch: Array<Record<string, unknown>> = [];
+    for (const rawCmd of rawCmds) {
+      if (!rawCmd || typeof rawCmd !== 'object') continue;
+      const cmd = normalizeIncomingCommand(rawCmd as Record<string, unknown>);
+      ghostOverrideTracker.onCommand(cmd);
+      normalizedBatch.push(cmd);
+    }
+    if (!nativeEngine || normalizedBatch.length === 0) return;
+    if (typeof nativeEngine.dispatchCommandsBatch === 'function') {
+      nativeEngine.dispatchCommandsBatch(normalizedBatch);
+    } else {
+      for (const cmd of normalizedBatch) {
+        nativeEngine.dispatchCommand(cmd);
+      }
+    }
+  });
+
   ipcMain.handle('opendj:command', (_event, rawCmd: Record<string, unknown>): void => {
     if (!rawCmd) return;
     const cmd = normalizeIncomingCommand(rawCmd);
@@ -1650,7 +1689,6 @@ function registerIpcHandlers(): void {
     if (nativeEngine) {
       nativeEngine.dispatchCommand(cmd);
     }
-    broadcastTelemetryNow();
   });
 
   ipcMain.handle(
@@ -2249,7 +2287,7 @@ function buildNativeApplicationMenu(): void {
             void dialog.showMessageBox(win as BrowserWindow, {
               type: 'info',
               title: 'About CueDeck',
-              message: 'CueDeck v0.3.0',
+              message: 'CueDeck v0.3.1',
               detail:
                 'Effortless AI AutoMix Player & Real-Time Rust Audio Mixing Studio\n\nLicense: MIT OR Apache-2.0\nhttps://github.com/Pratham-Solanki911/cuedeck',
               icon: iconImg && !iconImg.isEmpty() ? iconImg : undefined,
@@ -2322,6 +2360,9 @@ void app.whenReady().then(() => {
   registerIpcHandlers();
   buildNativeApplicationMenu();
   createMainWindow();
+  setTimeout(() => {
+    void scanUserMusicLibraryAsync();
+  }, 50);
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

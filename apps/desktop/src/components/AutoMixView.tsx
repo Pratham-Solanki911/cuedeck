@@ -219,6 +219,75 @@ const AutoMixViewInner: React.FC<AutoMixViewProps> = ({
     [nextTrack, pyramids],
   );
 
+  // Memoize static 96-bar & 42-bar SVG bar layers so playback ticks only update the clip width + needle
+  const heroWaveDimLayer = useMemo(
+    () =>
+      heroBars.map((b, i) => {
+        const x = i * 8 + 1.5;
+        const hTot = Math.max(6, Math.round(Math.max(b.low, b.mid, b.high) * 46));
+        const hLow = Math.max(4, Math.round(b.low * 30));
+        return (
+          <g key={i} opacity={0.45}>
+            <rect x={x} y={28 - hTot / 2} width="5" height={hTot} rx="1.2" fill="var(--wave-mid)" />
+            <rect
+              x={x}
+              y={28 - hLow / 2}
+              width="5"
+              height={hLow}
+              rx="1"
+              fill="var(--wave-low)"
+              opacity="0.72"
+            />
+          </g>
+        );
+      }),
+    [heroBars],
+  );
+
+  const heroWavePlayedLayer = useMemo(
+    () =>
+      heroBars.map((b, i) => {
+        const x = i * 8 + 1.5;
+        const hTot = Math.max(6, Math.round(Math.max(b.low, b.mid, b.high) * 46));
+        const hLow = Math.max(4, Math.round(b.low * 30));
+        return (
+          <g key={i}>
+            <rect x={x} y={28 - hTot / 2} width="5" height={hTot} rx="1.2" fill="var(--accent-play)" />
+            <rect
+              x={x}
+              y={28 - hLow / 2}
+              width="5"
+              height={hLow}
+              rx="1"
+              fill="var(--wave-high)"
+              opacity="0.72"
+            />
+          </g>
+        );
+      }),
+    [heroBars],
+  );
+
+  const nextWaveRects = useMemo(
+    () =>
+      nextBars.map((b, i) => {
+        const h = Math.max(4, Math.round(Math.max(b.low, b.mid) * 22));
+        return (
+          <rect
+            key={i}
+            x={i * 5 + 0.8}
+            y={13 - h / 2}
+            width="3.2"
+            height={h}
+            rx="1"
+            fill="var(--wave-mid)"
+            opacity="0.62"
+          />
+        );
+      }),
+    [nextBars],
+  );
+
   const handleSmartOrder = async () => {
     setBusyAi(true);
     try {
@@ -389,34 +458,13 @@ const AutoMixViewInner: React.FC<AutoMixViewProps> = ({
                 preserveAspectRatio="none"
                 aria-hidden="true"
               >
-                {heroBars.map((b, i) => {
-                  const x = i * 8 + 1.5;
-                  const ratio = i / heroBars.length;
-                  const passed = ratio <= progressRatio;
-                  const hTot = Math.max(6, Math.round(Math.max(b.low, b.mid, b.high) * 46));
-                  const hLow = Math.max(4, Math.round(b.low * 30));
-                  return (
-                    <g key={i} opacity={passed ? 1 : 0.45}>
-                      <rect
-                        x={x}
-                        y={28 - hTot / 2}
-                        width="5"
-                        height={hTot}
-                        rx="1.2"
-                        fill={passed ? 'var(--accent-play)' : 'var(--wave-mid)'}
-                      />
-                      <rect
-                        x={x}
-                        y={28 - hLow / 2}
-                        width="5"
-                        height={hLow}
-                        rx="1"
-                        fill={passed ? 'var(--wave-high)' : 'var(--wave-low)'}
-                        opacity="0.72"
-                      />
-                    </g>
-                  );
-                })}
+                <defs>
+                  <clipPath id="automix-hero-played-clip">
+                    <rect x="0" y="0" width={progressRatio * 768} height="56" />
+                  </clipPath>
+                </defs>
+                {heroWaveDimLayer}
+                <g clipPath="url(#automix-hero-played-clip)">{heroWavePlayedLayer}</g>
                 <line
                   x1={progressRatio * 768}
                   y1="0"
@@ -488,21 +536,7 @@ const AutoMixViewInner: React.FC<AutoMixViewProps> = ({
 
                   <div className="automix-upnext-preview" aria-hidden="true">
                     <svg width="100%" height="26" viewBox="0 0 210 26" preserveAspectRatio="none">
-                      {nextBars.map((b, i) => {
-                        const h = Math.max(4, Math.round(Math.max(b.low, b.mid) * 22));
-                        return (
-                          <rect
-                            key={i}
-                            x={i * 5 + 0.8}
-                            y={13 - h / 2}
-                            width="3.2"
-                            height={h}
-                            rx="1"
-                            fill="var(--wave-mid)"
-                            opacity="0.62"
-                          />
-                        );
-                      })}
+                      {nextWaveRects}
                     </svg>
                   </div>
                 </div>

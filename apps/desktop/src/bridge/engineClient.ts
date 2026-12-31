@@ -304,7 +304,34 @@ export class EngineBridgeClient {
 
   public dispatchRtCommand(cmd: Record<string, unknown>): void {
     if (typeof window !== 'undefined' && window.opendjBridge) {
-      void window.opendjBridge.dispatchCommand(cmd);
+      if (typeof window.opendjBridge.dispatchCommandsBatch === 'function') {
+        window.opendjBridge.dispatchCommandsBatch([cmd]);
+      } else {
+        void window.opendjBridge.dispatchCommand(cmd);
+      }
+    }
+  }
+
+  public dispatchRtCommandsBatch(cmds: Array<Record<string, unknown>>): void {
+    if (cmds.length === 0) return;
+    if (typeof window !== 'undefined' && window.opendjBridge) {
+      if (typeof window.opendjBridge.dispatchCommandsBatch === 'function') {
+        window.opendjBridge.dispatchCommandsBatch(cmds);
+      } else {
+        for (const cmd of cmds) {
+          void window.opendjBridge.dispatchCommand(cmd);
+        }
+      }
+    }
+  }
+
+  public setVisualMetering(active: boolean): void {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.setVisualMetering === 'function'
+    ) {
+      window.opendjBridge.setVisualMetering(active);
     }
   }
 

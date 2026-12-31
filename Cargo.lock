@@ -665,7 +665,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "opendj-dsp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cc",
  "serde",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "opendj-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cpal",
  "opendj-dsp",
@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "opendj-napi"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "napi",
  "napi-build",
@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "opendj-waveform"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "half",
  "serde",

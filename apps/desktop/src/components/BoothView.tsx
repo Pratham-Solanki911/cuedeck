@@ -264,9 +264,87 @@ const DeckWaveformLane: React.FC<{
     };
   }, [store]);
 
+  const latestRenderInputRef = useRef({
+    isActive,
+    deck,
+    pyramid,
+    slipDragging,
+    theme: state.theme,
+    playheadAnchorRatio: state.playheadAnchorRatio,
+    ghostTransition: state.ghostTransition,
+    gpuBackendLabel: state.gpuBackendLabel,
+    gpuFrameTimeMs: state.gpuFrameTimeMs,
+    leftFocusDeck: state.leftFocusDeck,
+  });
+  latestRenderInputRef.current = {
+    isActive,
+    deck,
+    pyramid,
+    slipDragging,
+    theme: state.theme,
+    playheadAnchorRatio: state.playheadAnchorRatio,
+    ghostTransition: state.ghostTransition,
+    gpuBackendLabel: state.gpuBackendLabel,
+    gpuFrameTimeMs: state.gpuFrameTimeMs,
+    leftFocusDeck: state.leftFocusDeck,
+  };
+
+  const playheadAnchorRef = useRef<{ sample: number; timeMs: number }>({
+    sample: deck.playheadSample,
+    timeMs: performance.now(),
+  });
+  useEffect(() => {
+    playheadAnchorRef.current = {
+      sample: deck.playheadSample,
+      timeMs: performance.now(),
+    };
+  }, [deck.playheadSample, deck.track?.id]);
+
+  // Smooth VSync extrapolation between 30 Hz telemetry ticks (0 React commits)
+  const isPlayingDeck =
+    isActive &&
+    (deck.transportState === 'PLAYING_LATCHED' ||
+      deck.transportState === 'CUE_PREVIEW_HOLD');
+
+  useEffect(() => {
+    if (!isPlayingDeck) return;
+    let rafId = 0;
+    const renderSmooth = () => {
+      const renderer = rendererRef.current;
+      const cur = latestRenderInputRef.current;
+      if (renderer && cur.isActive && cur.deck.track) {
+        const sr = cur.deck.track.sampleRate || 48000;
+        const rate = 1 + cur.deck.pitchPctSw / 100;
+        const dtSec = Math.min(0.1, Math.max(0, (performance.now() - playheadAnchorRef.current.timeMs) / 1000));
+        let extrapolated = playheadAnchorRef.current.sample + dtSec * sr * rate;
+        if (cur.deck.loopActive && cur.deck.loopOutSample > cur.deck.loopInSample) {
+          const span = cur.deck.loopOutSample - cur.deck.loopInSample;
+          if (extrapolated >= cur.deck.loopOutSample) {
+            extrapolated = cur.deck.loopInSample + ((extrapolated - cur.deck.loopInSample) % span);
+          }
+        } else {
+          extrapolated = Math.min(cur.deck.track.totalSamples, extrapolated);
+        }
+        const slipVisible =
+          cur.deck.slipMode || cur.deck.censorActive || cur.deck.slipRollActive || cur.slipDragging;
+        renderer.render({
+          deck: { ...cur.deck, playheadSample: extrapolated },
+          pyramid: cur.pyramid,
+          theme: cur.theme,
+          playheadAnchorRatio: cur.playheadAnchorRatio,
+          slipOverlayVisible: slipVisible,
+          ghostTransition: cur.ghostTransition,
+        });
+      }
+      rafId = window.requestAnimationFrame(renderSmooth);
+    };
+    rafId = window.requestAnimationFrame(renderSmooth);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isPlayingDeck]);
+
   useEffect(() => {
     const renderer = rendererRef.current;
-    if (!renderer || !isActive) return;
+    if (!renderer || !isActive || isPlayingDeck) return;
 
     if (inertiaRef.current && deck.track) {
       const elapsed = performance.now() - inertiaRef.current.startMs;
@@ -309,6 +387,7 @@ const DeckWaveformLane: React.FC<{
     }
   }, [
     isActive,
+    isPlayingDeck,
     gpuMode,
     deck,
     pyramid,

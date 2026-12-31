@@ -432,6 +432,30 @@ impl OpenDjEngine {
             .map_err(|e| NapiError::new(Status::GenericFailure, e.to_string()))
     }
 
+    /// Dispatches an array of real-time engine commands in a single N-API crossing.
+    #[napi]
+    pub fn dispatch_commands_batch(&mut self, cmds: serde_json::Value) -> NapiResult<u32> {
+        let parsed_list: Vec<RtCommand> = if let Some(s) = cmds.as_str() {
+            serde_json::from_str(s).map_err(|e| {
+                NapiError::new(Status::InvalidArg, format!("Invalid command batch JSON: {e}"))
+            })?
+        } else {
+            serde_json::from_value(cmds).map_err(|e| {
+                NapiError::new(
+                    Status::InvalidArg,
+                    format!("Invalid command batch array: {e}"),
+                )
+            })?
+        };
+        let count = parsed_list.len() as u32;
+        for parsed in parsed_list {
+            self.inner
+                .dispatch_command(parsed)
+                .map_err(|e| NapiError::new(Status::GenericFailure, e.to_string()))?;
+        }
+        Ok(count)
+    }
+
     /// Validates and stages a Beat-Quantized `ScheduledTransaction` Ghost-Fader curve.
     /// Does NOT auto-arm when `require_explicit_approve` is `true` (default).
     #[napi]
@@ -614,8 +638,9 @@ impl OpenDjEngine {
     }
 
     /// Full structured telemetry & Ghost-Fader transaction snapshot for UI state & MCP inspection.
+    /// Visual FFT/vectorscope computation is skipped unless `include_visual` is explicitly `true`.
     #[napi]
-    pub fn get_snapshot(&mut self) -> NapiResult<serde_json::Value> {
+    pub fn get_snapshot(&mut self, include_visual: Option<bool>) -> NapiResult<serde_json::Value> {
         let events = self.inner.drain_events();
         let snap = self.inner.poll_telemetry();
         let (p50_us, p99_us, max_us) = self
@@ -623,7 +648,16 @@ impl OpenDjEngine {
             .shared_atomics()
             .compute_latency_percentiles();
         let txs = self.inner.staged_transactions().to_vec();
-        let vis = self.inner.poll_visual_analysis();
+        let visual = if include_visual.unwrap_or(false) {
+            let vis = self.inner.poll_visual_analysis();
+            serde_json::json!({
+                "phase_correlation": vis.phase_correlation,
+                "spectrum_db": vis.spectrum_db,
+                "vectorscope_pairs": vis.vectorscope_pairs,
+            })
+        } else {
+            serde_json::Value::Null
+        };
         let active_sr = self.inner.sample_rate();
         let backend_err = self.inner.backend_error().map(str::to_string);
 
@@ -638,11 +672,7 @@ impl OpenDjEngine {
             },
             "ghost_transactions": txs,
             "recent_events": events,
-            "visual": {
-                "phase_correlation": vis.phase_correlation,
-                "spectrum_db": vis.spectrum_db,
-                "vectorscope_pairs": vis.vectorscope_pairs,
-            },
+            "visual": visual,
             "recording": {
                 "is_recording": self.inner.is_recording(),
                 "recorded_seconds": self.inner.recorded_seconds(),

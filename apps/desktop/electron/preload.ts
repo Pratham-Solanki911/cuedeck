@@ -23,7 +23,42 @@ import {
   TrackMipmapPyramid,
   TransitionAnalysisResult,
 } from '../src/bridge/types';
-import { TELEMETRY_BYTE_LENGTH, TELEMETRY_FLOAT64_SLOTS } from '../src/bridge/sharedMemory';
+import {
+  DECK_INDEX,
+  DECK_STRIDE,
+  GLOBAL_BACKEND_CODE,
+  GLOBAL_BEAT_PHASE_AB_MS,
+  GLOBAL_BUFFER_FRAMES,
+  GLOBAL_CALLBACK_MAX_US,
+  GLOBAL_CALLBACK_P50_US,
+  GLOBAL_CALLBACK_P99_US,
+  GLOBAL_CALLBACKS_EXECUTED,
+  GLOBAL_DBTP,
+  GLOBAL_GHOST_STATUS_CODE,
+  GLOBAL_HUMAN_OVERRIDE_MASK,
+  GLOBAL_LUFS_INTEGRATED,
+  GLOBAL_LUFS_MOMENTARY,
+  GLOBAL_LUFS_SHORT_TERM,
+  GLOBAL_MASTER_BPM,
+  GLOBAL_NATIVE_ACTIVE,
+  GLOBAL_ON_AIR_LOCK_MASK,
+  GLOBAL_PHASE_CORRELATION,
+  GLOBAL_SAMPLE_CLOCK,
+  GLOBAL_SAMPLE_RATE,
+  GLOBAL_XRUN_COUNT,
+  SLOT_AUDIBLE_WEIGHT,
+  SLOT_EFFECTIVE_BPM,
+  SLOT_PEAK_L,
+  SLOT_PEAK_R,
+  SLOT_PHASE_OFFSET_MS,
+  SLOT_PITCH_RATIO,
+  SLOT_PLAYHEAD_SAMPLE,
+  SLOT_RMS_L,
+  SLOT_RMS_R,
+  SLOT_SLIP_SAMPLE,
+  TELEMETRY_BYTE_LENGTH,
+  TELEMETRY_FLOAT64_SLOTS,
+} from '../src/bridge/sharedMemory';
 
 // Strictly standard ArrayBuffer inside preload — NEVER pass SharedArrayBuffer across contextBridge!
 const preloadTelemetryBuffer = new ArrayBuffer(TELEMETRY_BYTE_LENGTH);
@@ -34,6 +69,64 @@ const mcpAuditListeners = new Set<(entry: McpAuditEntry) => void>();
 const mcpUiCmdListeners = new Set<(cmd: Record<string, unknown>) => void>();
 const menuActionListeners = new Set<(action: string) => void>();
 const aiStepListeners = new Set<(step: AiAgentStep) => void>();
+
+function dbfsToLinearMeter(dbfs: number): number {
+  if (!Number.isFinite(dbfs) || dbfs <= -72) return 0;
+  return Math.max(0, Math.min(1.08, (dbfs + 48) / 48));
+}
+
+function populatePreloadTelemetryFromPacket(packet: LiveEngineTelemetryPacket): void {
+  preloadTelemetryView[GLOBAL_MASTER_BPM] = packet.masterBpm;
+  preloadTelemetryView[GLOBAL_LUFS_INTEGRATED] = packet.masterShortTermLufs;
+  preloadTelemetryView[GLOBAL_DBTP] = packet.masterTruePeakDbtp;
+  preloadTelemetryView[GLOBAL_PHASE_CORRELATION] = packet.phaseCorrelation ?? 0;
+  preloadTelemetryView[GLOBAL_XRUN_COUNT] = packet.xruns;
+  preloadTelemetryView[GLOBAL_HUMAN_OVERRIDE_MASK] = packet.uiOverrideMask;
+  preloadTelemetryView[GLOBAL_BEAT_PHASE_AB_MS] = packet.decks?.B?.phaseOffsetMs ?? 0;
+  preloadTelemetryView[GLOBAL_SAMPLE_CLOCK] = packet.sampleClock;
+  preloadTelemetryView[GLOBAL_SAMPLE_RATE] = packet.sampleRateHz;
+  preloadTelemetryView[GLOBAL_BUFFER_FRAMES] = packet.bufferFrames;
+  preloadTelemetryView[GLOBAL_CALLBACKS_EXECUTED] = packet.callbacksExecuted;
+  preloadTelemetryView[GLOBAL_CALLBACK_P50_US] = packet.p50Us;
+  preloadTelemetryView[GLOBAL_CALLBACK_P99_US] = packet.p99Us;
+  preloadTelemetryView[GLOBAL_CALLBACK_MAX_US] = packet.maxUs;
+  preloadTelemetryView[GLOBAL_LUFS_MOMENTARY] = packet.masterMomentaryLufs;
+  preloadTelemetryView[GLOBAL_LUFS_SHORT_TERM] = packet.masterShortTermLufs;
+  preloadTelemetryView[GLOBAL_BACKEND_CODE] =
+    packet.backendMode === 'wasapi_exclusive'
+      ? 1
+      : packet.backendMode === 'wasapi_shared'
+        ? 2
+        : packet.backendMode === 'core_audio'
+          ? 3
+          : packet.backendMode === 'pipe_wire_alsa'
+            ? 4
+            : 0;
+  preloadTelemetryView[GLOBAL_NATIVE_ACTIVE] = packet.nativeAddonLoaded ? 1 : 0;
+  preloadTelemetryView[GLOBAL_GHOST_STATUS_CODE] =
+    packet.ghostStatus === 'ARMED' ? 2 : packet.ghostStatus === 'STAGED' ? 1 : 0;
+
+  let onAirLockMask = 0;
+  for (const id of ['A', 'B', 'C', 'D'] as const) {
+    const dk = packet.decks?.[id];
+    if (!dk) continue;
+    if (dk.onAirLocked) onAirLockMask |= 1 << DECK_INDEX[id];
+    const dstBase = DECK_INDEX[id] * DECK_STRIDE;
+    const peakNorm = dbfsToLinearMeter(dk.peakDbfs);
+    const rmsNorm = dbfsToLinearMeter(dk.rmsDbfs);
+    preloadTelemetryView[dstBase + SLOT_PLAYHEAD_SAMPLE] = dk.playheadSample;
+    preloadTelemetryView[dstBase + SLOT_SLIP_SAMPLE] = dk.slipPlayheadSample;
+    preloadTelemetryView[dstBase + SLOT_EFFECTIVE_BPM] = dk.effectiveBpm;
+    preloadTelemetryView[dstBase + SLOT_PITCH_RATIO] = dk.pitchRatio;
+    preloadTelemetryView[dstBase + SLOT_PEAK_L] = peakNorm;
+    preloadTelemetryView[dstBase + SLOT_PEAK_R] = peakNorm;
+    preloadTelemetryView[dstBase + SLOT_RMS_L] = rmsNorm;
+    preloadTelemetryView[dstBase + SLOT_RMS_R] = rmsNorm;
+    preloadTelemetryView[dstBase + SLOT_AUDIBLE_WEIGHT] = dk.audibleWeight;
+    preloadTelemetryView[dstBase + SLOT_PHASE_OFFSET_MS] = dk.phaseOffsetMs;
+  }
+  preloadTelemetryView[GLOBAL_ON_AIR_LOCK_MASK] = onAirLockMask;
+}
 
 function cloneStandardFloat64Snapshot(): Float64Array {
   const out = new Float64Array(new ArrayBuffer(TELEMETRY_BYTE_LENGTH));
@@ -57,7 +150,15 @@ ipcRenderer.on('opendj:telemetry-sync', (_event: IpcRendererEvent, snapshot: Arr
 ipcRenderer.on(
   'opendj:live-telemetry',
   (_event: IpcRendererEvent, packet: LiveEngineTelemetryPacket) => {
-    if (liveTelemetryListeners.size > 0 && packet) {
+    if (!packet) return;
+    populatePreloadTelemetryFromPacket(packet);
+    if (syncListeners.size > 0) {
+      const cloned = cloneStandardFloat64Snapshot();
+      for (const listener of syncListeners) {
+        listener(cloned);
+      }
+    }
+    if (liveTelemetryListeners.size > 0) {
       for (const listener of liveTelemetryListeners) {
         listener(packet);
       }
@@ -201,6 +302,10 @@ const api: OpenDjPreloadApi = {
   },
   dispatchCommand: (cmd: Record<string, unknown>): Promise<void> =>
     ipcRenderer.invoke('opendj:command', cmd),
+  dispatchCommandsBatch: (cmds: Array<Record<string, unknown>>): void =>
+    ipcRenderer.send('opendj:commands-batch', cmds),
+  setVisualMetering: (active: boolean): void =>
+    ipcRenderer.send('opendj:set-visual-metering', Boolean(active)),
   stageTransaction: (req: GhostStageRequest): Promise<GhostStageResponse> =>
     ipcRenderer.invoke('opendj:stage-tx', req),
   approveTransaction: (txId?: string): Promise<void> =>
