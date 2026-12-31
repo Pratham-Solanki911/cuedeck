@@ -1,0 +1,32 @@
+# Design & scratch docs
+.design-docs/
+
+# Rust build artifacts & native binaries
+target/
+*.node
+*.pdb
+*.exp
+*.lib
+*.dll
+*.dylib
+*.so
+
+# Node / Electron build artifacts
+node_modules/
+apps/desktop/dist/
+apps/desktop/dist-electron/
+apps/desktop/release/
+
+# Logs, OS junk & runtime preferences
+*.log
+.DS_Store
+Thumbs.db
+*-preferences.json
+
+# Audio assets (never commit local/copyrighted audio fixtures)
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+*.aiff

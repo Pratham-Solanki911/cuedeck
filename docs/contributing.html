@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Contributing: CueDeck Documentation</title>
+    <meta
+      name="description"
+      content="Contributor handbook for CueDeck: workspace dependency graph, Hard-RT zero-allocation rules, adding RtCommand and MCP tools, deny.toml license rules, and CI verification."
+    />
+    <link rel="stylesheet" href="./styles.css" />
+    <script defer src="./app.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to content</a>
+
+    <header class="mobile-bar">
+      <a class="brand-lockup" href="./index.html">
+        <svg width="24" height="24" viewBox="0 0 1024 1024" aria-hidden="true">
+          <rect x="64" y="64" width="896" height="896" rx="204" fill="#14171f" stroke="#444c5e" stroke-width="24" />
+          <path d="M 336.64 687.36 A 248 248 0 1 1 687.36 687.36" fill="none" stroke="#22c55e" stroke-width="76" stroke-linecap="round" />
+          <polygon points="492,482 500,234 512,194 524,234 532,482" fill="#f59e0b" />
+          <circle cx="512" cy="512" r="46" fill="#cbd5e1" />
+        </svg>
+        <span class="brand-title">CueDeck</span>
+      </a>
+      <button
+        type="button"
+        class="mobile-menu-btn"
+        data-nav-toggle
+        aria-expanded="false"
+        aria-controls="portal-sidebar"
+      >
+        Menu
+      </button>
+    </header>
+    <div class="drawer-backdrop" data-nav-backdrop></div>
+
+    <div class="portal-shell">
+      <aside id="portal-sidebar" class="sidebar" data-sidebar aria-label="Documentation Navigation">
+        <a class="brand-lockup" href="./index.html">
+          <svg width="32" height="32" viewBox="0 0 1024 1024" aria-hidden="true">
+            <rect x="64" y="64" width="896" height="896" rx="204" fill="#14171f" stroke="#444c5e" stroke-width="24" />
+            <path d="M 336.64 687.36 A 248 248 0 1 1 687.36 687.36" fill="none" stroke="#22c55e" stroke-width="76" stroke-linecap="round" />
+            <polygon points="492,482 500,234 512,194 524,234 532,482" fill="#f59e0b" />
+            <circle cx="512" cy="512" r="46" fill="#cbd5e1" />
+          </svg>
+          <div>
+            <div class="brand-title">CueDeck</div>
+            <div class="brand-version">v0.1.0 Documentation</div>
+          </div>
+        </a>
+
+        <nav class="nav-group" aria-label="Portal Pages">
+          <p class="nav-group-label">Portal</p>
+          <a class="nav-link" href="./index.html">Home and Quickstart</a>
+          <a class="nav-link" href="./user-guide.html">User Guide</a>
+          <a class="nav-link" href="./ai-mcp.html">AI and MCP Bridge</a>
+          <a class="nav-link" href="./architecture-dsp.html">Architecture and DSP</a>
+          <a class="nav-link is-active" href="./contributing.html" aria-current="page">Contributing</a>
+          <div class="nav-sub-list">
+            <a class="nav-sub-link" href="#crate-graph">Crate Dependency Graph</a>
+            <a class="nav-sub-link" href="#rt-contract">Hard-RT Contract</a>
+            <a class="nav-sub-link" href="#adding-dsp-command">Adding DSP Commands</a>
+            <a class="nav-sub-link" href="#license-hygiene">License Boundaries</a>
+            <a class="nav-sub-link" href="#ci-packaging">Verification and Release</a>
+          </div>
+        </nav>
+
+        <div class="sidebar-footer">
+          <a href="https://github.com/Pratham-Solanki911/cuedeck/releases/latest">Latest Release</a>
+          <a href="https://github.com/Pratham-Solanki911/cuedeck">GitHub Repository</a>
+          <span>MIT OR Apache-2.0</span>
+        </div>
+      </aside>
+
+      <main id="main-content" class="doc-main">
+        <article class="doc-article is-wide">
+          <h1>Contributing to CueDeck</h1>
+          <p class="lead">
+            Workspace crate map, Hard Real-Time zero-allocation rules, license hygiene, and full
+            verification checklist for contributors.
+          </p>
+
+          <h2 id="crate-graph">Workspace Crate Dependency Graph</h2>
+          <div class="diagram-box" tabindex="0" role="region" aria-label="Workspace Crate Dependency Graph">
+            <svg viewBox="0 0 820 220" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="CueDeck Workspace Crate Dependency Graph">
+              <rect x="20" y="20" width="220" height="72" rx="8" fill="#1b1e24" stroke="#3a3f4a" stroke-width="1.5" />
+              <text x="36" y="48" fill="#fcd34d" font-family="IBM Plex Mono, monospace" font-size="13.5" font-weight="700">opendj-dsp</text>
+              <text x="36" y="70" fill="#c6bfb5" font-family="IBM Plex Sans, sans-serif" font-size="12">Zero-alloc DSP + C++17 Stretch</text>
+
+              <rect x="20" y="126" width="220" height="72" rx="8" fill="#1b1e24" stroke="#3a3f4a" stroke-width="1.5" />
+              <text x="36" y="154" fill="#fcd34d" font-family="IBM Plex Mono, monospace" font-size="13.5" font-weight="700">opendj-waveform</text>
+              <text x="36" y="176" fill="#c6bfb5" font-family="IBM Plex Sans, sans-serif" font-size="12">Mipmaps, BPM, Phrase Analyzer</text>
+
+              <line x1="240" y1="56" x2="310" y2="96" stroke="#86efac" stroke-width="2" />
+              <line x1="240" y1="162" x2="310" y2="122" stroke="#86efac" stroke-width="2" />
+
+              <rect x="310" y="64" width="220" height="90" rx="8" fill="#1b1e24" stroke="#d97706" stroke-width="1.8" />
+              <text x="326" y="94" fill="#fde68a" font-family="IBM Plex Mono, monospace" font-size="13.5" font-weight="700">opendj-engine</text>
+              <text x="326" y="116" fill="#c6bfb5" font-family="IBM Plex Sans, sans-serif" font-size="12">RtEngineCore, DiskWorkerHandle,</text>
+              <text x="326" y="134" fill="#c6bfb5" font-family="IBM Plex Sans, sans-serif" font-size="12">Recorder, VisualAnalyzer</text>
+
+              <line x1="530" y1="109" x2="590" y2="109" stroke="#86efac" stroke-width="2" />
+
+              <rect x="590" y="64" width="210" height="90" rx="8" fill="#1b1e24" stroke="#3a3f4a" stroke-width="1.5" />
+              <text x="606" y="94" fill="#86efac" font-family="IBM Plex Mono, monospace" font-size="13.5" font-weight="700">opendj-napi</text>
+              <text x="606" y="116" fill="#c6bfb5" font-family="IBM Plex Sans, sans-serif" font-size="12">napi-rs v2 addon loaded by</text>
+              <text x="606" y="134" fill="#c6bfb5" font-family="IBM Plex Sans, sans-serif" font-size="12">apps/desktop (Electron 34)</text>
+            </svg>
+          </div>
+
+          <h2 id="rt-contract">Hard Real-Time Thread Safety Contract</h2>
+          <p>
+            <code>RtEngineCore::process_interleaved_pure</code> executes on Thread 1 inside a
+            <code>2.67 ms</code> nominal callback budget (<code>128 frames</code> at
+            <code>48 kHz</code>). Every PR modifying <code>opendj-dsp</code> or
+            <code>opendj-engine</code> must uphold three rules:
+          </p>
+          <ol>
+            <li>
+              <strong>Zero heap allocations or deallocations:</strong> Never allocate or drop
+              heap-backed types (<code>Vec</code>, <code>String</code>, <code>Box</code>, or
+              <code>Arc&lt;DecodedTrack&gt;</code>) on Thread 1. Send displaced tracks to Thread 2 via
+              <code>retire_tx</code>.
+            </li>
+            <li>
+              <strong>Zero locks or syscalls:</strong> Never acquire a <code>Mutex</code> or
+              <code>RwLock</code>, log to stdout, or touch the filesystem inside callbacks. Use fixed
+              <code>Copy</code> messages over <code>rtrb</code> rings and <code>Atomic*</code> fields.
+            </li>
+            <li>
+              <strong>Denormal and NaN guards:</strong> Clamp untrusted floats with
+              <code>ParamLane::clamp_safe</code> and flush biquad state values below
+              <code>1e-20</code> to <code>0.0</code>.
+            </li>
+          </ol>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>bash</span>
+              <button type="button" class="copy-btn" data-copy-target>Copy</button>
+            </div>
+            <pre tabindex="0" role="region" aria-label="Run RT zero-allocation test"><code>cargo test --package opendj-engine --test rt_zero_alloc -- --nocapture</code></pre>
+          </div>
+
+          <h2 id="adding-dsp-command">Adding a Real-Time DSP Command</h2>
+          <p>Wire new real-time controls end-to-end across four layers:</p>
+          <ol>
+            <li>
+              <strong>DSP (<code>crates/opendj-dsp</code>):</strong> Add a pre-allocated processor
+              method and a unit test verifying unity bypass and stability.
+            </li>
+            <li>
+              <strong>Engine (<code>crates/opendj-engine/src/commands.rs</code> and <code>rt_core.rs</code>):</strong>
+              Add a <code>Copy</code> variant to <code>RtCommand</code> (no heap pointers) and
+              handle it in <code>RtEngineCore::apply_command</code>.
+            </li>
+            <li>
+              <strong>N-API &amp; Main (<code>crates/opendj-napi/src/lib.rs</code> and <code>apps/desktop/electron/main.ts</code>):</strong>
+              Forward the command through <code>dispatchCommand</code> and map any new telemetry slot
+              in <code>sharedMemory.ts</code>.
+            </li>
+            <li>
+              <strong>Desktop Store (<code>apps/desktop/src/engine/boothStore.ts</code> and <code>preload.ts</code>):</strong>
+              Expose the action cleanly to React controls and keyboard shortcuts.
+            </li>
+          </ol>
+
+          <h2 id="license-hygiene">License Boundaries (<code>deny.toml</code>)</h2>
+          <p>
+            CueDeck is dual-licensed under <code>MIT OR Apache-2.0</code>. Copyleft
+            (<code>GPL-*</code>, <code>AGPL-*</code>, <code>LGPL-*</code>) and non-commercial
+            (<code>CC-BY-NC-*</code>) crates are banned in <code>deny.toml</code>, including explicit
+            bans on <code>rusty_link</code>, <code>abl_link</code>, <code>rubberband</code>,
+            <code>ffmpeg-next</code>, and <code>ffmpeg-sys-next</code>. Verify with:
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>bash</span>
+              <button type="button" class="copy-btn" data-copy-target>Copy</button>
+            </div>
+            <pre tabindex="0" role="region" aria-label="License check command"><code>cargo deny check licenses bans</code></pre>
+          </div>
+
+          <h2 id="ci-packaging">Verification and Release Packaging</h2>
+          <p>
+            Every pull request runs <code>.github/workflows/ci.yml</code> on
+            <code>ubuntu-latest</code>, <code>macos-latest</code>, and <code>windows-latest</code>.
+            Tagged <code>v*</code> releases build NSIS + ZIP (Windows), DMG + ZIP (macOS), and
+            AppImage + DEB (Linux) artifacts via <code>.github/workflows/release.yml</code>.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>bash</span>
+              <button type="button" class="copy-btn" data-copy-target>Copy</button>
+            </div>
+            <pre tabindex="0" role="region" aria-label="CI verification commands"><code>cargo test --workspace
+node crates/opendj-napi/build-addon.mjs
+node crates/opendj-napi/smoke_test.js
+npm --prefix apps/desktop run typecheck
+npm --prefix apps/desktop test
+npm --prefix apps/desktop run build</code></pre>
+          </div>
+
+          <nav class="doc-pager" aria-label="Page Navigation">
+            <a class="pager-link" href="./architecture-dsp.html">
+              <span class="pager-dir">Previous</span>
+              <span class="pager-title">Architecture and DSP</span>
+            </a>
+            <span></span>
+          </nav>
+        </article>
+      </main>
+    </div>
+  </body>
+</html>

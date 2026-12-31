@@ -1,0 +1,10 @@
+[package]
+name = "opendj-waveform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "4-level WebGPU mipmap waveform pyramid generator (3-band RGB spectral RMS + RGBA16F/f32 buffers), structural phrase segmentation, and transient beatgrid estimator for CueDeck"
+
+[dependencies]
+half.workspace = true
+serde.workspace = true

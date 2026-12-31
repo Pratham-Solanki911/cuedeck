@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/opendj-dsp",
+    "crates/opendj-waveform",
+    "crates/opendj-engine",
+    "crates/opendj-napi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["CueDeck Contributors"]
+repository = "https://github.com/Pratham-Solanki911/cuedeck"
+homepage = "https://github.com/Pratham-Solanki911/cuedeck"
+
+[workspace.dependencies]
+cc = "1.2"
+cpal = "0.15"
+half = "2.4"
+napi = { version = "2", default-features = false, features = ["napi8", "async", "serde-json"] }
+napi-build = "2"
+napi-derive = "2"
+rtrb = "0.3"
+rubato = "0.16"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+symphonia = { version = "0.5", default-features = false, features = [
+    "pcm",
+    "wav",
+    "mp3",
+    "flac",
+    "ogg",
+    "vorbis",
+    "aiff",
+    "aac",
+    "isomp4",
+] }
+thiserror = "2.0"
+windows = { version = "0.54", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }
+
+opendj-dsp = { version = "0.1.0", path = "crates/opendj-dsp" }
+opendj-waveform = { version = "0.1.0", path = "crates/opendj-waveform" }
+opendj-engine = { version = "0.1.0", path = "crates/opendj-engine" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <defs>
+    <!-- Anodized obsidian / titanium outer chassis -->
+    <linearGradient id="chassisFill" x1="128" y1="64" x2="896" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e232d"/>
+      <stop offset="48%" stop-color="#12151c"/>
+      <stop offset="100%" stop-color="#08090d"/>
+    </linearGradient>
+
+    <!-- Brushed top specular sheen -->
+    <radialGradient id="chassisSheen" cx="512" cy="170" r="680" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.10"/>
+      <stop offset="55%" stop-color="#ffffff" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- CNC chamfered bezel rim -->
+    <linearGradient id="bezelRim" x1="512" y1="64" x2="512" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#525b70"/>
+      <stop offset="32%" stop-color="#2a303c"/>
+      <stop offset="100%" stop-color="#13161d"/>
+    </linearGradient>
+
+    <!-- Recessed platter well -->
+    <radialGradient id="platterWell" cx="512" cy="512" r="360" gradientUnits="userSpaceOnUse">
+      <stop offset="82%" stop-color="#06070a"/>
+      <stop offset="96%" stop-color="#0d1016"/>
+      <stop offset="100%" stop-color="#1b202b"/>
+    </radialGradient>
+
+    <!-- Machined jog-platter body -->
+    <linearGradient id="platterDisc" x1="260" y1="220" x2="764" y2="804" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1c212b"/>
+      <stop offset="50%" stop-color="#11141c"/>
+      <stop offset="100%" stop-color="#0a0c10"/>
+    </linearGradient>
+
+    <!-- Signal Emerald 270-degree beat-phase arc -->
+    <linearGradient id="emeraldArc" x1="256" y1="256" x2="768" y2="704" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22c55e"/>
+      <stop offset="50%" stop-color="#4ade80"/>
+      <stop offset="100%" stop-color="#16a34a"/>
+    </linearGradient>
+
+    <!-- Controlled LED light-pipe luminescence (tight radius to stay crisp at 16-32px) -->
+    <filter id="emeraldGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="10" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- Tungsten Amber cue playhead needle -->
+    <linearGradient id="amberNeedle" x1="512" y1="198" x2="512" y2="490" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="35%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+
+    <filter id="amberGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- Brushed titanium center spindle -->
+    <linearGradient id="spindleRing" x1="444" y1="444" x2="580" y2="580" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4a5366"/>
+      <stop offset="50%" stop-color="#282e3a"/>
+      <stop offset="100%" stop-color="#14171e"/>
+    </linearGradient>
+
+    <linearGradient id="spindleCap" x1="482" y1="482" x2="542" y2="542" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="55%" stop-color="#cbd5e1"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer anodized dark obsidian hardware squircle tile -->
+  <rect x="64" y="64" width="896" height="896" rx="204" fill="url(#chassisFill)"/>
+  <rect x="64" y="64" width="896" height="896" rx="204" fill="url(#chassisSheen)"/>
+  <rect x="69" y="69" width="886" height="886" rx="199" stroke="url(#bezelRim)" stroke-width="10"/>
+
+  <!-- Subtle hardware corner index detents -->
+  <circle cx="154" cy="154" r="10" fill="#252b37"/>
+  <circle cx="870" cy="154" r="10" fill="#252b37"/>
+  <circle cx="154" cy="870" r="10" fill="#252b37"/>
+  <circle cx="870" cy="870" r="10" fill="#252b37"/>
+
+  <!-- Recessed platter housing well -->
+  <circle cx="512" cy="512" r="360" fill="url(#platterWell)" stroke="#272d3a" stroke-width="5"/>
+
+  <!-- Machined turntable jog-platter -->
+  <circle cx="512" cy="512" r="330" fill="url(#platterDisc)" stroke="#303746" stroke-width="4"/>
+
+  <!-- Concentric machined platter groove rings -->
+  <circle cx="512" cy="512" r="302" stroke="#1f2531" stroke-width="3"/>
+  <circle cx="512" cy="512" r="188" stroke="#242a38" stroke-width="4"/>
+  <circle cx="512" cy="512" r="154" stroke="#1c212d" stroke-width="3"/>
+  <circle cx="512" cy="512" r="120" stroke="#222836" stroke-width="3"/>
+
+  <!-- Dark recessed LED track under the 270-degree beat-phase arc -->
+  <circle cx="512" cy="512" r="248" stroke="#0f1b15" stroke-width="68"/>
+
+  <!-- Beat-phase subtle 90-degree bottom cue reference notch -->
+  <path d="M 480 760 L 544 760" stroke="#2b3240" stroke-width="7" stroke-linecap="round"/>
+
+  <!-- Glowing Signal Emerald 270-degree beat-phase arc (135 deg -> 45 deg clockwise) -->
+  <g filter="url(#emeraldGlow)">
+    <path
+      d="M 336.64 687.36 A 248 248 0 1 1 687.36 687.36"
+      stroke="url(#emeraldArc)"
+      stroke-width="62"
+      stroke-linecap="round"
+    />
+  </g>
+
+  <!-- Crisp inner specular edge on the emerald arc -->
+  <path
+    d="M 343.0 681.0 A 239 239 0 1 1 681.0 681.0"
+    stroke="#bbf7d0"
+    stroke-opacity="0.34"
+    stroke-width="4"
+    stroke-linecap="round"
+  />
+
+  <!-- Sharp Tungsten Amber cue playhead needle at +28 deg clockwise from 12 o'clock -->
+  <g transform="rotate(28 512 512)">
+    <!-- Clean dark separation channel so needle cuts crisply over the emerald arc -->
+    <polygon
+      points="488,484 496,228 512,186 528,228 536,484"
+      fill="#07090d"
+      stroke="#07090d"
+      stroke-width="16"
+      stroke-linejoin="round"
+    />
+    <g filter="url(#amberGlow)">
+      <polygon
+        points="491,482 499,234 512,194 525,234 533,482"
+        fill="url(#amberNeedle)"
+      />
+    </g>
+    <!-- Razor-sharp center facet highlight -->
+    <line x1="512" y1="206" x2="512" y2="450" stroke="#fef3c7" stroke-opacity="0.6" stroke-width="3.5" stroke-linecap="round"/>
+  </g>
+
+  <!-- Center cue spindle hub -->
+  <circle cx="512" cy="512" r="76" fill="url(#spindleRing)" stroke="#444c5e" stroke-width="4.5"/>
+  <circle cx="512" cy="512" r="50" fill="#080a0e" stroke="#242936" stroke-width="3"/>
+  <circle cx="512" cy="512" r="32" fill="url(#spindleCap)"/>
+  <circle cx="512" cy="512" r="12" fill="#0b0d12"/>
+</svg>

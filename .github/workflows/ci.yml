@@ -1,0 +1,59 @@
+name: CueDeck CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux audio & desktop build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Build native N-API addon
+        run: node crates/opendj-napi/build-addon.mjs
+
+      - name: Run native N-API smoke test
+        run: node crates/opendj-napi/smoke_test.js
+
+      - name: Install desktop dependencies
+        run: npm --prefix apps/desktop ci
+
+      - name: Run TypeScript typecheck
+        run: npm --prefix apps/desktop run typecheck
+
+      - name: Run Vitest suite
+        run: npm --prefix apps/desktop test
+
+      - name: Build Electron + Vite desktop bundle
+        run: npm --prefix apps/desktop run build

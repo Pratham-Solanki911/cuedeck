@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none">
+  <!-- Simplified high-contrast CueDeck mark tuned for 18x18px GlobalTopRail -->
+  <!-- Subtle inner machined platter ring -->
+  <circle cx="16" cy="16" r="6.8" stroke="#475569" stroke-width="1.35"/>
+
+  <!-- Signal Emerald 270-degree beat-phase arc -->
+  <path
+    d="M 7.87 24.13 A 11.5 11.5 0 1 1 24.13 24.13"
+    stroke="#22c55e"
+    stroke-width="3.2"
+    stroke-linecap="round"
+  />
+
+  <!-- Tungsten Amber cue playhead needle at +28 deg -->
+  <g transform="rotate(28 16 16)">
+    <polygon
+      points="14.2,14.5 15.1,5.2 16,2.1 16.9,5.2 17.8,14.5"
+      fill="#0b0d12"
+      stroke="#0b0d12"
+      stroke-width="1.8"
+      stroke-linejoin="round"
+    />
+    <polygon
+      points="14.5,14.5 15.25,5.3 16,2.4 16.75,5.3 17.5,14.5"
+      fill="#f59e0b"
+    />
+  </g>
+
+  <!-- Center cue spindle -->
+  <circle cx="16" cy="16" r="3.1" fill="#e2e8f0"/>
+  <circle cx="16" cy="16" r="1.2" fill="#0b0d12"/>
+</svg>

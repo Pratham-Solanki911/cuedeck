@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AI and MCP Bridge: CueDeck Documentation</title>
+    <meta
+      name="description"
+      content="Connect Claude Desktop, Claude Code, Codex CLI, Cursor, and local Ollama to CueDeck via loopback HTTP and stdio MCP with beat-quantized Ghost-Fader staging."
+    />
+    <link rel="stylesheet" href="./styles.css" />
+    <script defer src="./app.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to content</a>
+
+    <header class="mobile-bar">
+      <a class="brand-lockup" href="./index.html">
+        <svg width="24" height="24" viewBox="0 0 1024 1024" aria-hidden="true">
+          <rect x="64" y="64" width="896" height="896" rx="204" fill="#14171f" stroke="#444c5e" stroke-width="24" />
+          <path d="M 336.64 687.36 A 248 248 0 1 1 687.36 687.36" fill="none" stroke="#22c55e" stroke-width="76" stroke-linecap="round" />
+          <polygon points="492,482 500,234 512,194 524,234 532,482" fill="#f59e0b" />
+          <circle cx="512" cy="512" r="46" fill="#cbd5e1" />
+        </svg>
+        <span class="brand-title">CueDeck</span>
+      </a>
+      <button
+        type="button"
+        class="mobile-menu-btn"
+        data-nav-toggle
+        aria-expanded="false"
+        aria-controls="portal-sidebar"
+      >
+        Menu
+      </button>
+    </header>
+    <div class="drawer-backdrop" data-nav-backdrop></div>
+
+    <div class="portal-shell">
+      <aside id="portal-sidebar" class="sidebar" data-sidebar aria-label="Documentation Navigation">
+        <a class="brand-lockup" href="./index.html">
+          <svg width="32" height="32" viewBox="0 0 1024 1024" aria-hidden="true">
+            <rect x="64" y="64" width="896" height="896" rx="204" fill="#14171f" stroke="#444c5e" stroke-width="24" />
+            <path d="M 336.64 687.36 A 248 248 0 1 1 687.36 687.36" fill="none" stroke="#22c55e" stroke-width="76" stroke-linecap="round" />
+            <polygon points="492,482 500,234 512,194 524,234 532,482" fill="#f59e0b" />
+            <circle cx="512" cy="512" r="46" fill="#cbd5e1" />
+          </svg>
+          <div>
+            <div class="brand-title">CueDeck</div>
+            <div class="brand-version">v0.1.0 Documentation</div>
+          </div>
+        </a>
+
+        <nav class="nav-group" aria-label="Portal Pages">
+          <p class="nav-group-label">Portal</p>
+          <a class="nav-link" href="./index.html">Home and Quickstart</a>
+          <a class="nav-link" href="./user-guide.html">User Guide</a>
+          <a class="nav-link is-active" href="./ai-mcp.html" aria-current="page">AI and MCP Bridge</a>
+          <div class="nav-sub-list">
+            <a class="nav-sub-link" href="#ghost-fader-model">Ghost-Fader Staging</a>
+            <a class="nav-sub-link" href="#capability-scopes">Scopes and On-Air Lock</a>
+            <a class="nav-sub-link" href="#client-configs">MCP Client Setups</a>
+            <a class="nav-sub-link" href="#ollama-spotlight">Local Ollama Spotlight</a>
+            <a class="nav-sub-link" href="#api-spec">Resources and Tools API</a>
+          </div>
+          <a class="nav-link" href="./architecture-dsp.html">Architecture and DSP</a>
+          <a class="nav-link" href="./contributing.html">Contributing</a>
+        </nav>
+
+        <div class="sidebar-footer">
+          <a href="https://github.com/Pratham-Solanki911/cuedeck/releases/latest">Latest Release</a>
+          <a href="https://github.com/Pratham-Solanki911/cuedeck">GitHub Repository</a>
+          <span>MIT OR Apache-2.0</span>
+        </div>
+      </aside>
+
+      <main id="main-content" class="doc-main">
+        <article class="doc-article is-wide">
+          <h1>AI and Model Context Protocol (MCP) Bridge</h1>
+          <p class="lead">
+            Loopback JSON-RPC 2.0 MCP server (<code>cuedeck-mcp</code> at
+            <code>http://127.0.0.1:49200/mcp</code>) and stdio proxy
+            (<code>apps/desktop/scripts/mcp-bridge.mjs</code>) designed for beat-quantized
+            transitions and instant human physical override.
+          </p>
+
+          <figure class="doc-figure">
+            <img
+              src="./assets/mcp-bridge.png"
+              alt="CueDeck Preferences AI and MCP Bridge tab showing endpoint, capability scopes, 1-click client JSON, and live JSON-RPC audit log"
+            />
+            <figcaption>
+              Preferences (<kbd>F5</kbd>): Capability scope switches, 1-click MCP client configs,
+              local Ollama endpoint, and live JSON-RPC audit log.
+            </figcaption>
+          </figure>
+
+          <h2 id="ghost-fader-model">Why Beat-Quantized Ghost-Fader Staging Exists</h2>
+          <p>
+            LLM inference takes roughly <code>300 ms</code> to <code>4000 ms</code> per response,
+            while CueDeck's Rust audio thread processes every <code>2.67 ms</code>
+            (<code>128 frames</code> at <code>48 kHz</code>). Streaming raw mixer steps over HTTP
+            produces audible stair-stepping and off-beat cuts.
+          </p>
+          <ol>
+            <li>
+              <strong>Stage (<code>STAGED</code>):</strong> Calling <code>stage_ghost_transition</code>
+              validates the transition inside Rust <code>TransactionManager</code>, clamps every lane
+              with <code>ParamLane::clamp_safe</code>, checks for collisions across up to
+              <code>8</code> concurrent transactions, and renders a dashed Violet-Orchid preview
+              curve on the waveforms without changing audio.
+            </li>
+            <li>
+              <strong>Approve (<code>ARMED</code>):</strong> Pressing <kbd>Enter</kbd> locally (or
+              calling <code>approve_staged_transition</code> when live control is enabled) pushes the
+              compiled <code>Copy</code> <code>AutomationBlock</code> to Thread 1. There,
+              <code>compute_intra_buffer_offset</code> resolves the exact intra-buffer sample index
+              for <code>0-sample</code> jitter execution on the target bar and beat.
+            </li>
+            <li>
+              <strong>Human Physical Override (<code>HumanOverrideBitmask</code>):</strong> Touching
+              any hardware or UI fader, EQ knob, filter, or crossfader sets its bit in an
+              <code>AtomicU64</code> visible to Thread 1 within <code>2.67 ms</code>, yielding that
+              lane to the human with a <code>5 ms</code> click-free crossfade
+              (<code>TxYieldedToHuman</code>).
+            </li>
+            <li>
+              <strong>Emergency Panic (<kbd>Shift</kbd>+<kbd>Esc</kbd>):</strong> Aborts all active
+              automations immediately and latches <code>manual_override_active</code>.
+            </li>
+          </ol>
+
+          <h2 id="capability-scopes">Capability Scopes and On-Air Protection</h2>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="MCP Capability Scopes">
+            <table>
+              <thead>
+                <tr>
+                  <th>Capability Scope</th>
+                  <th>Default</th>
+                  <th>Permitted MCP Tools</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>read_library_and_analysis</code></td>
+                  <td><code>ON</code></td>
+                  <td><code>list_library_tracks</code></td>
+                </tr>
+                <tr>
+                  <td><code>read_live_telemetry</code></td>
+                  <td><code>ON</code></td>
+                  <td><code>get_live_state</code></td>
+                </tr>
+                <tr>
+                  <td><code>stage_ghost_curves_and_crates</code></td>
+                  <td><code>ON</code></td>
+                  <td><code>stage_ghost_transition</code></td>
+                </tr>
+                <tr>
+                  <td><code>control_live_transport_and_mixer</code></td>
+                  <td><code>OFF</code></td>
+                  <td><code>load_track_to_deck</code>, <code>set_mixer_params</code>, <code>approve_staged_transition</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="callout is-amber">
+            <p class="callout-title">On-Air Lock Cannot Be Bypassed by MCP</p>
+            <p>
+              <code>load_track_to_deck</code> rejects any deck currently live on-air
+              (<code>&gt; 5%</code> audible weight) with <code>REJECTED_ON_AIR</code>. Furthermore,
+              <code>ScheduledTransaction</code> uses <code>#[serde(deny_unknown_fields)]</code>, so
+              any payload attempting to pass <code>force_on_air</code> fails deserialization.
+            </p>
+          </div>
+
+          <h2 id="client-configs">Connecting MCP Clients</h2>
+          <p>
+            CueDeck must be running so the loopback server at <code>http://127.0.0.1:49200/mcp</code>
+            is listening. You can copy ready-to-paste JSON directly inside
+            <strong>Preferences</strong> (<kbd>F5</kbd>), or use the snippets below (replacing
+            <code>&lt;path-to-cuedeck&gt;</code> with your CueDeck folder path, such as
+            <code>C:\path\to\cuedeck</code> or <code>/path/to/cuedeck</code>).
+          </p>
+
+          <h3>Claude Desktop (<code>claude_desktop_config.json</code>)</h3>
+          <div class="code-block">
+            <div class="code-header">
+              <span>json</span>
+              <button type="button" class="copy-btn" data-copy-target>Copy</button>
+            </div>
+            <pre tabindex="0" role="region" aria-label="Claude Desktop MCP JSON configuration"><code>{
+  "mcpServers": {
+    "cuedeck": {
+      "command": "node",
+      "args": ["&lt;path-to-cuedeck&gt;/apps/desktop/scripts/mcp-bridge.mjs"],
+      "env": {
+        "CUEDECK_ENDPOINT": "http://127.0.0.1:49200/mcp"
+      }
+    }
+  }
+}</code></pre>
+          </div>
+
+          <h3>Claude Code (<code>.mcp.json</code>)</h3>
+          <div class="code-block">
+            <div class="code-header">
+              <span>json</span>
+              <button type="button" class="copy-btn" data-copy-target>Copy</button>
+            </div>
+            <pre tabindex="0" role="region" aria-label="Claude Code MCP JSON configuration"><code>{
+  "mcpServers": {
+    "cuedeck": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["&lt;path-to-cuedeck&gt;/apps/desktop/scripts/mcp-bridge.mjs"]
+    }
+  }
+}</code></pre>
+          </div>
+
+          <h3>OpenAI Codex CLI</h3>
+          <div class="code-block">
+            <div class="code-header">
+              <span>json</span>
+              <button type="button" class="copy-btn" data-copy-target>Copy</button>
+            </div>
+            <pre tabindex="0" role="region" aria-label="Codex CLI MCP JSON configuration"><code>{
+  "mcp_servers": {
+    "cuedeck": {
+      "command": "node",
+      "args": ["&lt;path-to-cuedeck&gt;/apps/desktop/scripts/mcp-bridge.mjs"],
+      "env": {
+        "CUEDECK_ENDPOINT": "http://127.0.0.1:49200/mcp"
+      }
+    }
+  }
+}</code></pre>
+          </div>
+
+          <h3>Cursor (<code>.cursor/mcp.json</code>)</h3>
+          <div class="code-block">
+            <div class="code-header">
+              <span>json</span>
+              <button type="button" class="copy-btn" data-copy-target>Copy</button>
+            </div>
+            <pre tabindex="0" role="region" aria-label="Cursor MCP JSON configuration"><code>{
+  "mcpServers": {
+    "cuedeck": {
+      "command": "node",
+      "args": ["&lt;path-to-cuedeck&gt;/apps/desktop/scripts/mcp-bridge.mjs"]
+    }
+  }
+}</code></pre>
+          </div>
+
+          <h2 id="ollama-spotlight">Configuring Local Offline Ollama for AI Spotlight</h2>
+          <p>
+            Press <kbd>\</kbd> or <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>K</kbd> to open the in-app
+            <strong>AI Command Spotlight</strong>. Built-in phrase presets
+            (<code>16 bar bass swap A to B</code>, <code>8 bar smooth blend B to A</code>,
+            <code>load harmonic match to B</code>, <code>dub echo wash out A</code>,
+            <code>mute vocals on A</code>) execute deterministically with no model required.
+          </p>
+          <p>
+            To interpret free-form prompts locally via Ollama, run <code>ollama serve</code> with a
+            model such as <code>qwen2.5:7b</code>, then verify <strong>Base URL</strong>
+            (<code>http://127.0.0.1:11434/v1</code>) and <strong>Model</strong>
+            (<code>qwen2.5:7b</code>) under <strong>Preferences / AI &amp; MCP Bridge</strong>.
+          </p>
+
+          <h2 id="api-spec">MCP Resource and Tool Specification</h2>
+
+          <h3>Resource</h3>
+          <ul>
+            <li>
+              <code>cuedeck://engine/state/live</code> (<code>application/json</code>): Live 4-deck
+              telemetry, BPM, playheads, mixer parameters, LUFS/dBTP, and Ghost transition status
+              exposed via <code>resources/list</code> and <code>resources/read</code>. Legacy
+              <code>opendj://engine/state/live</code> URIs remain accepted in
+              <code>resources/read</code> for backwards compatibility.
+            </li>
+          </ul>
+
+          <h3>Tools</h3>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="MCP Tools Specification">
+            <table>
+              <thead>
+                <tr>
+                  <th>Tool</th>
+                  <th>Input Schema</th>
+                  <th>Behavior and Clamping</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>get_live_state</code></td>
+                  <td><code>{}</code></td>
+                  <td>Returns JSON telemetry snapshot (requires <code>read_live_telemetry</code>).</td>
+                </tr>
+                <tr>
+                  <td><code>list_library_tracks</code></td>
+                  <td><code>{}</code></td>
+                  <td>Returns track ID, title, artist, fileName, BPM, Camelot key, duration, and integrated LUFS.</td>
+                </tr>
+                <tr>
+                  <td><code>load_track_to_deck</code></td>
+                  <td><code>deck</code> (<code>A..D</code>), <code>trackId</code></td>
+                  <td>Enforces On-Air Lock (<code>&gt; 5%</code> audible blocks load) and <code>control_live_transport_and_mixer</code>.</td>
+                </tr>
+                <tr>
+                  <td><code>set_mixer_params</code></td>
+                  <td><code>deck</code>, <code>channelFader</code> (<code>0</code> to <code>1</code>), <code>eqHighDb</code>/<code>eqMidDb</code>/<code>eqLowDb</code> (<code>-26</code> to <code>+6 dB</code>), <code>filterBipolar</code> (<code>-1</code> to <code>1</code>), <code>dubEchoSend</code> (<code>0</code> to <code>1</code>), <code>crossfader</code> (<code>-1</code> to <code>1</code>)</td>
+                  <td>Clamps out-of-range inputs and emits <code>CLAMPED_GAIN</code> audit status when clamped.</td>
+                </tr>
+                <tr>
+                  <td><code>stage_ghost_transition</code></td>
+                  <td><code>sourceDeck</code>, <code>targetDeck</code>, <code>durationBeats</code> (<code>4..128</code>), <code>headline</code></td>
+                  <td>Stages a 5-point beat-quantized Ghost Bass Swap preview without altering live audio.</td>
+                </tr>
+                <tr>
+                  <td><code>approve_staged_transition</code></td>
+                  <td><code>txId</code> (optional)</td>
+                  <td>Arms the staged transition when <code>control_live_transport_and_mixer</code> is enabled.</td>
+                </tr>
+                <tr>
+                  <td><code>abort_transition</code></td>
+                  <td><code>txId</code> (optional)</td>
+                  <td>Aborts the staged or armed Ghost transition immediately.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Example JSON-RPC <code>curl</code> Calls</h3>
+          <div class="code-block">
+            <div class="code-header">
+              <span>bash</span>
+              <button type="button" class="copy-btn" data-copy-target>Copy</button>
+            </div>
+            <pre tabindex="0" role="region" aria-label="Example JSON-RPC curl commands"><code># Health check
+curl -s http://127.0.0.1:49200/health
+
+# Read live telemetry
+curl -s -X POST http://127.0.0.1:49200/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_live_state","arguments":{}}}'
+
+# Stage a 16-bar (64 beats) Ghost transition from Deck A to Deck B
+curl -s -X POST http://127.0.0.1:49200/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stage_ghost_transition","arguments":{"sourceDeck":"A","targetDeck":"B","durationBeats":64,"headline":"16-bar Bass Swap (A to B)"}}}'</code></pre>
+          </div>
+
+          <nav class="doc-pager" aria-label="Page Navigation">
+            <a class="pager-link" href="./user-guide.html">
+              <span class="pager-dir">Previous</span>
+              <span class="pager-title">User Guide</span>
+            </a>
+            <a class="pager-link" href="./architecture-dsp.html">
+              <span class="pager-dir">Next</span>
+              <span class="pager-title">Architecture and DSP</span>
+            </a>
+          </nav>
+        </article>
+      </main>
+    </div>
+  </body>
+</html>

@@ -1,0 +1,19 @@
+{
+  "name": "@cuedeck/napi",
+  "version": "0.1.0",
+  "license": "MIT OR Apache-2.0",
+  "description": "Headless Native Rust Core & WebGPU Waveform Mipmap Bridge for CueDeck",
+  "repository": "https://github.com/Pratham-Solanki911/cuedeck",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "scripts": {
+    "build": "node build-addon.mjs",
+    "test": "node smoke_test.js"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "build-addon.mjs",
+    "*.node"
+  ]
+}

@@ -1,0 +1,294 @@
+export type DeckId = 'A' | 'B' | 'C' | 'D';
+export type ViewId = 'F1' | 'F2' | 'F3';
+export type ThemeMode = 'dark';
+
+export type TransportState =
+  | 'UNLOADED'
+  | 'STOPPED_AT_CUE'
+  | 'CUE_PREVIEW_HOLD'
+  | 'PLAYING_LATCHED'
+  | 'PAUSED_AWAY'
+  | 'STUTTER_HOLD'
+  | 'CUP_ARMED'
+  | 'VINYL_BRAKING'
+  | 'VINYL_SPINUP';
+
+export type SyncMode = 'Tempo' | 'Beat' | 'Phrase';
+export type QuantizeGrid = '1/16' | '1/8' | '1/4' | '1/2' | '1' | '4';
+export type DeckQuantizeMode = 'Global' | 'ON' | 'OFF';
+export type PitchRangePct = 6 | 10 | 16 | 100;
+export type CrossfaderCurve = 'scratch_1mm' | 'linear' | 'const_3db' | 'smooth_4_5db';
+export type PadMode = 'hot_cue' | 'auto_loop' | 'slip_roll' | 'stems';
+export type StemId = 'drums' | 'bass' | 'vocals' | 'other';
+export type MipmapLevelSamples = 128 | 512 | 4096 | 32768;
+
+export interface PhraseSegment {
+  label: 'Intro' | 'Verse' | 'Build' | 'Drop' | 'Breakdown' | 'Outro';
+  startSample: number;
+  endSample: number;
+}
+
+export interface TrackMetadata {
+  id: string;
+  filePath: string;
+  fileName: string;
+  title: string;
+  artist: string;
+  sampleRate: number;
+  channels: number;
+  bitsPerSample: number;
+  totalSamples: number;
+  durationSeconds: number;
+  bpm: number;
+  camelotKey: string;
+  integratedLufs: number;
+  truePeakDbtp: number;
+  bitrateKbps: number;
+  gridOffsetMs: number;
+  stemsReady: boolean;
+  phrases: PhraseSegment[];
+  /** Packed [low, mid, high] triples (40 columns = 120 floats) for F1 120x18px micro-waveform */
+  microWaveform: number[];
+}
+
+export interface MipmapLevelData {
+  samplesPerTexel: MipmapLevelSamples;
+  texelCount: number;
+  /**
+   * 6 floats per texel: [minLow, maxLow, midRms, highRms, vocalRms, bassRms]
+   * Backed by zero-copy SharedArrayBuffer when crossOriginIsolated is true.
+   */
+  buffer: SharedArrayBuffer | ArrayBuffer;
+}
+
+export interface TrackMipmapPyramid {
+  trackId: string;
+  sampleRate: number;
+  totalSamples: number;
+  levels: Record<MipmapLevelSamples, MipmapLevelData>;
+  source?: 'native-napi' | 'ipc-wav' | 'synthetic-standalone';
+}
+
+export type NativeBackendMode =
+  | 'wasapi_exclusive'
+  | 'wasapi_shared'
+  | 'core_audio'
+  | 'pipe_wire_alsa'
+  | 'null_clock'
+  | 'js_fallback';
+
+export interface DeckLoadResult {
+  deckId: DeckId;
+  track: TrackMetadata;
+  pyramid: TrackMipmapPyramid;
+  source: 'native-napi' | 'ipc-wav';
+}
+
+export interface LiveDeckTelemetry {
+  deckId: DeckId;
+  loaded: boolean;
+  transportState: TransportState;
+  playheadSample: number;
+  slipPlayheadSample: number;
+  cueSample: number;
+  originalBpm: number;
+  effectiveBpm: number;
+  pitchRatio: number;
+  phaseOffsetMs: number;
+  beatPos: number;
+  bar: number;
+  channelFader: number;
+  audibleWeight: number;
+  onAirLocked: boolean;
+  onAirRejections: number;
+  eqLowDb: number;
+  eqMidDb: number;
+  eqHighDb: number;
+  filterNorm: number;
+  dubEchoSend?: number;
+  pflCue: boolean;
+  pitchPickupLocked: boolean;
+  pitchPickupDelta: number;
+  peakDbfs: number;
+  rmsDbfs: number;
+  integratedLufs: number;
+}
+
+export interface LiveEngineTelemetryPacket {
+  nativeAddonLoaded: boolean;
+  backendMode: NativeBackendMode;
+  sampleClock: number;
+  sampleRateHz: number;
+  bufferFrames: number;
+  callbacksExecuted: number;
+  xruns: number;
+  p50Us: number;
+  p99Us: number;
+  maxUs: number;
+  masterBpm: number;
+  masterDeck: DeckId | null;
+  masterPeakDbfs: number;
+  masterRmsDbfs: number;
+  masterMomentaryLufs: number;
+  masterShortTermLufs: number;
+  masterTruePeakDbtp: number;
+  phaseCorrelation?: number;
+  spectrumDb?: number[];
+  vectorscopePairs?: number[];
+  isRecording?: boolean;
+  recordedSeconds?: number;
+  crossfaderPosition: number;
+  manualOverrideActive: boolean;
+  uiOverrideMask: number;
+  ghostStatus: 'NONE' | 'STAGED' | 'ARMED';
+  ghostTxId: string | null;
+  ghostProgress: number;
+  onAirRejectedDecks: DeckId[];
+  decks: Record<DeckId, LiveDeckTelemetry>;
+}
+
+export interface GhostStageRequest {
+  txId?: string;
+  sourceDeck: DeckId;
+  targetDeck: DeckId;
+  durationBeats: number;
+  points: GhostCurvePoint[];
+  headline?: string;
+}
+
+export interface GhostStageResponse {
+  txId: string;
+  status: string;
+  anchorBar: number;
+}
+
+export interface GhostCurvePoint {
+  t: number; // 0.0 to 1.0 across transition window
+  deckAFader: number;
+  deckBFader: number;
+  deckALowDb: number;
+  deckBLowDb: number;
+}
+
+export interface GhostTransitionState {
+  id: string;
+  status: 'NONE' | 'STAGED' | 'ARMED';
+  sourceDeck: DeckId;
+  targetDeck: DeckId;
+  headline: string;
+  startSampleDeckA: number;
+  durationBeats: number;
+  progress: number;
+  points: GhostCurvePoint[];
+  /** Bitmask of lanes yielded to human control within 2.67ms */
+  humanOverrideMask: number;
+}
+
+export interface McpCapabilityConfig {
+  read_library_and_analysis: boolean;
+  read_live_telemetry: boolean;
+  stage_ghost_curves_and_crates: boolean;
+  /** Strictly OFF by default; force_on_air permanently removed */
+  control_live_transport_and_mixer: boolean;
+}
+
+export interface McpAuditEntry {
+  id: string;
+  timestampIso: string;
+  client: string;
+  tool: string;
+  paramsSummary: string;
+  status: 'OK' | 'REJECTED_ON_AIR' | 'CLAMPED_GAIN' | 'STAGE_ONLY' | 'DENIED_CAPABILITY';
+  durationMs: number;
+}
+
+export interface EngineHealthSnapshot {
+  backendName: 'opendj-napi (Rust Native)' | 'Node WAV Mipmap Simulation Bridge';
+  audioDriver: 'WASAPI Exclusive' | 'WASAPI Shared' | 'ASIO' | 'CoreAudio Hog' | 'PipeWire RT';
+  nativeAddonLoaded?: boolean;
+  nativeBackendMode?: NativeBackendMode;
+  sampleRateHz: number;
+  bufferFrames: number;
+  roundTripLatencyMs: number;
+  sampleClock?: number;
+  callbacksExecuted?: number;
+  callbackP50Us?: number;
+  callbackP99Us?: number;
+  callbackMaxUs?: number;
+  xrunCount: number;
+  masterIntegratedLufs: number;
+  masterShortTermLufs: number;
+  masterMomentaryLufs: number;
+  masterTruePeakDbtp: number;
+  phaseCorrelation: number;
+  sharedArrayBufferActive: boolean;
+  audioDevices?: string[];
+  watchedFolders?: string[];
+  recordingsDir?: string;
+  mcpEndpoint?: string;
+  mcpBridgePath?: string;
+}
+
+export interface RecordingResult {
+  ok: boolean;
+  filePath?: string;
+  durationSec?: number;
+  error?: string;
+}
+
+export interface ArrangeExportRequest {
+  trackAId: string;
+  trackBId: string;
+  durationBeats: number;
+  points: GhostCurvePoint[];
+}
+
+export interface PersistedPreferences {
+  audioDriverMode: 'WASAPI Exclusive' | 'WASAPI Shared' | 'Null Clock';
+  audioDevice: string;
+  splitCueMono: boolean;
+  autoGainTargetLufs: number;
+  watchedFolders: string[];
+  recordingsDir: string;
+  aiEndpointUrl: string;
+  aiModelName: string;
+  aiApiKey: string;
+}
+
+export interface OpenDjPreloadApi {
+  getEngineStatus: () => Promise<EngineHealthSnapshot>;
+  listTracks: () => Promise<TrackMetadata[]>;
+  loadTrackMipmaps: (trackId: string) => Promise<TrackMipmapPyramid>;
+  loadDeckTrack?: (
+    deckId: DeckId,
+    trackId: string,
+    shiftOverride?: boolean,
+  ) => Promise<DeckLoadResult>;
+  openFilesDialog?: () => Promise<TrackMetadata[]>;
+  openFolderDialog?: () => Promise<TrackMetadata[]>;
+  importPaths?: (paths: string[]) => Promise<TrackMetadata[]>;
+  startRecording?: (stateSnapshot?: Record<string, unknown>) => Promise<RecordingResult>;
+  stopRecording?: (stateSnapshot?: Record<string, unknown>) => Promise<RecordingResult>;
+  exportArrangeMix?: (req: ArrangeExportRequest) => Promise<RecordingResult>;
+  getPreferences?: () => Promise<PersistedPreferences>;
+  savePreferences?: (prefs: Partial<PersistedPreferences>) => Promise<PersistedPreferences>;
+  syncMcpState?: (snapshot: Record<string, unknown>) => Promise<void>;
+  getTelemetrySnapshot: () => Float64Array;
+  onTelemetrySync: (listener: (snapshot: Float64Array) => void) => () => void;
+  onLiveTelemetry?: (listener: (packet: LiveEngineTelemetryPacket) => void) => () => void;
+  onMcpAudit?: (listener: (entry: McpAuditEntry) => void) => () => void;
+  onMcpUiCommand?: (listener: (cmd: Record<string, unknown>) => void) => () => void;
+  onMenuAction?: (listener: (action: string) => void) => () => void;
+  getPathForFile?: (file: File) => string;
+  dispatchCommand: (cmd: Record<string, unknown>) => Promise<void>;
+  stageTransaction?: (req: GhostStageRequest) => Promise<GhostStageResponse>;
+  approveTransaction?: (txId?: string) => Promise<void>;
+  abortTransaction?: (txId?: string) => Promise<void>;
+  setRequireExplicitApprove?: (requireApprove: boolean) => Promise<void>;
+}
+
+declare global {
+  interface Window {
+    opendjBridge?: OpenDjPreloadApi;
+  }
+}

@@ -1,0 +1,1762 @@
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, session } from 'electron';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+
+app.setName('CueDeck');
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.cuedeck.studio');
+}
+import { buildPhrases, WavFallbackEngine } from './wavFallbackEngine';
+import { GhostOverrideTracker, parseRustDeckId } from './ghostOverrideTracker';
+import { FallbackSessionWavRecorder, renderArrangeTransitionWav } from './mixdownWav';
+import { startMcpHttpServer } from './mcpServer';
+import {
+  ArrangeExportRequest,
+  DeckId,
+  DeckLoadResult,
+  EngineHealthSnapshot,
+  GhostStageRequest,
+  GhostStageResponse,
+  LiveDeckTelemetry,
+  LiveEngineTelemetryPacket,
+  McpCapabilityConfig,
+  MipmapLevelData,
+  MipmapLevelSamples,
+  NativeBackendMode,
+  PersistedPreferences,
+  RecordingResult,
+  TrackMetadata,
+  TrackMipmapPyramid,
+  TransportState,
+} from '../src/bridge/types';
+import {
+  DECK_INDEX,
+  DECK_STRIDE,
+  GLOBAL_BACKEND_CODE,
+  GLOBAL_BEAT_PHASE_AB_MS,
+  GLOBAL_BUFFER_FRAMES,
+  GLOBAL_CALLBACK_MAX_US,
+  GLOBAL_CALLBACK_P50_US,
+  GLOBAL_CALLBACK_P99_US,
+  GLOBAL_CALLBACKS_EXECUTED,
+  GLOBAL_DBTP,
+  GLOBAL_GHOST_STATUS_CODE,
+  GLOBAL_HUMAN_OVERRIDE_MASK,
+  GLOBAL_LUFS_INTEGRATED,
+  GLOBAL_LUFS_MOMENTARY,
+  GLOBAL_LUFS_SHORT_TERM,
+  GLOBAL_MASTER_BPM,
+  GLOBAL_NATIVE_ACTIVE,
+  GLOBAL_ON_AIR_LOCK_MASK,
+  GLOBAL_PHASE_CORRELATION,
+  GLOBAL_SAMPLE_CLOCK,
+  GLOBAL_SAMPLE_RATE,
+  GLOBAL_XRUN_COUNT,
+  SLOT_AUDIBLE_WEIGHT,
+  SLOT_EFFECTIVE_BPM,
+  SLOT_PEAK_L,
+  SLOT_PEAK_R,
+  SLOT_PHASE_OFFSET_MS,
+  SLOT_PITCH_RATIO,
+  SLOT_PLAYHEAD_SAMPLE,
+  SLOT_RMS_L,
+  SLOT_RMS_R,
+  SLOT_SLIP_SAMPLE,
+  TELEMETRY_FLOAT64_SLOTS,
+} from '../src/bridge/sharedMemory';
+
+// Enable Chromium Dawn WebGPU & high-refresh 120 FPS frame pacing
+app.commandLine.appendSwitch('enable-unsafe-webgpu');
+const enabledFeatures =
+  process.platform === 'linux'
+    ? 'Vulkan,UseSkiaRenderer,SharedArrayBuffer'
+    : 'UseSkiaRenderer,SharedArrayBuffer';
+app.commandLine.appendSwitch('enable-features', enabledFeatures);
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+
+interface JsAudioDeviceInfo {
+  name: string;
+  isDefault: boolean;
+  minSampleRate: number;
+  maxSampleRate: number;
+  channels: number;
+}
+
+interface JsWaveformMipmapLevel {
+  level: number;
+  samplesPerTexel: number;
+  texelCount: number;
+  packedF32: Float32Array;
+  rgba16fSpectral: Uint16Array;
+}
+
+interface JsLoadedTrack {
+  metadata: {
+    trackId: number;
+    filePath: string;
+    title: string;
+    artist: string;
+    sampleRate: number;
+    originalSampleRate: number;
+    totalFrames: number;
+    durationSec: number;
+    originalBpm: number;
+    firstBeatSample: number;
+    integratedLufs: number;
+    autogainTrimDb: number;
+    samplePeakDbfs: number;
+  };
+  mipmaps: JsWaveformMipmapLevel[];
+  detectedBpm: number;
+  firstBeatSample: number;
+  beatgridConfidence: number;
+  phrases?: Array<{ label: string; startSample: number; endSample: number }>;
+}
+
+interface NativeOpenDjEngine {
+  listAudioDevices(): JsAudioDeviceInfo[];
+  loadTrack(deckId: string, filePath: string, shiftOverride?: boolean): Promise<JsLoadedTrack>;
+  dispatchCommand(cmd: Record<string, unknown> | string): void;
+  stageTransaction(tx: Record<string, unknown> | string): Record<string, unknown>;
+  approveTransaction(txId: string): void;
+  abortTransaction(txId: string): void;
+  setRequireExplicitApprove(requireApprove: boolean): void;
+  setAudioBackendMode?: (mode: string) => string;
+  pollVisualAnalysis?: () => {
+    phaseCorrelation: number;
+    spectrumDb: Float32Array;
+    vectorscopePairs: Float32Array;
+  };
+  pollTelemetryBuffer(): Float64Array;
+  getSnapshot(): Record<string, unknown>;
+  startRecording?: (outPath: string) => void;
+  stopRecording?: () => {
+    filePath?: string;
+    sampleRate?: number;
+    totalFrames?: number;
+    durationSec?: number;
+    dataBytes?: number;
+  } | void;
+  readonly isRecording?: boolean;
+  readonly recordedSeconds?: number;
+}
+
+interface NativeAddonExports {
+  OpenDjEngine: {
+    new (config?: {
+      sampleRate?: number;
+      bufferFrames?: number;
+      preferHardwareAudio?: boolean;
+      requireExplicitApprove?: boolean;
+    }): NativeOpenDjEngine;
+    enumerateAudioDevices?: () => JsAudioDeviceInfo[];
+  };
+}
+
+const DECK_IDS: readonly DeckId[] = ['A', 'B', 'C', 'D'] as const;
+
+function toRustDeck(deck: DeckId | string): string {
+  switch (String(deck).trim().toUpperCase()) {
+    case 'A':
+    case 'DECK_A':
+      return 'deck_a';
+    case 'B':
+    case 'DECK_B':
+      return 'deck_b';
+    case 'C':
+    case 'DECK_C':
+      return 'deck_c';
+    case 'D':
+    case 'DECK_D':
+      return 'deck_d';
+    default:
+      return 'deck_a';
+  }
+}
+
+function fromRustDeck(raw: unknown): DeckId | null {
+  return parseRustDeckId(raw);
+}
+
+function mapTransportFromCode(code: number, loaded: boolean): TransportState {
+  if (!loaded) return 'UNLOADED';
+  switch (Math.trunc(code)) {
+    case 0:
+      return 'STOPPED_AT_CUE';
+    case 1:
+      return 'CUE_PREVIEW_HOLD';
+    case 2:
+      return 'PLAYING_LATCHED';
+    case 3:
+      return 'PAUSED_AWAY';
+    case 4:
+      return 'STUTTER_HOLD';
+    case 5:
+      return 'CUP_ARMED';
+    case 6:
+      return 'VINYL_BRAKING';
+    case 7:
+      return 'VINYL_SPINUP';
+    default:
+      return 'STOPPED_AT_CUE';
+  }
+}
+
+function mapBackendDriverLabel(
+  mode: NativeBackendMode,
+): EngineHealthSnapshot['audioDriver'] {
+  switch (mode) {
+    case 'wasapi_exclusive':
+      return 'WASAPI Exclusive';
+    case 'wasapi_shared':
+      return 'WASAPI Shared';
+    case 'core_audio':
+      return 'CoreAudio Hog';
+    case 'pipe_wire_alsa':
+      return 'PipeWire RT';
+    default:
+      return 'WASAPI Shared';
+  }
+}
+
+function mapBackendCode(mode: NativeBackendMode): number {
+  switch (mode) {
+    case 'wasapi_exclusive':
+      return 1;
+    case 'wasapi_shared':
+      return 2;
+    case 'core_audio':
+      return 3;
+    case 'pipe_wire_alsa':
+      return 4;
+    default:
+      return 0;
+  }
+}
+
+function dbfsToLinearMeter(dbfs: number): number {
+  if (!Number.isFinite(dbfs) || dbfs <= -72) return 0;
+  return Math.max(0, Math.min(1.08, (dbfs + 48) / 48));
+}
+
+function resolveWindowIconPath(): string | undefined {
+  const iconFile = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
+  const candidates = [
+    process.resourcesPath ? path.join(process.resourcesPath, 'build', iconFile) : '',
+    process.resourcesPath ? path.join(process.resourcesPath, iconFile) : '',
+    path.join(app.getAppPath(), 'build', iconFile),
+    path.resolve(__dirname, '../build', iconFile),
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return undefined;
+}
+
+function resolveMcpBridgePath(): string {
+  if (app.isPackaged && process.resourcesPath) {
+    const packaged = path.join(process.resourcesPath, 'scripts', 'mcp-bridge.mjs');
+    if (fs.existsSync(packaged)) return packaged;
+  }
+  return path.resolve(__dirname, '../scripts/mcp-bridge.mjs');
+}
+
+function tryLoadNativeEngine(): {
+  engine: NativeOpenDjEngine | null;
+  devices: string[];
+} {
+  const candidates = [
+    process.resourcesPath ? path.join(process.resourcesPath, 'native', 'opendj-napi.node') : '',
+    process.resourcesPath ? path.join(process.resourcesPath, 'native', 'index.js') : '',
+    path.resolve(__dirname, '../../../crates/opendj-napi/opendj-napi.node'),
+    path.resolve(__dirname, '../../crates/opendj-napi/opendj-napi.node'),
+    path.resolve(process.cwd(), '../../crates/opendj-napi/opendj-napi.node'),
+    path.resolve(process.cwd(), 'crates/opendj-napi/opendj-napi.node'),
+    path.resolve(__dirname, '../../../crates/opendj-napi/index.js'),
+    path.resolve(__dirname, '../../../target/release/opendj_napi.node'),
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const binding = require(candidate) as NativeAddonExports;
+        if (binding && typeof binding.OpenDjEngine === 'function') {
+          const enumerated =
+            typeof binding.OpenDjEngine.enumerateAudioDevices === 'function'
+              ? binding.OpenDjEngine.enumerateAudioDevices().map((d) => d.name)
+              : [];
+          const engine = new binding.OpenDjEngine({
+            sampleRate: 48000,
+            bufferFrames: 128,
+            preferHardwareAudio: true,
+            requireExplicitApprove: true,
+          });
+          // Align initial 4-deck defaults with BoothStore (vinylMode=false, keylock=true, C/D faders=0, B PFL=true)
+          for (const id of DECK_IDS) {
+            const dk = toRustDeck(id);
+            engine.dispatchCommand({
+              type: 'set_vinyl_mode',
+              deck: dk,
+              enabled: false,
+              brake_ms: 450,
+              spinup_ms: 180,
+            });
+            engine.dispatchCommand({ type: 'set_key_lock', deck: dk, enabled: true });
+            engine.dispatchCommand({
+              type: 'set_channel_fader',
+              deck: dk,
+              value: id === 'A' || id === 'B' ? 1.0 : 0.0,
+              from_hardware: false,
+            });
+            engine.dispatchCommand({
+              type: 'set_pfl_cue',
+              deck: dk,
+              enabled: id === 'B',
+            });
+          }
+          engine.dispatchCommand({ type: 'set_master_deck', deck: 'deck_a' });
+          const devices =
+            enumerated.length > 0 ? enumerated : engine.listAudioDevices().map((d) => d.name);
+          return { engine, devices };
+        }
+      } catch {
+        // Fall through to next candidate or WavFallbackEngine in headless CI
+      }
+    }
+  }
+  return { engine: null, devices: [] };
+}
+
+function synthesizeDemoClubWav(
+  filePath: string,
+  bpm: number,
+  rootHz: number,
+  durationSec = 16,
+): void {
+  if (fs.existsSync(filePath)) return;
+  const sampleRate = 48000;
+  const channels = 2;
+  const totalFrames = Math.floor(sampleRate * durationSec);
+  const dataBytes = totalFrames * channels * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(channels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * channels * 2, 28);
+  buf.writeUInt16LE(channels * 2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(dataBytes, 40);
+
+  const beatDur = 60 / bpm;
+  let noiseSeed = Math.round(rootHz * 97);
+
+  for (let i = 0; i < totalFrames; i++) {
+    const t = i / sampleRate;
+    const beatPos = (t % beatDur) / beatDur;
+    const barPos = (t % (beatDur * 4)) / (beatDur * 4);
+
+    // Sub-bass kick transient + steady deep bass
+    const kickEnv = Math.exp(-beatPos * 10.5);
+    const kickFreq = 46 + 96 * Math.exp(-beatPos * 26);
+    const kick = Math.sin(2 * Math.PI * kickFreq * t) * kickEnv * 0.62;
+
+    // Warm minor chord pad + offbeat synth pluck
+    const chord =
+      (Math.sin(2 * Math.PI * rootHz * t) * 0.16 +
+        Math.sin(2 * Math.PI * rootHz * 1.1892 * t) * 0.11 +
+        Math.sin(2 * Math.PI * rootHz * 1.4983 * t) * 0.10) *
+      (0.7 + 0.3 * Math.sin(2 * Math.PI * barPos));
+
+    // Crisp offbeat hi-hat pulse
+    noiseSeed = (noiseSeed * 1664525 + 1013904223) >>> 0;
+    const noise = ((noiseSeed & 0xffff) / 32768 - 1) * 0.12;
+    const hatEnv = beatPos > 0.48 && beatPos < 0.62 ? Math.exp(-(beatPos - 0.48) * 32) : 0;
+    const hat = noise * hatEnv;
+
+    const l = Math.max(-0.95, Math.min(0.95, kick + chord + hat * 0.85));
+    const r = Math.max(-0.95, Math.min(0.95, kick + chord * 0.96 - hat * 0.85));
+    const off = 44 + i * 4;
+    buf.writeInt16LE(Math.round(l * 32767), off);
+    buf.writeInt16LE(Math.round(r * 32767), off + 2);
+  }
+
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, buf);
+}
+
+function getDemoTracksDir(): string {
+  try {
+    return path.join(app.getPath('userData'), 'demo-tracks');
+  } catch {
+    return path.join(process.cwd(), 'demo-tracks');
+  }
+}
+
+function ensureSynthesizedDemoTracks(dir: string): void {
+  try {
+    synthesizeDemoClubWav(path.join(dir, 'cuedeck_demo_obsidian_pulse.wav'), 124, 110, 16);
+    synthesizeDemoClubWav(path.join(dir, 'cuedeck_demo_subterranean_drift.wav'), 128, 123.47, 16);
+  } catch {
+    // Non-fatal if userData is read-only
+  }
+}
+
+function resolveTracksDir(): string {
+  if (!app.isPackaged) {
+    const devCandidates = [
+      path.resolve(__dirname, '../../../../tracks'),
+      path.resolve(process.cwd(), '../../tracks'),
+      path.resolve(process.cwd(), '../tracks'),
+    ];
+    for (const dir of devCandidates) {
+      if (fs.existsSync(dir)) {
+        return dir;
+      }
+    }
+  }
+  const demoDir = getDemoTracksDir();
+  ensureSynthesizedDemoTracks(demoDir);
+  return demoDir;
+}
+
+const tracksDir = resolveTracksDir();
+const fallbackEngine = new WavFallbackEngine(tracksDir);
+if (!app.isPackaged) {
+  const devParentRoot = path.resolve(__dirname, '../../../..');
+  if (fs.existsSync(devParentRoot) && fs.existsSync(path.join(devParentRoot, 'tracks'))) {
+    fallbackEngine.addWatchedFolder(devParentRoot);
+  }
+}
+if (fallbackEngine.listTracks().length < 2) {
+  const demoDir = getDemoTracksDir();
+  ensureSynthesizedDemoTracks(demoDir);
+  fallbackEngine.addWatchedFolder(demoDir);
+}
+const fallbackRecorder = new FallbackSessionWavRecorder();
+const loadedNative = tryLoadNativeEngine();
+let nativeEngine: NativeOpenDjEngine | null = loadedNative.engine;
+const nativeAudioDevices: string[] = loadedNative.devices;
+
+function detectInitialDriverMode(): PersistedPreferences['audioDriverMode'] {
+  if (!nativeEngine) return 'WASAPI Shared';
+  try {
+    const snap = nativeEngine.getSnapshot();
+    const tel = (snap.telemetry ?? {}) as Record<string, unknown>;
+    const bm = String(tel.backend_mode ?? 'wasapi_shared').toLowerCase();
+    if (bm === 'wasapi_exclusive') return 'WASAPI Exclusive';
+    if (bm === 'null_clock') return 'Null Clock';
+    return 'WASAPI Shared';
+  } catch {
+    return 'WASAPI Shared';
+  }
+}
+
+const nativeTrackMetaCache = new Map<string, TrackMetadata>();
+const nativeMipmapCache = new Map<string, TrackMipmapPyramid>();
+
+const ghostOverrideTracker = new GhostOverrideTracker();
+let activeGhostRefDeck: DeckId = 'A';
+let activeGhostAnchorBeat = 0;
+let activeGhostDurationBeats = 64;
+let ghostTxSeq = 0;
+let activeWindow: BrowserWindow | null = null;
+let telemetryTimer: ReturnType<typeof setInterval> | null = null;
+let lastFullSnap: Record<string, unknown> | null = null;
+let telemetryTickCount = 0;
+let mcpServerHandle: { close: () => void; port: number } | null = null;
+let activeRecordingPath: string | null = null;
+let latestRendererSnapshot: Record<string, unknown> = {};
+let currentMcpCapabilities: McpCapabilityConfig = {
+  read_library_and_analysis: true,
+  read_live_telemetry: true,
+  stage_ghost_curves_and_crates: true,
+  control_live_transport_and_mixer: false,
+};
+
+function getDefaultRecordingsDir(): string {
+  try {
+    return path.join(app.getPath('music'), 'CueDeck Recordings');
+  } catch {
+    return path.join(process.cwd(), 'recordings');
+  }
+}
+
+let persistedPreferences: PersistedPreferences = {
+  audioDriverMode: detectInitialDriverMode(),
+  audioDevice: nativeAudioDevices[0] ?? 'Default System Audio',
+  splitCueMono: false,
+  autoGainTargetLufs: -14.0,
+  watchedFolders: fallbackEngine.getWatchedFolders(),
+  recordingsDir: getDefaultRecordingsDir(),
+  aiEndpointUrl: 'http://127.0.0.1:11434/v1',
+  aiModelName: 'qwen2.5:7b',
+  aiApiKey: '',
+};
+
+function getPreferencesFilePath(): string {
+  try {
+    return path.join(app.getPath('userData'), 'cuedeck-preferences.json');
+  } catch {
+    return path.join(process.cwd(), 'cuedeck-preferences.json');
+  }
+}
+
+function loadPersistedPreferences(): void {
+  try {
+    const file = getPreferencesFilePath();
+    if (fs.existsSync(file)) {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<PersistedPreferences>;
+      persistedPreferences = { ...persistedPreferences, ...parsed };
+      for (const dir of persistedPreferences.watchedFolders) {
+        fallbackEngine.addWatchedFolder(dir);
+      }
+      if (parsed.audioDriverMode && nativeEngine && typeof nativeEngine.setAudioBackendMode === 'function') {
+        const modeArg =
+          parsed.audioDriverMode === 'WASAPI Exclusive'
+            ? 'wasapi_exclusive'
+            : parsed.audioDriverMode === 'Null Clock'
+              ? 'null_clock'
+              : 'wasapi_shared';
+        try {
+          nativeEngine.setAudioBackendMode(modeArg);
+        } catch {
+          // Ignore backend switch errors
+        }
+      }
+    }
+  } catch {
+    // Keep defaults cleanly
+  }
+}
+
+function savePersistedPreferences(patch: Partial<PersistedPreferences>): PersistedPreferences {
+  persistedPreferences = { ...persistedPreferences, ...patch };
+  if (Array.isArray(patch.watchedFolders)) {
+    for (const dir of patch.watchedFolders) {
+      fallbackEngine.addWatchedFolder(dir);
+    }
+  }
+  try {
+    const file = getPreferencesFilePath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(persistedPreferences, null, 2), 'utf8');
+  } catch {
+    // Ignore disk write issues in restricted test sandboxes
+  }
+  return persistedPreferences;
+}
+
+function copyTypedArrayToStandardArrayBuffer(view: ArrayBufferView): ArrayBuffer {
+  const out = new ArrayBuffer(view.byteLength);
+  new Uint8Array(out).set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+  return out;
+}
+
+function ensureIpcClonablePyramid(
+  raw: TrackMipmapPyramid,
+  sourceOverride?: TrackMipmapPyramid['source'],
+): TrackMipmapPyramid {
+  const levels = {} as Record<MipmapLevelSamples, MipmapLevelData>;
+  for (const lvl of [128, 512, 4096, 32768] as const) {
+    const entry = raw.levels[lvl];
+    let safeBuffer: ArrayBuffer;
+    if (entry.buffer instanceof ArrayBuffer) {
+      safeBuffer = entry.buffer;
+    } else {
+      const srcView = new Uint8Array(entry.buffer);
+      safeBuffer = new ArrayBuffer(srcView.byteLength);
+      new Uint8Array(safeBuffer).set(srcView);
+    }
+    levels[lvl] = {
+      samplesPerTexel: entry.samplesPerTexel,
+      texelCount: entry.texelCount,
+      buffer: safeBuffer,
+    };
+  }
+  return {
+    trackId: raw.trackId,
+    sampleRate: raw.sampleRate,
+    totalSamples: raw.totalSamples,
+    levels,
+    source: sourceOverride ?? raw.source ?? 'ipc-wav',
+  };
+}
+
+function extractMicroWaveformFromNative(mipmaps: JsWaveformMipmapLevel[], columns = 40): number[] {
+  const srcLvl = mipmaps[3] ?? mipmaps[mipmaps.length - 1];
+  if (!srcLvl || srcLvl.texelCount === 0) {
+    return new Array(columns * 3).fill(0.35);
+  }
+  const f32 = srcLvl.packedF32;
+  const out: number[] = [];
+  for (let c = 0; c < columns; c++) {
+    const t0 = Math.floor((c / columns) * srcLvl.texelCount);
+    const t1 = Math.max(t0 + 1, Math.floor(((c + 1) / columns) * srcLvl.texelCount));
+    let lowMax = 0;
+    let midMax = 0;
+    let highMax = 0;
+    for (let t = t0; t < Math.min(srcLvl.texelCount, t1); t++) {
+      const base = t * 6;
+      // opendj-waveform layout: [min_amp, max_amp, low_rms, mid_rms, high_rms, peak_env]
+      lowMax = Math.max(lowMax, f32[base + 2] ?? 0);
+      midMax = Math.max(midMax, f32[base + 3] ?? 0);
+      highMax = Math.max(highMax, f32[base + 4] ?? 0);
+    }
+    out.push(
+      Math.min(1, lowMax * 2.2),
+      Math.min(1, midMax * 2.6),
+      Math.min(1, highMax * 3.2),
+    );
+  }
+  return out;
+}
+
+function buildNativePyramid(trackId: string, loaded: JsLoadedTrack): TrackMipmapPyramid {
+  const levels = {} as Record<MipmapLevelSamples, MipmapLevelData>;
+  for (const targetSpt of [128, 512, 4096, 32768] as const) {
+    const found = loaded.mipmaps.find((m) => m.samplesPerTexel === targetSpt);
+    if (!found) {
+      throw new Error(`Missing mipmap level ${targetSpt} from opendj-napi`);
+    }
+    levels[targetSpt] = {
+      samplesPerTexel: targetSpt,
+      texelCount: found.texelCount,
+      buffer: copyTypedArrayToStandardArrayBuffer(found.packedF32),
+    };
+  }
+  return {
+    trackId,
+    sampleRate: loaded.metadata.sampleRate,
+    totalSamples: Math.round(loaded.metadata.totalFrames),
+    levels,
+    source: 'native-napi',
+  };
+}
+
+function listMergedTracks(): TrackMetadata[] {
+  const baseList = fallbackEngine.listTracks();
+  return baseList.map((t) => nativeTrackMetaCache.get(t.id) ?? t);
+}
+
+function pollNativeTelemetry(): {
+  flat64: Float64Array;
+  packet: LiveEngineTelemetryPacket;
+} | null {
+  if (!nativeEngine) return null;
+
+  const raw96 = nativeEngine.pollTelemetryBuffer();
+  const snapIsFresh = !lastFullSnap || telemetryTickCount % 2 === 0;
+  if (snapIsFresh) {
+    lastFullSnap = nativeEngine.getSnapshot();
+  }
+  telemetryTickCount++;
+
+  const snapObj = lastFullSnap ?? {};
+  const tel = (snapObj.telemetry ?? {}) as Record<string, unknown>;
+  const recentEvents = Array.isArray(snapObj.recent_events)
+    ? (snapObj.recent_events as Array<Record<string, unknown>>)
+    : [];
+  const ghostTxs = Array.isArray(snapObj.ghost_transactions)
+    ? (snapObj.ghost_transactions as Array<Record<string, unknown>>)
+    : [];
+
+  const backendMode = (String(tel.backend_mode ?? 'wasapi_shared') as NativeBackendMode);
+  const sampleClock = Number(raw96[0] ?? 0);
+  const sampleRateHz = Number(raw96[1] ?? 48000);
+  const bufferFrames = Number(raw96[2] ?? 128);
+  const callbacksExecuted = Number(raw96[3] ?? 0);
+  const xruns = Number(raw96[4] ?? 0);
+  const p50Us = Number(raw96[5] ?? 0);
+  const p99Us = Number(raw96[6] ?? 0);
+  const maxUs = Number(raw96[7] ?? 0);
+  const masterBpm = Number(raw96[8] ?? 120);
+  const masterPeakDbfs = Number(raw96[9] ?? -120);
+  const masterRmsDbfs = Number(raw96[10] ?? -120);
+  const masterMomentaryLufs = Number(raw96[11] ?? -70);
+  const masterShortTermLufs = Number(raw96[12] ?? -70);
+  const masterTruePeakDbtp = Number(raw96[13] ?? -120);
+  const crossfaderPosition = Number(raw96[14] ?? 0);
+  const rawManualOverride = Number(raw96[15] ?? 0) >= 0.5;
+
+  const reconciled = ghostOverrideTracker.reconcileTelemetry({
+    rawManualOverride,
+    ghostTransactions: ghostTxs,
+    recentEvents,
+    snapIsFresh,
+  });
+  const {
+    manualOverrideActive,
+    uiOverrideMask,
+    ghostStatus,
+    ghostTxId,
+    onAirRejectedDecks,
+  } = reconciled;
+
+  const telDecks = Array.isArray(tel.decks)
+    ? (tel.decks as Array<Record<string, unknown>>)
+    : [];
+
+  const decks = {} as Record<DeckId, LiveDeckTelemetry>;
+  const flat64 = new Float64Array(TELEMETRY_FLOAT64_SLOTS);
+  let onAirLockMask = 0;
+
+  for (let d = 0; d < 4; d++) {
+    const deckId = DECK_IDS[d];
+    const srcBase = 16 + d * 20;
+    const snapDeck = telDecks[d] ?? {};
+    const loaded = Number(raw96[srcBase] ?? 0) >= 0.5;
+    const transportState = mapTransportFromCode(Number(raw96[srcBase + 1] ?? 0), loaded);
+    const playheadSample = Number(raw96[srcBase + 2] ?? 0);
+    const slipPlayheadSample = Number(raw96[srcBase + 3] ?? playheadSample);
+    const originalBpm = Number(raw96[srcBase + 6] ?? 120);
+    const effectiveBpm = Number(raw96[srcBase + 7] ?? 120);
+    const pitchRatio = Number(raw96[srcBase + 8] ?? 1);
+    const phaseOffsetMs = Number(raw96[srcBase + 9] ?? 0);
+    const beatPos = Number(raw96[srcBase + 10] ?? 0);
+    const bar = Math.max(1, Math.trunc(Number(raw96[srcBase + 11] ?? 1)));
+    const channelFader = Number(raw96[srcBase + 12] ?? (d < 2 ? 1 : 0));
+    const audibleWeight = Number(raw96[srcBase + 13] ?? 0);
+    const onAirLocked = Number(raw96[srcBase + 14] ?? 0) >= 0.5;
+    const pitchPickupDelta = Number(raw96[srcBase + 15] ?? 0);
+    const peakDbfs = Number(raw96[srcBase + 17] ?? -120);
+    const rmsDbfs = Number(raw96[srcBase + 18] ?? -120);
+
+    if (onAirLocked) {
+      onAirLockMask |= 1 << d;
+    }
+
+    decks[deckId] = {
+      deckId,
+      loaded,
+      transportState,
+      playheadSample,
+      slipPlayheadSample,
+      cueSample: Number(snapDeck.cue_sample ?? 0),
+      originalBpm,
+      effectiveBpm,
+      pitchRatio,
+      phaseOffsetMs,
+      beatPos,
+      bar,
+      channelFader,
+      audibleWeight,
+      onAirLocked,
+      onAirRejections: Number(snapDeck.on_air_rejections ?? 0),
+      eqLowDb: Number(snapDeck.eq_low_db ?? 0),
+      eqMidDb: Number(snapDeck.eq_mid_db ?? 0),
+      eqHighDb: Number(snapDeck.eq_high_db ?? 0),
+      filterNorm: Number(snapDeck.filter_norm ?? 0),
+      pflCue: Boolean(snapDeck.pfl_cue ?? (deckId === 'B')),
+      pitchPickupLocked: Boolean(snapDeck.pitch_pickup_locked ?? false),
+      pitchPickupDelta,
+      peakDbfs,
+      rmsDbfs,
+      integratedLufs: Number(snapDeck.integrated_lufs ?? -70),
+    };
+
+    const dstBase = DECK_INDEX[deckId] * DECK_STRIDE;
+    const peakNorm = dbfsToLinearMeter(peakDbfs);
+    const rmsNorm = dbfsToLinearMeter(rmsDbfs);
+    flat64[dstBase + SLOT_PLAYHEAD_SAMPLE] = playheadSample;
+    flat64[dstBase + SLOT_SLIP_SAMPLE] = slipPlayheadSample;
+    flat64[dstBase + SLOT_EFFECTIVE_BPM] = effectiveBpm;
+    flat64[dstBase + SLOT_PITCH_RATIO] = pitchRatio;
+    flat64[dstBase + SLOT_PEAK_L] = peakNorm;
+    flat64[dstBase + SLOT_PEAK_R] = peakNorm;
+    flat64[dstBase + SLOT_RMS_L] = rmsNorm;
+    flat64[dstBase + SLOT_RMS_R] = rmsNorm;
+    flat64[dstBase + SLOT_AUDIBLE_WEIGHT] = audibleWeight;
+    flat64[dstBase + SLOT_PHASE_OFFSET_MS] = phaseOffsetMs;
+  }
+
+  let ghostProgress = 0;
+  if (ghostStatus === 'ARMED' && activeGhostDurationBeats > 0) {
+    const refBeat = decks[activeGhostRefDeck]?.beatPos ?? 0;
+    ghostProgress = Math.max(
+      0,
+      Math.min(1, (refBeat - activeGhostAnchorBeat) / activeGhostDurationBeats),
+    );
+  }
+
+  const effectiveLufs =
+    masterShortTermLufs > -69
+      ? masterShortTermLufs
+      : masterMomentaryLufs > -69
+        ? masterMomentaryLufs
+        : decks.A.loaded && decks.A.integratedLufs > -69
+          ? decks.A.integratedLufs
+          : -14.0;
+  const effectiveDbtp = masterTruePeakDbtp > -119 ? masterTruePeakDbtp : -1.0;
+
+  let phaseCorrelation = 0;
+  let spectrumDb: number[] | undefined;
+  let vectorscopePairs: number[] | undefined;
+
+  if (typeof nativeEngine.pollVisualAnalysis === 'function') {
+    try {
+      const vis = nativeEngine.pollVisualAnalysis();
+      if (vis) {
+        if (Number.isFinite(vis.phaseCorrelation)) {
+          phaseCorrelation = Math.max(-1, Math.min(1, vis.phaseCorrelation));
+        }
+        if (vis.spectrumDb && vis.spectrumDb.length > 0) {
+          spectrumDb = Array.from(vis.spectrumDb);
+        }
+        if (vis.vectorscopePairs && vis.vectorscopePairs.length > 0) {
+          vectorscopePairs = Array.from(vis.vectorscopePairs);
+        }
+      }
+    } catch {
+      // Fallback to snapshot visual block if pollVisualAnalysis throws
+    }
+  }
+
+  const snapVisual = (snapObj.visual ?? {}) as Record<string, unknown>;
+  if (!spectrumDb && Array.isArray(snapVisual.spectrum_db)) {
+    spectrumDb = snapVisual.spectrum_db as number[];
+  }
+  if (!vectorscopePairs && Array.isArray(snapVisual.vectorscope_pairs)) {
+    vectorscopePairs = snapVisual.vectorscope_pairs as number[];
+  }
+  if (phaseCorrelation === 0 && Number.isFinite(Number(snapVisual.phase_correlation))) {
+    phaseCorrelation = Math.max(-1, Math.min(1, Number(snapVisual.phase_correlation)));
+  }
+
+  const snapRec = (snapObj.recording ?? {}) as Record<string, unknown>;
+  const isRecording = Boolean(
+    nativeEngine.isRecording ?? snapRec.is_recording ?? fallbackRecorder.isActive(),
+  );
+  const recordedSeconds = Number(
+    nativeEngine.recordedSeconds ?? snapRec.recorded_seconds ?? 0,
+  );
+
+  flat64[GLOBAL_MASTER_BPM] = masterBpm;
+  flat64[GLOBAL_LUFS_INTEGRATED] = effectiveLufs;
+  flat64[GLOBAL_DBTP] = effectiveDbtp;
+  flat64[GLOBAL_PHASE_CORRELATION] = phaseCorrelation;
+  flat64[GLOBAL_XRUN_COUNT] = xruns;
+  flat64[GLOBAL_HUMAN_OVERRIDE_MASK] = uiOverrideMask;
+  flat64[GLOBAL_BEAT_PHASE_AB_MS] = decks.B.phaseOffsetMs;
+  flat64[GLOBAL_SAMPLE_CLOCK] = sampleClock;
+  flat64[GLOBAL_SAMPLE_RATE] = sampleRateHz;
+  flat64[GLOBAL_BUFFER_FRAMES] = bufferFrames;
+  flat64[GLOBAL_CALLBACKS_EXECUTED] = callbacksExecuted;
+  flat64[GLOBAL_CALLBACK_P50_US] = p50Us;
+  flat64[GLOBAL_CALLBACK_P99_US] = p99Us;
+  flat64[GLOBAL_CALLBACK_MAX_US] = maxUs;
+  flat64[GLOBAL_LUFS_MOMENTARY] = masterMomentaryLufs;
+  flat64[GLOBAL_LUFS_SHORT_TERM] = masterShortTermLufs;
+  flat64[GLOBAL_BACKEND_CODE] = mapBackendCode(backendMode);
+  flat64[GLOBAL_NATIVE_ACTIVE] = 1;
+  flat64[GLOBAL_ON_AIR_LOCK_MASK] = onAirLockMask;
+  flat64[GLOBAL_GHOST_STATUS_CODE] =
+    ghostStatus === 'ARMED' ? 2 : ghostStatus === 'STAGED' ? 1 : 0;
+
+  const packet: LiveEngineTelemetryPacket = {
+    nativeAddonLoaded: true,
+    backendMode,
+    sampleClock,
+    sampleRateHz,
+    bufferFrames,
+    callbacksExecuted,
+    xruns,
+    p50Us,
+    p99Us,
+    maxUs,
+    masterBpm,
+    masterDeck: fromRustDeck(tel.master_deck),
+    masterPeakDbfs,
+    masterRmsDbfs,
+    masterMomentaryLufs,
+    masterShortTermLufs,
+    masterTruePeakDbtp,
+    phaseCorrelation,
+    spectrumDb,
+    vectorscopePairs,
+    isRecording,
+    recordedSeconds,
+    crossfaderPosition,
+    manualOverrideActive,
+    uiOverrideMask,
+    ghostStatus,
+    ghostTxId,
+    ghostProgress,
+    onAirRejectedDecks,
+    decks,
+  };
+
+  return { flat64, packet };
+}
+
+function broadcastTelemetryNow(): void {
+  lastFullSnap = null;
+  if (!activeWindow || activeWindow.isDestroyed() || activeWindow.webContents.isDestroyed()) {
+    return;
+  }
+  if (activeWindow.webContents.isLoadingMainFrame()) {
+    return;
+  }
+  if (nativeEngine) {
+    const polled = pollNativeTelemetry();
+    if (!polled) return;
+    activeWindow.webContents.send('opendj:telemetry-sync', polled.flat64);
+    activeWindow.webContents.send('opendj:live-telemetry', polled.packet);
+    return;
+  }
+  const fallbackFlat = new Float64Array(TELEMETRY_FLOAT64_SLOTS);
+  fallbackFlat[GLOBAL_HUMAN_OVERRIDE_MASK] = ghostOverrideTracker.getUiOverrideMask();
+  activeWindow.webContents.send('opendj:telemetry-sync', fallbackFlat);
+}
+
+function startTelemetryPump(win: BrowserWindow): void {
+  activeWindow = win;
+  if (telemetryTimer) {
+    clearInterval(telemetryTimer);
+    telemetryTimer = null;
+  }
+  if (!nativeEngine) return;
+
+  // 120 Hz (~8 ms) telemetry broadcaster from Rust lock-free SharedAtomicTelemetry & rtrb ring
+  telemetryTimer = setInterval(() => {
+    if (!nativeEngine || win.isDestroyed() || win.webContents.isDestroyed()) {
+      return;
+    }
+    if (win.webContents.isLoadingMainFrame()) {
+      return;
+    }
+    const polled = pollNativeTelemetry();
+    if (!polled) return;
+    win.webContents.send('opendj:telemetry-sync', polled.flat64);
+    win.webContents.send('opendj:live-telemetry', polled.packet);
+  }, 8);
+}
+
+function stopTelemetryPump(): void {
+  if (telemetryTimer) {
+    clearInterval(telemetryTimer);
+    telemetryTimer = null;
+  }
+  activeWindow = null;
+}
+
+function normalizeIncomingCommand(
+  raw: Record<string, unknown>,
+): Record<string, unknown> {
+  if (raw.payload && typeof raw.payload === 'object' && !('deck' in raw)) {
+    return { type: raw.type, ...(raw.payload as Record<string, unknown>) };
+  }
+  return raw;
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('opendj:get-status', (): EngineHealthSnapshot => {
+    if (nativeEngine) {
+      const polled = pollNativeTelemetry();
+      if (polled) {
+        const pkt = polled.packet;
+        const roundTripLatencyMs = Number(
+          ((pkt.bufferFrames / Math.max(1, pkt.sampleRateHz)) * 1000).toFixed(2),
+        );
+        return {
+          backendName: 'opendj-napi (Rust Native)',
+          audioDriver: mapBackendDriverLabel(pkt.backendMode),
+          nativeAddonLoaded: true,
+          nativeBackendMode: pkt.backendMode,
+          sampleRateHz: pkt.sampleRateHz,
+          bufferFrames: pkt.bufferFrames,
+          roundTripLatencyMs,
+          sampleClock: pkt.sampleClock,
+          callbacksExecuted: pkt.callbacksExecuted,
+          callbackP50Us: pkt.p50Us,
+          callbackP99Us: pkt.p99Us,
+          callbackMaxUs: pkt.maxUs,
+          xrunCount: pkt.xruns,
+          masterIntegratedLufs:
+            pkt.decks.A.loaded && pkt.decks.A.integratedLufs > -69
+              ? Number(pkt.decks.A.integratedLufs.toFixed(2))
+              : -14.0,
+          masterShortTermLufs:
+            pkt.masterShortTermLufs > -69
+              ? Number(pkt.masterShortTermLufs.toFixed(2))
+              : -14.0,
+          masterMomentaryLufs:
+            pkt.masterMomentaryLufs > -69
+              ? Number(pkt.masterMomentaryLufs.toFixed(2))
+              : -14.0,
+          masterTruePeakDbtp:
+            pkt.masterTruePeakDbtp > -119
+              ? Number(pkt.masterTruePeakDbtp.toFixed(2))
+              : -1.0,
+          phaseCorrelation: pkt.phaseCorrelation ?? 0.94,
+          sharedArrayBufferActive: typeof SharedArrayBuffer !== 'undefined',
+          audioDevices: nativeAudioDevices,
+          watchedFolders: fallbackEngine.getWatchedFolders(),
+          recordingsDir: persistedPreferences.recordingsDir,
+          mcpEndpoint: 'http://127.0.0.1:49200/mcp',
+          mcpBridgePath: resolveMcpBridgePath(),
+        };
+      }
+    }
+    return {
+      ...fallbackEngine.getStatus(),
+      nativeAddonLoaded: false,
+      nativeBackendMode: 'js_fallback',
+      watchedFolders: fallbackEngine.getWatchedFolders(),
+      recordingsDir: persistedPreferences.recordingsDir,
+      mcpEndpoint: 'http://127.0.0.1:49200/mcp',
+      mcpBridgePath: resolveMcpBridgePath(),
+    };
+  });
+
+  ipcMain.handle('opendj:list-tracks', (): TrackMetadata[] => {
+    return listMergedTracks();
+  });
+
+  ipcMain.handle('opendj:open-files-dialog', async (): Promise<TrackMetadata[]> => {
+    const win = activeWindow ?? BrowserWindow.getFocusedWindow() ?? undefined;
+    const res = await dialog.showOpenDialog(win as BrowserWindow, {
+      title: 'Import Audio Files to CueDeck',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: 'Audio Files', extensions: ['wav', 'mp3', 'flac', 'ogg', 'm4a'] },
+      ],
+    });
+    if (res.canceled || res.filePaths.length === 0) {
+      return listMergedTracks();
+    }
+    fallbackEngine.addImportedPaths(res.filePaths);
+    return listMergedTracks();
+  });
+
+  ipcMain.handle('opendj:open-folder-dialog', async (): Promise<TrackMetadata[]> => {
+    const win = activeWindow ?? BrowserWindow.getFocusedWindow() ?? undefined;
+    const res = await dialog.showOpenDialog(win as BrowserWindow, {
+      title: 'Add Music Folder to CueDeck Library',
+      properties: ['openDirectory'],
+    });
+    if (res.canceled || res.filePaths.length === 0) {
+      return listMergedTracks();
+    }
+    const nextFolders = Array.from(
+      new Set([...persistedPreferences.watchedFolders, ...res.filePaths]),
+    );
+    savePersistedPreferences({ watchedFolders: nextFolders });
+    return listMergedTracks();
+  });
+
+  ipcMain.handle('opendj:import-paths', (_event, paths: string[]): TrackMetadata[] => {
+    if (Array.isArray(paths) && paths.length > 0) {
+      fallbackEngine.addImportedPaths(paths);
+    }
+    return listMergedTracks();
+  });
+
+  ipcMain.handle('opendj:get-preferences', (): PersistedPreferences => {
+    return persistedPreferences;
+  });
+
+  ipcMain.handle(
+    'opendj:save-preferences',
+    (_event, patch: Partial<PersistedPreferences>): PersistedPreferences => {
+      const updated = savePersistedPreferences(patch);
+      if (patch.audioDriverMode && nativeEngine && typeof nativeEngine.setAudioBackendMode === 'function') {
+        const modeArg =
+          patch.audioDriverMode === 'WASAPI Exclusive'
+            ? 'wasapi_exclusive'
+            : patch.audioDriverMode === 'Null Clock'
+              ? 'null_clock'
+              : 'wasapi_shared';
+        try {
+          nativeEngine.setAudioBackendMode(modeArg);
+        } catch {
+          // Ignore backend switch errors in headless mode
+        }
+      }
+      return updated;
+    },
+  );
+
+  ipcMain.handle(
+    'opendj:start-recording',
+    (_event, stateSnapshot?: Record<string, unknown>): RecordingResult => {
+      try {
+        const recDir = persistedPreferences.recordingsDir || getDefaultRecordingsDir();
+        fs.mkdirSync(recDir, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const outPath = path.join(recDir, `cuedeck-mix-${stamp}.wav`);
+        activeRecordingPath = outPath;
+        if (nativeEngine && typeof nativeEngine.startRecording === 'function') {
+          nativeEngine.startRecording(outPath);
+        } else {
+          fallbackRecorder.start(stateSnapshot);
+        }
+        return { ok: true, filePath: outPath };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'opendj:stop-recording',
+    (_event, stateSnapshot?: Record<string, unknown>): RecordingResult => {
+      try {
+        const recDir = persistedPreferences.recordingsDir || getDefaultRecordingsDir();
+        const outPath =
+          activeRecordingPath ??
+          path.join(recDir, `cuedeck-mix-${Date.now()}.wav`);
+        activeRecordingPath = null;
+        if (nativeEngine && typeof nativeEngine.stopRecording === 'function') {
+          const nativeRes = nativeEngine.stopRecording();
+          return {
+            ok: true,
+            filePath: nativeRes?.filePath ?? outPath,
+            durationSec: nativeRes?.durationSec,
+          };
+        }
+        const res = fallbackRecorder.stop(outPath, stateSnapshot);
+        return { ok: true, filePath: res.filePath, durationSec: res.durationSec };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'opendj:export-arrange-mix',
+    async (_event, req: ArrangeExportRequest): Promise<RecordingResult> => {
+      try {
+        const tracks = listMergedTracks();
+        const trackA = tracks.find((t) => t.id === req.trackAId) ?? tracks[0];
+        const trackB = tracks.find((t) => t.id === req.trackBId) ?? tracks[1] ?? tracks[0];
+        if (!trackA || !trackB) {
+          return { ok: false, error: 'Two tracks are required to export an Arrange transition.' };
+        }
+        const win = activeWindow ?? BrowserWindow.getFocusedWindow() ?? undefined;
+        const recDir = persistedPreferences.recordingsDir || getDefaultRecordingsDir();
+        fs.mkdirSync(recDir, { recursive: true });
+        const defaultName = `${trackA.id}_x_${trackB.id}_transition.wav`;
+        const saveRes = await dialog.showSaveDialog(win as BrowserWindow, {
+          title: 'Export Mixed Transition WAV',
+          defaultPath: path.join(recDir, defaultName),
+          filters: [{ name: 'WAV Audio', extensions: ['wav'] }],
+        });
+        if (saveRes.canceled || !saveRes.filePath) {
+          return { ok: false, error: 'Export cancelled' };
+        }
+        const rendered = renderArrangeTransitionWav({
+          trackAPath: trackA.filePath,
+          trackBPath: trackB.filePath,
+          bpmA: trackA.bpm,
+          bpmB: trackB.bpm,
+          durationBeats: Math.max(4, req.durationBeats || 64),
+          points: req.points ?? [],
+          outFilePath: saveRes.filePath,
+        });
+        return { ok: true, filePath: rendered.filePath, durationSec: rendered.durationSec };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  ipcMain.handle('opendj:sync-mcp-state', (_event, snapshot: Record<string, unknown>): void => {
+    if (snapshot && typeof snapshot === 'object') {
+      latestRendererSnapshot = snapshot;
+      if (snapshot.mcpCapabilities && typeof snapshot.mcpCapabilities === 'object') {
+        currentMcpCapabilities = snapshot.mcpCapabilities as McpCapabilityConfig;
+      }
+    }
+  });
+
+  async function loadDeckTrackInternal(
+    deckId: DeckId,
+    trackId: string,
+    shiftOverride = false,
+  ): Promise<DeckLoadResult> {
+    const baseTrack = fallbackEngine.getTrackById(trackId);
+    if (!baseTrack) {
+      throw new Error(`Track not found: ${trackId}`);
+    }
+
+    if (nativeEngine) {
+      const loaded = await nativeEngine.loadTrack(
+        toRustDeck(deckId),
+        baseTrack.filePath,
+        Boolean(shiftOverride),
+      );
+      const totalSamples = Math.max(1, Math.round(loaded.metadata.totalFrames));
+      const sr = Math.max(8000, loaded.metadata.sampleRate);
+      const nativePhrases =
+        Array.isArray(loaded.phrases) && loaded.phrases.length > 0
+          ? loaded.phrases.map((p) => {
+              const rawLabel = String(p.label ?? 'Drop');
+              const label = (
+                ['Intro', 'Verse', 'Build', 'Drop', 'Breakdown', 'Outro'].includes(rawLabel)
+                  ? rawLabel
+                  : 'Drop'
+              ) as TrackMetadata['phrases'][number]['label'];
+              return {
+                label,
+                startSample: Math.max(0, Math.round(p.startSample)),
+                endSample: Math.max(0, Math.round(p.endSample)),
+              };
+            })
+          : buildPhrases(totalSamples);
+      const enrichedTrack: TrackMetadata = {
+        ...baseTrack,
+        sampleRate: sr,
+        totalSamples,
+        durationSeconds: loaded.metadata.durationSec,
+        bpm: Number(loaded.detectedBpm.toFixed(2)),
+        integratedLufs: Number(loaded.metadata.integratedLufs.toFixed(2)),
+        truePeakDbtp: Number(loaded.metadata.samplePeakDbfs.toFixed(2)),
+        gridOffsetMs: Number(((loaded.firstBeatSample / sr) * 1000).toFixed(2)),
+        phrases: nativePhrases,
+        microWaveform: extractMicroWaveformFromNative(loaded.mipmaps, 40),
+      };
+      const pyramid = buildNativePyramid(trackId, loaded);
+      nativeTrackMetaCache.set(trackId, enrichedTrack);
+      nativeMipmapCache.set(trackId, pyramid);
+      return {
+        deckId,
+        track: enrichedTrack,
+        pyramid,
+        source: 'native-napi',
+      };
+    }
+
+    const pyramid = ensureIpcClonablePyramid(fallbackEngine.loadTrackMipmaps(trackId), 'ipc-wav');
+    return {
+      deckId,
+      track: baseTrack,
+      pyramid,
+      source: 'ipc-wav',
+    };
+  }
+
+  function stageTransactionInternal(req: GhostStageRequest): GhostStageResponse {
+    const txId = req.txId || `ghost_tx_${++ghostTxSeq}`;
+    if (!nativeEngine) {
+      ghostOverrideTracker.onStage(txId);
+      broadcastTelemetryNow();
+      return { txId, status: 'staged', anchorBar: 2 };
+    }
+
+    const prevActiveId = ghostOverrideTracker.getActiveGhostTxId();
+    if (prevActiveId) {
+      try {
+        nativeEngine.abortTransaction(prevActiveId);
+      } catch {
+        // Previous tx already completed or aborted
+      }
+    }
+
+    const snap = nativeEngine.getSnapshot();
+    const existingTxs = Array.isArray(snap.ghost_transactions)
+      ? (snap.ghost_transactions as Array<Record<string, unknown>>)
+      : [];
+    for (const g of existingTxs) {
+      const st = String(g.status ?? '').trim().toLowerCase();
+      if (st === 'staged' || st === 'armed' || st === 'executing' || st === 'yielded_to_human') {
+        const spec = (g.spec ?? {}) as Record<string, unknown>;
+        const existingId = String(spec.tx_id ?? g.tx_id ?? '').trim();
+        if (existingId && existingId !== prevActiveId) {
+          try {
+            nativeEngine.abortTransaction(existingId);
+          } catch {
+            // Already aborted
+          }
+        }
+      }
+    }
+
+    const tel = (snap.telemetry ?? {}) as Record<string, unknown>;
+    const telDecks = Array.isArray(tel.decks)
+      ? (tel.decks as Array<Record<string, unknown>>)
+      : [];
+    const srcDeck = req.sourceDeck ?? 'A';
+    const tgtDeck = req.targetDeck ?? 'B';
+    const srcIdx = DECK_INDEX[srcDeck];
+    const currentBeat = Number(telDecks[srcIdx]?.beat_pos ?? 0);
+    const anchorBar = Math.max(1, Math.floor(Math.max(0, currentBeat) / 4) + 2);
+    const totalBeats = Math.max(4, req.durationBeats || 64);
+
+    const srcRust = toRustDeck(srcDeck);
+    const tgtRust = toRustDeck(tgtDeck);
+    const envelopes: Array<Record<string, unknown>> = [
+      {
+        target: `${tgtRust}.transport`,
+        start_beat_offset: 0.0,
+        op: 'play',
+      },
+    ];
+
+    const pts = req.points && req.points.length >= 2 ? req.points : [];
+    if (pts.length >= 2) {
+      for (let i = 0; i < pts.length - 1; i++) {
+        const p0 = pts[i];
+        const p1 = pts[i + 1];
+        const startOffset = Number((Math.max(0, p0.t) * totalBeats).toFixed(4));
+        const segDur = Number((Math.max(0.01, p1.t - p0.t) * totalBeats).toFixed(4));
+        envelopes.push(
+          {
+            target: `${srcRust}.fader`,
+            start_beat_offset: startOffset,
+            duration_beats: segDur,
+            from: p0.deckAFader,
+            to: p1.deckAFader,
+            curve: 's_curve',
+          },
+          {
+            target: `${tgtRust}.fader`,
+            start_beat_offset: startOffset,
+            duration_beats: segDur,
+            from: p0.deckBFader,
+            to: p1.deckBFader,
+            curve: 's_curve',
+          },
+          {
+            target: `${srcRust}.eq.low_db`,
+            start_beat_offset: startOffset,
+            duration_beats: segDur,
+            from: p0.deckALowDb,
+            to: p1.deckALowDb,
+            curve: 's_curve',
+          },
+          {
+            target: `${tgtRust}.eq.low_db`,
+            start_beat_offset: startOffset,
+            duration_beats: segDur,
+            from: p0.deckBLowDb,
+            to: p1.deckBLowDb,
+            curve: 's_curve',
+          },
+        );
+      }
+    } else {
+      envelopes.push(
+        {
+          target: `${srcRust}.fader`,
+          start_beat_offset: 0.0,
+          duration_beats: totalBeats,
+          from: 1.0,
+          to: 0.0,
+          curve: 's_curve',
+        },
+        {
+          target: `${tgtRust}.fader`,
+          start_beat_offset: 0.0,
+          duration_beats: totalBeats,
+          from: 0.0,
+          to: 1.0,
+          curve: 's_curve',
+        },
+      );
+    }
+
+    const rec = nativeEngine.stageTransaction({
+      tx_id: txId,
+      summary: req.headline ?? '16-bar Equal-Power Bass Swap',
+      anchor: {
+        reference_deck: srcRust,
+        bar: anchorBar,
+        beat: 1,
+        quantize_grid: 'bar',
+      },
+      envelopes,
+    });
+
+    ghostOverrideTracker.onStage(txId);
+    activeGhostRefDeck = srcDeck;
+    activeGhostAnchorBeat = Number(rec.anchor_beat ?? (anchorBar - 1) * 4);
+    activeGhostDurationBeats = totalBeats;
+    broadcastTelemetryNow();
+
+    return {
+      txId,
+      status: String(rec.status ?? 'staged'),
+      anchorBar,
+    };
+  }
+
+  function approveTransactionInternal(txId?: string): void {
+    const id = ghostOverrideTracker.onApprove(txId);
+    if (!nativeEngine || !id) return;
+    nativeEngine.approveTransaction(id);
+    broadcastTelemetryNow();
+  }
+
+  function abortTransactionInternal(txId?: string): void {
+    const id = ghostOverrideTracker.onAbort(txId);
+    if (!nativeEngine || !id) return;
+    try {
+      nativeEngine.abortTransaction(id);
+    } finally {
+      broadcastTelemetryNow();
+    }
+  }
+
+  ipcMain.handle(
+    'opendj:load-deck-track',
+    async (
+      _event,
+      deckId: DeckId,
+      trackId: string,
+      shiftOverride = false,
+    ): Promise<DeckLoadResult> => {
+      return loadDeckTrackInternal(deckId, trackId, shiftOverride);
+    },
+  );
+
+  ipcMain.handle('opendj:load-mipmaps', (_event, trackId: string): TrackMipmapPyramid => {
+    const nativeCached = nativeMipmapCache.get(trackId);
+    if (nativeCached) {
+      return ensureIpcClonablePyramid(nativeCached, 'native-napi');
+    }
+    return ensureIpcClonablePyramid(fallbackEngine.loadTrackMipmaps(trackId), 'ipc-wav');
+  });
+
+  ipcMain.handle('opendj:command', (_event, rawCmd: Record<string, unknown>): void => {
+    if (!rawCmd) return;
+    const cmd = normalizeIncomingCommand(rawCmd);
+    ghostOverrideTracker.onCommand(cmd);
+    if (nativeEngine) {
+      nativeEngine.dispatchCommand(cmd);
+    }
+    broadcastTelemetryNow();
+  });
+
+  ipcMain.handle(
+    'opendj:stage-tx',
+    (_event, req: GhostStageRequest): GhostStageResponse => {
+      return stageTransactionInternal(req);
+    },
+  );
+
+  ipcMain.handle('opendj:approve-tx', (_event, txId?: string): void => {
+    approveTransactionInternal(txId);
+  });
+
+  ipcMain.handle('opendj:abort-tx', (_event, txId?: string): void => {
+    abortTransactionInternal(txId);
+  });
+
+  ipcMain.handle('opendj:set-explicit-approve', (_event, requireApprove: boolean): void => {
+    if (!nativeEngine) return;
+    nativeEngine.setRequireExplicitApprove(Boolean(requireApprove));
+  });
+
+  const sendUiCmd = (cmd: Record<string, unknown>) => {
+    if (activeWindow && !activeWindow.isDestroyed() && !activeWindow.webContents.isDestroyed()) {
+      activeWindow.webContents.send('opendj:mcp-ui-command', cmd);
+    }
+  };
+
+  mcpServerHandle = startMcpHttpServer({
+    getLiveState: () => {
+      if (nativeEngine) {
+        const polled = pollNativeTelemetry();
+        if (polled) {
+          return { ...latestRendererSnapshot, nativeTelemetry: polled.packet };
+        }
+      }
+      return latestRendererSnapshot;
+    },
+    listLibraryTracks: () => listMergedTracks(),
+    getCapabilities: () => currentMcpCapabilities,
+    isDeckOnAirLocked: (deckId) => {
+      if (nativeEngine) {
+        const polled = pollNativeTelemetry();
+        if (polled) {
+          return Boolean(polled.packet.decks[deckId]?.onAirLocked);
+        }
+      }
+      const decks = (latestRendererSnapshot.decks ?? {}) as Record<string, Record<string, unknown>>;
+      const d = decks[deckId];
+      if (!d) return false;
+      return Boolean(d.onAirLocked);
+    },
+    loadTrackToDeck: async (deckId, trackId) => {
+      try {
+        await loadDeckTrackInternal(deckId, trackId, false);
+        sendUiCmd({ action: 'load_track', deck: deckId, trackId });
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    setMixerParams: (params) => {
+      const deck = (params.deck as DeckId | undefined) ?? 'A';
+      const rustDeck = toRustDeck(deck);
+      if (nativeEngine) {
+        if (typeof params.channelFader === 'number') {
+          nativeEngine.dispatchCommand({
+            type: 'set_channel_fader',
+            deck: rustDeck,
+            value: params.channelFader,
+            from_hardware: false,
+          });
+        }
+        if (typeof params.eqLowDb === 'number') {
+          nativeEngine.dispatchCommand({
+            type: 'set_eq_band_db',
+            deck: rustDeck,
+            band: 'low',
+            db: params.eqLowDb,
+            from_hardware: false,
+          });
+        }
+        if (typeof params.eqMidDb === 'number') {
+          nativeEngine.dispatchCommand({
+            type: 'set_eq_band_db',
+            deck: rustDeck,
+            band: 'mid',
+            db: params.eqMidDb,
+            from_hardware: false,
+          });
+        }
+        if (typeof params.eqHighDb === 'number') {
+          nativeEngine.dispatchCommand({
+            type: 'set_eq_band_db',
+            deck: rustDeck,
+            band: 'high',
+            db: params.eqHighDb,
+            from_hardware: false,
+          });
+        }
+        if (typeof params.filterBipolar === 'number') {
+          nativeEngine.dispatchCommand({
+            type: 'set_filter_norm',
+            deck: rustDeck,
+            norm: params.filterBipolar,
+            from_hardware: false,
+          });
+        }
+        if (typeof params.crossfader === 'number') {
+          nativeEngine.dispatchCommand({
+            type: 'set_crossfader_position',
+            position: params.crossfader,
+            from_hardware: false,
+          });
+        }
+        broadcastTelemetryNow();
+      }
+      sendUiCmd({ action: 'set_mixer_params', ...params });
+      return { ok: true, applied: params };
+    },
+    stageGhostTransition: async (req) => {
+      const res = stageTransactionInternal(req);
+      sendUiCmd({ action: 'stage_ghost', req, txId: res.txId });
+      return res;
+    },
+    approveStagedTransition: async (txId) => {
+      approveTransactionInternal(txId);
+      sendUiCmd({ action: 'approve_ghost', txId });
+      return { ok: true };
+    },
+    abortTransition: async (txId) => {
+      abortTransactionInternal(txId);
+      sendUiCmd({ action: 'abort_ghost', txId });
+      return { ok: true };
+    },
+    onAuditEntry: (entry) => {
+      if (activeWindow && !activeWindow.isDestroyed() && !activeWindow.webContents.isDestroyed()) {
+        activeWindow.webContents.send('opendj:mcp-audit', entry);
+      }
+    },
+  });
+}
+
+function buildNativeApplicationMenu(): void {
+  const sendAction = (action: string) => {
+    const win = activeWindow ?? BrowserWindow.getFocusedWindow();
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send('opendj:menu-action', action);
+    }
+  };
+
+  const template: Electron.MenuItemConstructorOptions[] = [
+    {
+      label: 'File',
+      submenu: [
+        { label: 'Import Audio Files...', accelerator: 'CmdOrCtrl+O', click: () => sendAction('import-files') },
+        { label: 'Import Music Folder...', click: () => sendAction('import-folder') },
+        { type: 'separator' },
+        { label: 'Start / Stop Mix Recording', accelerator: 'CmdOrCtrl+R', click: () => sendAction('toggle-recording') },
+        { type: 'separator' },
+        { label: 'Preferences...', accelerator: 'CmdOrCtrl+,', click: () => sendAction('open-preferences') },
+        { type: 'separator' },
+        { role: 'quit' },
+      ],
+    },
+    {
+      label: 'View',
+      submenu: [
+        { label: 'Perform (Booth)', accelerator: 'F2', click: () => sendAction('view-perform') },
+        { label: 'Library (Crate)', accelerator: 'F1', click: () => sendAction('view-library') },
+        { label: 'Arrange (Timeline)', accelerator: 'F3', click: () => sendAction('view-arrange') },
+        { type: 'separator' },
+        { label: 'Toggle 2-Deck / 4-Deck', accelerator: 'Shift+F2', click: () => sendAction('toggle-4deck') },
+        { label: 'Toggle Quick Crate Drawer', click: () => sendAction('toggle-quick-crate') },
+        { label: 'Master & Metering Drawer', accelerator: 'F4', click: () => sendAction('toggle-master-drawer') },
+        { type: 'separator' },
+        { role: 'togglefullscreen' },
+        { role: 'toggleDevTools' },
+      ],
+    },
+    {
+      label: 'Deck',
+      submenu: [
+        { label: 'Emergency Manual Override', accelerator: 'Shift+Esc', click: () => sendAction('panic-override') },
+      ],
+    },
+    {
+      label: 'Audio',
+      submenu: [
+        { label: 'Toggle Split-Cue Mono', click: () => sendAction('toggle-split-cue') },
+        { label: 'Toggle On-Air Deck Lock', click: () => sendAction('toggle-on-air-lock') },
+        { label: 'Audio & Routing Preferences...', click: () => sendAction('open-preferences-audio') },
+      ],
+    },
+    {
+      label: 'AI',
+      submenu: [
+        { label: 'AI Command Spotlight', accelerator: 'CmdOrCtrl+K', click: () => sendAction('open-ai-spotlight') },
+        { label: 'Stage 16-Bar Bass Swap', click: () => sendAction('stage-ghost') },
+        { label: 'Approve Staged Ghost', click: () => sendAction('approve-ghost') },
+        { label: 'Abort Staged Ghost', click: () => sendAction('abort-ghost') },
+        { type: 'separator' },
+        { label: 'MCP Bridge Settings...', click: () => sendAction('open-preferences-ai') },
+      ],
+    },
+    {
+      label: 'Help',
+      submenu: [
+        { label: 'Keyboard Shortcuts & Controllers...', click: () => sendAction('open-preferences-controllers') },
+        { type: 'separator' },
+        {
+          label: 'About CueDeck',
+          click: () => {
+            const iconPath = resolveWindowIconPath();
+            const iconImg = iconPath ? nativeImage.createFromPath(iconPath) : undefined;
+            const win = activeWindow ?? BrowserWindow.getFocusedWindow() ?? undefined;
+            void dialog.showMessageBox(win as BrowserWindow, {
+              type: 'info',
+              title: 'About CueDeck',
+              message: 'CueDeck v0.1.0',
+              detail:
+                'Real-Time Rust Audio Mixing, 4-Stem Isolation & Beat-Quantized AI MCP Workstation\n\nLicense: MIT OR Apache-2.0\nhttps://github.com/Pratham-Solanki911/cuedeck',
+              icon: iconImg && !iconImg.isEmpty() ? iconImg : undefined,
+              buttons: ['OK'],
+            });
+          },
+        },
+      ],
+    },
+  ];
+
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+function createMainWindow(): BrowserWindow {
+  // Enforce COOP/COEP headers so zero-copy SharedArrayBuffer works in Electron renderer
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    callback({
+      responseHeaders: {
+        ...details.responseHeaders,
+        'Cross-Origin-Opener-Policy': ['same-origin'],
+        'Cross-Origin-Embedder-Policy': ['require-corp'],
+      },
+    });
+  });
+
+  const windowIconPath = resolveWindowIconPath();
+  const win = new BrowserWindow({
+    width: 1440,
+    height: 860,
+    minWidth: 1024,
+    minHeight: 640,
+    backgroundColor: '#0e0d0c',
+    icon: windowIconPath,
+    title: 'CueDeck — Live Performance & Mastering Console',
+    autoHideMenuBar: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  win.webContents.setFrameRate(120);
+
+  win.webContents.on('did-finish-load', () => {
+    startTelemetryPump(win);
+  });
+
+  win.on('closed', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      stopTelemetryPump();
+    }
+  });
+
+  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
+  if (devServerUrl) {
+    void win.loadURL(devServerUrl);
+  } else {
+    void win.loadFile(path.join(__dirname, '../dist/index.html'));
+  }
+
+  return win;
+}
+
+void app.whenReady().then(() => {
+  loadPersistedPreferences();
+  registerIpcHandlers();
+  buildNativeApplicationMenu();
+  createMainWindow();
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createMainWindow();
+    }
+  });
+});
+
+app.on('before-quit', () => {
+  stopTelemetryPump();
+  mcpServerHandle?.close();
+  mcpServerHandle = null;
+  nativeEngine = null;
+});
+
+app.on('will-quit', () => {
+  stopTelemetryPump();
+  mcpServerHandle?.close();
+  mcpServerHandle = null;
+  nativeEngine = null;
+  setImmediate(() => {
+    app.exit(0);
+  });
+});
+
+app.on('window-all-closed', () => {
+  stopTelemetryPump();
+  mcpServerHandle?.close();
+  mcpServerHandle = null;
+  nativeEngine = null;
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});

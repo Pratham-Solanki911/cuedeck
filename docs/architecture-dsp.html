@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Architecture and DSP: CueDeck Documentation</title>
+    <meta
+      name="description"
+      content="Systems and DSP reference for CueDeck: 4-thread wait-free rings, SharedTelemetryView layout, WebGPU 4-level mipmaps, 4-stem isolator, LR4 crossovers, and 4x True-Peak limiting."
+    />
+    <link rel="stylesheet" href="./styles.css" />
+    <script defer src="./app.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to content</a>
+
+    <header class="mobile-bar">
+      <a class="brand-lockup" href="./index.html">
+        <svg width="24" height="24" viewBox="0 0 1024 1024" aria-hidden="true">
+          <rect x="64" y="64" width="896" height="896" rx="204" fill="#14171f" stroke="#444c5e" stroke-width="24" />
+          <path d="M 336.64 687.36 A 248 248 0 1 1 687.36 687.36" fill="none" stroke="#22c55e" stroke-width="76" stroke-linecap="round" />
+          <polygon points="492,482 500,234 512,194 524,234 532,482" fill="#f59e0b" />
+          <circle cx="512" cy="512" r="46" fill="#cbd5e1" />
+        </svg>
+        <span class="brand-title">CueDeck</span>
+      </a>
+      <button
+        type="button"
+        class="mobile-menu-btn"
+        data-nav-toggle
+        aria-expanded="false"
+        aria-controls="portal-sidebar"
+      >
+        Menu
+      </button>
+    </header>
+    <div class="drawer-backdrop" data-nav-backdrop></div>
+
+    <div class="portal-shell">
+      <aside id="portal-sidebar" class="sidebar" data-sidebar aria-label="Documentation Navigation">
+        <a class="brand-lockup" href="./index.html">
+          <svg width="32" height="32" viewBox="0 0 1024 1024" aria-hidden="true">
+            <rect x="64" y="64" width="896" height="896" rx="204" fill="#14171f" stroke="#444c5e" stroke-width="24" />
+            <path d="M 336.64 687.36 A 248 248 0 1 1 687.36 687.36" fill="none" stroke="#22c55e" stroke-width="76" stroke-linecap="round" />
+            <polygon points="492,482 500,234 512,194 524,234 532,482" fill="#f59e0b" />
+            <circle cx="512" cy="512" r="46" fill="#cbd5e1" />
+          </svg>
+          <div>
+            <div class="brand-title">CueDeck</div>
+            <div class="brand-version">v0.1.0 Documentation</div>
+          </div>
+        </a>
+
+        <nav class="nav-group" aria-label="Portal Pages">
+          <p class="nav-group-label">Portal</p>
+          <a class="nav-link" href="./index.html">Home and Quickstart</a>
+          <a class="nav-link" href="./user-guide.html">User Guide</a>
+          <a class="nav-link" href="./ai-mcp.html">AI and MCP Bridge</a>
+          <a class="nav-link is-active" href="./architecture-dsp.html" aria-current="page">Architecture and DSP</a>
+          <div class="nav-sub-list">
+            <a class="nav-sub-link" href="#four-thread-model">4-Thread Architecture</a>
+            <a class="nav-sub-link" href="#telemetry-layout">Telemetry and WebGPU</a>
+            <a class="nav-sub-link" href="#stem-isolator">4-Stem Matrix</a>
+            <a class="nav-sub-link" href="#lr4-stretch-echo">LR4, Stretch, Dub Echo</a>
+            <a class="nav-sub-link" href="#bpm-limiter-fft">BPM, Limiter, and FFT</a>
+          </div>
+          <a class="nav-link" href="./contributing.html">Contributing</a>
+        </nav>
+
+        <div class="sidebar-footer">
+          <a href="https://github.com/Pratham-Solanki911/cuedeck/releases/latest">Latest Release</a>
+          <a href="https://github.com/Pratham-Solanki911/cuedeck">GitHub Repository</a>
+          <span>MIT OR Apache-2.0</span>
+        </div>
+      </aside>
+
+      <main id="main-content" class="doc-main">
+        <article class="doc-article is-wide">
+          <h1>Systems and DSP Architecture</h1>
+          <p class="lead">
+            Internal engineering reference for the 4-thread wait-free audio runtime, telemetry memory
+            layout, WebGPU mipmap pipeline, and DSP equations in CueDeck v0.1.0.
+          </p>
+
+          <h2 id="four-thread-model">4-Thread Real-Time Architecture</h2>
+          <p>
+            CueDeck isolates the OS audio callback thread (<strong>Thread 1</strong>) from decoding,
+            file writing, MCP JSON-RPC handling, and 120 FPS WebGPU rendering using lock-free
+            <code>rtrb</code> single-producer/single-consumer ring buffers and atomics.
+          </p>
+
+          <div class="diagram-box" tabindex="0" role="region" aria-label="4-Thread Real-Time Architecture Diagram">
+            <svg viewBox="0 0 820 430" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="CueDeck 4-Thread Real-Time Architecture Diagram">
+              <rect x="20" y="16" width="780" height="78" rx="8" fill="#1b1e24" stroke="#3a3f4a" stroke-width="1.5" />
+              <text x="40" y="44" fill="#f3efe8" font-family="IBM Plex Sans, sans-serif" font-size="15" font-weight="700">Thread 4: Electron Renderer + Dawn WebGPU (120 FPS)</text>
+              <text x="40" y="68" fill="#c6bfb5" font-family="IBM Plex Mono, monospace" font-size="12.5">WGSL_WAVEFORM_SHADER (4-level mipmaps) | 64-slot Float64 telemetry | 64-band FFT + Lissajous scope</text>
+
+              <line x1="250" y1="94" x2="250" y2="128" stroke="#22c55e" stroke-width="2" />
+              <text x="262" y="116" fill="#86efac" font-family="IBM Plex Mono, monospace" font-size="11.5">IPC ArrayBuffer (120 Hz)</text>
+              <line x1="570" y1="94" x2="570" y2="128" stroke="#f59e0b" stroke-width="2" />
+              <text x="582" y="116" fill="#fcd34d" font-family="IBM Plex Mono, monospace" font-size="11.5">Commands / Ghost UI</text>
+
+              <rect x="20" y="128" width="780" height="84" rx="8" fill="#1b1e24" stroke="#3a3f4a" stroke-width="1.5" />
+              <text x="40" y="156" fill="#f3efe8" font-family="IBM Plex Sans, sans-serif" font-size="15" font-weight="700">Thread 3: Electron Main / N-API Control + TransactionManager + MCP</text>
+              <text x="40" y="180" fill="#c6bfb5" font-family="IBM Plex Mono, monospace" font-size="12.5">McpJsonRpcRouter (127.0.0.1:49200/mcp) | MasterVisualAnalyzer (2048-point FFT + Pearson r)</text>
+              <text x="40" y="198" fill="#9c958c" font-family="IBM Plex Mono, monospace" font-size="12">Compiles ScheduledTransaction into Copy AutomationBlock | Polls 96-slot N-API Float64Array</text>
+
+              <line x1="210" y1="212" x2="210" y2="252" stroke="#f59e0b" stroke-width="2" />
+              <text x="220" y="236" fill="#fcd34d" font-family="IBM Plex Mono, monospace" font-size="11.5">rtrb RtCommand (4096 slots) &amp; AutomationBlock (64 slots)</text>
+              <line x1="600" y1="212" x2="600" y2="252" stroke="#22c55e" stroke-width="2" />
+              <text x="610" y="236" fill="#86efac" font-family="IBM Plex Mono, monospace" font-size="11.5">rtrb Telemetry (256 slots) &amp; VisTap</text>
+
+              <rect x="20" y="252" width="780" height="82" rx="8" fill="#1f1812" stroke="#d97706" stroke-width="2" />
+              <text x="40" y="280" fill="#fde68a" font-family="IBM Plex Sans, sans-serif" font-size="15" font-weight="700">Thread 1: Hard-RT Audio Callback (RtEngineCore, 2.67 ms at 128 frames / 48 kHz)</text>
+              <text x="40" y="304" fill="#e5dfd5" font-family="IBM Plex Mono, monospace" font-size="12.5">cpal / WASAPI Exclusive &amp; Shared / CoreAudio / PipeWire / NullClock | Windows MMCSS Pro Audio</text>
+              <text x="40" y="322" fill="#86efac" font-family="IBM Plex Mono, monospace" font-size="12">0 heap allocs | 0 deallocs | 0 mutexes | 0 syscalls (verified across 100,000 callbacks)</text>
+
+              <line x1="250" y1="334" x2="250" y2="366" stroke="#22c55e" stroke-width="2" />
+              <text x="262" y="354" fill="#86efac" font-family="IBM Plex Mono, monospace" font-size="11.5">rtrb LoadedDeckAsset (32 slots)</text>
+              <line x1="530" y1="334" x2="530" y2="366" stroke="#f59e0b" stroke-width="2" />
+              <text x="540" y="354" fill="#fcd34d" font-family="IBM Plex Mono, monospace" font-size="11.5">RetiredAsset (128 slots) &amp; Rec (131,072 frames)</text>
+
+              <rect x="20" y="366" width="780" height="54" rx="8" fill="#1b1e24" stroke="#3a3f4a" stroke-width="1.5" />
+              <text x="40" y="392" fill="#f3efe8" font-family="IBM Plex Sans, sans-serif" font-size="15" font-weight="700">Thread 2: DiskWorkerHandle + RecorderHandle (symphonia + rubato + WAV Writer)</text>
+              <text x="40" y="410" fill="#c6bfb5" font-family="IBM Plex Mono, monospace" font-size="12">Decodes audio, builds 4-level mipmaps, drops retired Arc&lt;DecodedTrack&gt;, writes 16-bit PCM WAV</text>
+            </svg>
+          </div>
+
+          <h2 id="telemetry-layout">Telemetry Memory Map and WebGPU Mipmap Pyramid</h2>
+          <ul>
+            <li>
+              <strong>Native N-API Buffer (<code>crates/opendj-napi/src/lib.rs</code>):</strong>
+              <code>pollTelemetryBuffer()</code> returns a packed <code>96</code>-element
+              <code>Float64Array</code> (<code>16</code> header slots followed by <code>4</code> decks
+              x <code>20</code> slots).
+            </li>
+            <li>
+              <strong>UI Telemetry View (<code>apps/desktop/src/bridge/sharedMemory.ts</code>):</strong>
+              <code>SharedTelemetryView</code> defines <code>64</code> <code>Float64</code> slots
+              (<code>512 bytes</code>: slots <code>0..39</code> for 4 decks x 10 fields and
+              <code>40..59</code> for master BPM, LUFS Integrated/Momentary/Short-Term, dBTP, phase
+              correlation, XRUN count, <code>HumanOverrideBitmask</code>, sample clock, rate,
+              buffer frames, callback <code>p50</code>/<code>p99</code>/<code>max</code> microseconds,
+              <code>OnAirLockMask</code>, and <code>GhostStatusCode</code>).
+              <code>preload.ts</code> copies each frame into a standard <code>ArrayBuffer</code> across
+              Electron's <code>contextBridge</code>.
+            </li>
+            <li>
+              <strong>4-Level Waveform Mipmaps (<code>crates/opendj-waveform/src/lib.rs</code>):</strong>
+              Generated at <code>[128, 512, 4096, 32768]</code> samples per texel. Each texel packs
+              <code>6</code> <code>f32</code> values (<code>[min_amp, max_amp, low_rms, mid_rms, high_rms, peak_env]</code>)
+              into <code>packed_f32</code> for WGSL storage buffers plus <code>4</code> half-floats
+              in <code>rgba16f_spectral</code>.
+            </li>
+          </ul>
+
+          <h2 id="stem-isolator">Real-Time 4-Stem Isolator (<code>RtStemIsolator</code>)</h2>
+          <p>
+            Implemented in <code>crates/opendj-dsp/src/stems_rt.rs</code> using double-precision
+            Direct Form II Transposed biquads:
+          </p>
+          <ol>
+            <li>
+              <strong>Phase-Aligned <code>200 Hz</code> LR4 Split:</strong> Decomposes stereo frame
+              <code>[L, R]</code> into <code>low</code> and <code>high</code> branches satisfying
+              <code>low + high == AP2(200 Hz, [L, R])</code>.
+            </li>
+            <li>
+              <strong>Fast/Slow Envelope Transient Masks:</strong> Compares <code>1.5 ms</code> fast
+              attack against <code>35 ms</code> slow baseline with <code>12 ms</code> release on both
+              bands to form <code>m_trans</code> (<code>[0, 1]</code>) and <code>m_kick</code>
+              (<code>[0, 0.85]</code>).
+            </li>
+            <li>
+              <strong>Complementary Decomposition:</strong>
+              <ul>
+                <li><code>S_drums = m_kick * low + m_trans * high</code></li>
+                <li><code>S_bass = (1 - m_kick) * low</code></li>
+                <li><code>H_sust = (1 - m_trans) * high</code></li>
+                <li><code>S_vocals = BPF(250 Hz..4500 Hz, 0.5 * (H_sust_L + H_sust_R))</code></li>
+                <li><code>S_other = H_sust - S_vocals</code></li>
+              </ul>
+            </li>
+            <li>
+              <strong>Identity Guarantee:</strong> <code>S_drums + S_bass + S_vocals + S_other</code>
+              equals <code>AP2(200 Hz, [L, R])</code> within <code>1e-5</code>. When all four gains
+              equal <code>1.0 +- 1e-4</code>, <code>process_frame</code> outputs the exact input
+              frame untouched (<code>0.0 dB</code> null).
+            </li>
+          </ol>
+
+          <h2 id="lr4-stretch-echo">LR4 Isolator EQ, Time-Stretch, and Dub Echo</h2>
+          <ul>
+            <li>
+              <strong>LR4 <code>24 dB/octave</code> EQ (<code>crates/opendj-dsp/src/eq_lr4.rs</code>):</strong>
+              Cascades 2nd-order Butterworth filters (<code>Q = 1/sqrt(2)</code>) at
+              <code>250 Hz</code> and <code>2500 Hz</code> (user-tunable) and inserts a 2nd-order
+              Butterworth all-pass filter on the Low branch tuned to the Mid/High crossover. Unity sum
+              error stays within <code>+-0.005 dB</code>; gains taper smoothly to absolute
+              <code>0.0</code> at <code>&lt;= -90 dB</code> or kill engage.
+            </li>
+            <li>
+              <strong>Signalsmith Stretch &amp; Cubic Hermite Scrub (<code>crates/opendj-dsp/src/stretch.rs</code>):</strong>
+              Wraps MIT-licensed C++17 <code>SignalsmithStretch&lt;float&gt;</code> with
+              <code>split_computation = true</code> for Keylock and formant-preserved pitch shifting,
+              falling back to 4-point Catmull-Rom / Cubic Hermite interpolation for
+              <code>[-8.0x, +8.0x]</code> vinyl scrubbing, <code>-1.0x</code> Censor reverse, and
+              <code>450 ms</code> Vinyl Brake.
+            </li>
+            <li>
+              <strong><code>3/16</code> Dotted Dub Echo (<code>crates/opendj-dsp/src/dub_echo.rs</code>):</strong>
+              Pre-allocates <code>192,000</code> frames per deck (<code>2.0 s</code> at
+              <code>96 kHz</code>). Delay tracks <code>0.75 * 60 / BPM</code> seconds through a
+              <code>25 ms</code> smoother, ping-ponging Left to Right through a <code>260 Hz</code>
+              HPF, <code>4.2 kHz</code> LPF, and <code>tanh(x) * 0.58</code> feedback limiting.
+            </li>
+          </ul>
+
+          <h2 id="bpm-limiter-fft">BPM Detection, 4x True-Peak Limiter, and 2048-Point FFT</h2>
+          <ul>
+            <li>
+              <strong>Sub-Harmonic-Immune 4/4 Comb BPM Detector (<code>opendj-waveform</code>):</strong>
+              Extracts half-wave 3-band onset flux at <code>375 Hz</code> (<code>128</code>
+              samples/texel at <code>48 kHz</code>), detrends with a <code>+-0.35 s</code> moving
+              average, scores lags across <code>75 BPM</code> to <code>175 BPM</code> with a 4/4 comb
+              filter, verifies <code>1.5x</code> and <code>2.0x</code> pulse alignment when candidates
+              fall below <code>108 BPM</code>, and refines via parabolic interpolation.
+            </li>
+            <li>
+              <strong><code>64-bit f64</code> Summing &amp; <code>4x</code> True-Peak Limiter (<code>crates/opendj-dsp/src/limiter.rs</code>):</strong>
+              Sums all decks in <code>f64</code>, measures inter-sample peaks with an 8-tap
+              Hann-Blackman windowed-sinc FIR interpolator at <code>0.25</code>, <code>0.50</code>,
+              and <code>0.75</code> fractional phases, and enforces <code>-1.0 dBTP</code> default
+              ceiling over a <code>3.0 ms</code> lookahead ring (<code>512</code> frames max).
+            </li>
+            <li>
+              <strong>2048-Point Cooley-Tukey FFT (<code>crates/opendj-engine/src/analyzer.rs</code>):</strong>
+              Packs stereo <code>L</code> and <code>R</code> into real and imaginary lanes of a single
+              <code>2048-point</code> Hann-windowed radix-2 FFT, separates <code>X_L</code> and
+              <code>X_R</code> via conjugate symmetry, bins to <code>64</code> log-spaced bands
+              (<code>20 Hz</code> to <code>20 kHz</code>), and computes sliding Pearson correlation.
+            </li>
+          </ul>
+
+          <nav class="doc-pager" aria-label="Page Navigation">
+            <a class="pager-link" href="./ai-mcp.html">
+              <span class="pager-dir">Previous</span>
+              <span class="pager-title">AI and MCP Bridge</span>
+            </a>
+            <a class="pager-link" href="./contributing.html">
+              <span class="pager-dir">Next</span>
+              <span class="pager-title">Contributing</span>
+            </a>
+          </nav>
+        </article>
+      </main>
+    </div>
+  </body>
+</html>

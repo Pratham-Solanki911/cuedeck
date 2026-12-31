@@ -1,0 +1,21 @@
+[package]
+name = "opendj-napi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Node.js / Electron native addon (napi-rs) bridging the headless CueDeck Rust audio engine and 4-level WebGPU waveform mipmaps"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi.workspace = true
+napi-derive.workspace = true
+opendj-dsp.workspace = true
+opendj-engine.workspace = true
+opendj-waveform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+napi-build.workspace = true

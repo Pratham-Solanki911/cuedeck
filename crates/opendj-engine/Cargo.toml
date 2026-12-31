@@ -1,0 +1,21 @@
+[package]
+name = "opendj-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "5-thread hard-real-time DJ audio engine, CDJ/turntablist state machine, lock-free rtrb IPC, master FFT/vectorscope analyzer, WAV recorder, and symphonia/rubato disk decoder for CueDeck"
+
+[dependencies]
+cpal.workspace = true
+opendj-dsp.workspace = true
+opendj-waveform.workspace = true
+rtrb.workspace = true
+rubato.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
+windows-sys.workspace = true

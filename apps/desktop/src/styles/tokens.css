@@ -1,0 +1,190 @@
+/* Single Token Source of Truth: OpenDJ Calibrated Warm-Obsidian Dark Studio Surface */
+
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Typography — Self-hosted IBM Plex Sans & IBM Plex Mono, strictly weights 400 & 700 */
+  --font-ui: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+  --weight-regular: 400;
+  --weight-bold: 700;
+
+  /* Spacing Ladder (--space-3xs 2px through --space-4xl 144px) */
+  --space-3xs: 2px;
+  --space-2xs: 4px;
+  --space-xs: 6px;
+  --space-sm: 8px;
+  --space-md: 12px;
+  --space-lg: 16px;
+  --space-xl: 24px;
+  --space-2xl: 32px;
+  --space-3xl: 64px;
+  --space-4xl: 144px;
+
+  /* Geometry Invariants */
+  --rail-height: 40px;
+  --mixer-fixed-width: 280px;
+  --mixer-4deck-width: 368px;
+  --container-max-width: 1600px;
+  --crate-row-height: 28px;
+  --crate-tray-open: 48px;
+  --crate-tray-collapsed: 24px;
+  --timeline-footer-height: 60px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+
+  /* Motion Timing */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
+  --dur-fast: 90ms;
+  --dur-med: 180ms;
+
+  /* Single Calibrated Warm-Obsidian Dark Studio Hardware Tokens (60 deg Hue) */
+  --surface-void: oklch(0.12 0.006 60);
+  --surface-chassis: oklch(0.138 0.007 60);
+  --surface-panel: oklch(0.165 0.007 60);
+  --surface-control: oklch(0.205 0.008 60);
+  --surface-elevated: oklch(0.255 0.009 60);
+
+  /* Tonal Depth & Specular Hairlines (replaces wireframe box-in-box borders) */
+  --specular-hairline: inset 0 1px 0 oklch(1 0 0 / 0.05);
+  --shadow-popover: 0 14px 34px oklch(0.05 0.005 60 / 0.72), 0 0 0 1px oklch(0.29 0.010 60);
+  --backdrop-scrim: oklch(0.06 0.005 60 / 0.68);
+
+  /* Semantic Surface Aliases */
+  --surface-well: var(--surface-void);
+  --surface-booth: var(--surface-chassis);
+  --surface-deck: var(--surface-panel);
+  --surface-raised: var(--surface-control);
+
+  --border-hairline: oklch(0.25 0.009 60);
+  --border-control: oklch(0.36 0.011 60);
+  --border-strong: oklch(0.48 0.012 60);
+
+  --ink-primary: oklch(0.93 0.008 75);
+  --ink-secondary: oklch(0.74 0.010 70);
+  --ink-muted: oklch(0.60 0.009 65);
+  --color-accent-ink: oklch(0.12 0.006 60);
+
+  /* De-Collided Functional Accents (<5% viewport pixels saturated) */
+  --accent-cue: oklch(0.74 0.175 62);
+  --accent-play: oklch(0.76 0.165 148);
+  --accent-sync: oklch(0.78 0.125 220);
+  --accent-slip: oklch(0.68 0.195 32);
+  --accent-ai-ghost: oklch(0.74 0.135 300);
+
+  /* High-Contrast Foreground Ink Tokens (>= 7.5:1 over Dark -soft pills) */
+  --accent-cue-ink: oklch(0.86 0.145 62);
+  --accent-play-ink: oklch(0.86 0.145 148);
+  --accent-sync-ink: oklch(0.87 0.110 220);
+  --accent-slip-ink: oklch(0.84 0.155 32);
+  --accent-ai-ghost-ink: oklch(0.86 0.120 300);
+  --alert-clip-ink: oklch(0.84 0.165 26);
+
+  --meter-nominal: oklch(0.72 0.155 148);
+  --meter-headroom: oklch(0.78 0.165 78);
+  --alert-clip: oklch(0.63 0.225 26);
+
+  /* Translucent Functional Tints */
+  --accent-cue-soft: oklch(0.74 0.175 62 / 0.18);
+  --accent-play-soft: oklch(0.76 0.165 148 / 0.18);
+  --accent-sync-soft: oklch(0.78 0.125 220 / 0.18);
+  --accent-slip-soft: oklch(0.68 0.195 32 / 0.20);
+  --accent-ghost-soft: oklch(0.74 0.135 300 / 0.18);
+  --alert-clip-soft: oklch(0.63 0.225 26 / 0.22);
+  --selection-bg: oklch(0.74 0.175 62 / 0.28);
+
+  /* Okabe-Ito 4-Stem & 3-Band Spectral Tokens (Delta L >= 0.09) */
+  --stem-bass: oklch(0.54 0.155 255);
+  --stem-drums: oklch(0.64 0.185 38);
+  --stem-other: oklch(0.73 0.115 190);
+  --stem-vocals: oklch(0.84 0.145 92);
+
+  --wave-low: oklch(0.62 0.195 32);
+  --wave-mid: oklch(0.77 0.145 85);
+  --wave-high: oklch(0.87 0.090 225);
+
+  /* Phrase Band Tints */
+  --phrase-intro: oklch(0.62 0.110 225 / 0.28);
+  --phrase-build: oklch(0.74 0.155 75 / 0.28);
+  --phrase-drop: oklch(0.64 0.185 32 / 0.34);
+  --phrase-break: oklch(0.72 0.120 300 / 0.26);
+  --phrase-outro: oklch(0.72 0.145 148 / 0.28);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--surface-chassis);
+  color: var(--ink-primary);
+  font-family: var(--font-ui);
+  font-weight: var(--weight-regular);
+  font-size: 13px;
+  line-height: 1.4;
+  font-synthesis: none;
+  overflow-x: clip;
+  overscroll-behavior: contain;
+  scrollbar-color: var(--border-control) var(--surface-void);
+  scrollbar-width: thin;
+  -webkit-font-smoothing: antialiased;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background-color: var(--surface-void);
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: var(--border-control);
+  border-radius: 3px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--border-strong);
+}
+
+*::-webkit-scrollbar-corner {
+  background-color: var(--surface-void);
+}
+
+::selection {
+  background-color: var(--selection-bg);
+  color: var(--ink-primary);
+}
+
+button,
+input,
+textarea {
+  caret-color: var(--accent-cue);
+  accent-color: var(--accent-cue);
+  font-family: var(--font-ui);
+  font-weight: var(--weight-regular);
+  font-synthesis: none;
+}
+
+/* Instant :focus-visible ring (never fades in) */
+:focus-visible {
+  outline: 2px solid var(--accent-cue);
+  outline-offset: 1px;
+  transition: none;
+}
+
+/* Strictly Tabular Numeric Telemetry Only */
+.telemetry-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1, 'zero' 1;
+}

@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const assert = require('node:assert');
+const { OpenDjEngine } = require('./index.js');
+
+function ensureFixtureWav(preferredPath, fallbackName, bpm, toneHz) {
+  if (fs.existsSync(preferredPath)) {
+    return { filePath: preferredPath, temp: false };
+  }
+  const sr = 48000;
+  const durationSec = 8;
+  const totalFrames = sr * durationSec;
+  const dataBytes = totalFrames * 4;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write('WAVEfmt ', 8);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(2, 22);
+  buf.writeUInt32LE(sr, 24);
+  buf.writeUInt32LE(sr * 4, 28);
+  buf.writeUInt16LE(4, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(dataBytes, 40);
+
+  const fpb = Math.round((60 * sr) / bpm);
+  for (let n = 0; n < totalFrames; n++) {
+    const t = n / sr;
+    const tb = (n % fpb) / sr;
+    const kick = Math.exp(-tb * 26) * Math.sin(2 * Math.PI * 62 * tb);
+    const tone = 0.25 * Math.sin(2 * Math.PI * toneHz * t);
+    const s = Math.max(-1, Math.min(1, 0.65 * kick + tone));
+    const i16 = Math.round(s * 32767);
+    buf.writeInt16LE(i16, 44 + n * 4);
+    buf.writeInt16LE(i16, 44 + n * 4 + 2);
+  }
+  const outPath = path.join(os.tmpdir(), fallbackName);
+  fs.writeFileSync(outPath, buf);
+  return { filePath: outPath, temp: true };
+}
+
+async function main() {
+  const devices = OpenDjEngine.enumerateAudioDevices();
+  console.log('Enumerated Audio Devices:', devices.length, devices.map((d) => d.name));
+  assert(Array.isArray(devices), 'devices array');
+
+  const engine = new OpenDjEngine({
+    sampleRate: 48000,
+    bufferFrames: 128,
+    preferHardwareAudio: true,
+    requireExplicitApprove: true,
+  });
+
+  const fx1 = ensureFixtureWav(
+    path.resolve(__dirname, '..', '..', '..', 'tracks', 'track1.wav'),
+    'cuedeck_smoke_a.wav',
+    128.0,
+    220.0
+  );
+  const fx2 = ensureFixtureWav(
+    path.resolve(__dirname, '..', '..', '..', 'tracks', 'track2.wav'),
+    'cuedeck_smoke_b.wav',
+    126.0,
+    330.0
+  );
+  const t1Path = fx1.filePath;
+  const t2Path = fx2.filePath;
+
+  const [loadedA, loadedB] = await Promise.all([
+    engine.loadTrack('A', t1Path, true),
+    engine.loadTrack('B', t2Path, true),
+  ]);
+
+  console.log(
+    'Loaded Deck A:',
+    loadedA.metadata.title,
+    '| BPM:',
+    loadedA.detectedBpm.toFixed(2),
+    '| LUFS:',
+    loadedA.metadata.integratedLufs.toFixed(2),
+    '| Trim dB:',
+    loadedA.metadata.autogainTrimDb.toFixed(2),
+    '| Mipmaps:',
+    loadedA.mipmaps.map(
+      (m) =>
+        `L${m.level}(${m.samplesPerTexel}spt):${m.texelCount}[f32=${m.packedF32.length},rgba16f=${m.rgba16fSpectral.length}]`
+    )
+  );
+  console.log(
+    'Loaded Deck B:',
+    loadedB.metadata.title,
+    '| BPM:',
+    loadedB.detectedBpm.toFixed(2),
+    '| LUFS:',
+    loadedB.metadata.integratedLufs.toFixed(2),
+    '| Trim dB:',
+    loadedB.metadata.autogainTrimDb.toFixed(2),
+    '| Mipmaps:',
+    loadedB.mipmaps.map((m) => `L${m.level}(${m.samplesPerTexel}spt):${m.texelCount}`)
+  );
+
+  assert.strictEqual(loadedA.mipmaps.length, 4);
+  assert.deepStrictEqual(
+    loadedA.mipmaps.map((m) => m.samplesPerTexel),
+    [128, 512, 4096, 32768]
+  );
+  assert(loadedA.mipmaps[0].packedF32 instanceof Float32Array);
+  assert.strictEqual(loadedA.mipmaps[0].packedF32.length, loadedA.mipmaps[0].texelCount * 6);
+  assert(loadedA.mipmaps[0].rgba16fSpectral instanceof Uint16Array);
+  assert.strictEqual(loadedA.mipmaps[0].rgba16fSpectral.length, loadedA.mipmaps[0].texelCount * 4);
+  assert(Array.isArray(loadedA.phrases) && loadedA.phrases.length >= 1, 'real phrases array');
+  console.log('Deck A Phrases:', loadedA.phrases.map((p) => p.label));
+
+  const recPath = path.join(os.tmpdir(), 'opendj_napi_smoke_rec.wav');
+  try { fs.unlinkSync(recPath); } catch {}
+  engine.startRecording(recPath);
+  assert.strictEqual(engine.isRecording, true);
+
+  await new Promise((r) => setTimeout(r, 50));
+
+  engine.dispatchCommand({ type: 'set_pitch_ratio', deck: 'deck_a', ratio: 1.02 });
+  engine.dispatchCommand({ type: 'set_key_lock', deck: 'deck_a', enabled: true });
+  engine.dispatchCommand({ type: 'set_stem_gain', deck: 'deck_a', stem: 'bass', gain: 0.0 });
+  engine.dispatchCommand({ type: 'set_dub_echo_send', deck: 'deck_a', send: 0.35 });
+  engine.dispatchCommand({ type: 'play_toggle', deck: 'deck_a', shift_override: true });
+  engine.dispatchCommand({ type: 'auto_loop', deck: 'deck_a', beats: 4.0 });
+
+  const staged = engine.stageTransaction({
+    tx_id: 'node_smoke_tx1',
+    anchor: { reference_deck: 'deck_a', bar: 4, beat: 1, quantize_grid: 'bar' },
+    envelopes: [
+      { target: 'deck_b.transport', start_beat_offset: 0.0, op: 'play' },
+      {
+        target: 'deck_b.fader',
+        start_beat_offset: 0.0,
+        duration_beats: 8.0,
+        from: 0.0,
+        to: 1.0,
+        curve: 's_curve',
+      },
+    ],
+  });
+  assert.strictEqual(staged.status, 'staged', 'must stage without auto-arming by default');
+  engine.approveTransaction('node_smoke_tx1');
+
+  await new Promise((r) => setTimeout(r, 300));
+
+  const vis = engine.pollVisualAnalysis();
+  assert(vis.spectrumDb instanceof Float32Array && vis.spectrumDb.length === 64);
+  assert(vis.vectorscopePairs instanceof Float32Array && vis.vectorscopePairs.length === 256);
+  assert(
+    typeof vis.phaseCorrelation === 'number' &&
+      vis.phaseCorrelation >= -1 &&
+      vis.phaseCorrelation <= 1 &&
+      Math.abs(vis.phaseCorrelation) > 0.01,
+    `Expected live non-zero phaseCorrelation while playing, got ${vis.phaseCorrelation}`
+  );
+  assert(engine.recordedSeconds > 0, 'recordedSeconds must advance while recording');
+
+  const recSummary = engine.stopRecording();
+  assert.strictEqual(engine.isRecording, false);
+  assert(recSummary.totalFrames > 0 && recSummary.dataBytes > 0);
+  const wavStat = fs.statSync(recPath);
+  assert.strictEqual(wavStat.size, recSummary.dataBytes + 44);
+  try { fs.unlinkSync(recPath); } catch {}
+
+  const flatBuf = engine.pollTelemetryBuffer();
+  assert(flatBuf instanceof Float64Array && flatBuf.length === 96);
+  const snap = engine.getSnapshot();
+  console.log(
+    'Live Telemetry Snapshot:',
+    JSON.stringify({
+      backend: snap.telemetry.backend_mode,
+      sample_clock: snap.telemetry.sample_clock,
+      callbacks: snap.telemetry.callbacks_executed,
+      xruns: snap.telemetry.xruns,
+      latency_us: snap.latency_us,
+      phase_correlation: Number(vis.phaseCorrelation.toFixed(3)),
+      deckA_playhead: Math.round(snap.telemetry.decks[0].playhead_sample),
+      deckA_transport: snap.telemetry.decks[0].transport,
+      deckA_on_air_locked: snap.telemetry.decks[0].on_air_locked,
+      master_peak_dbfs: Number(snap.telemetry.master_peak_dbfs.toFixed(2)),
+      master_dbtp: Number(snap.telemetry.master_true_peak_dbtp.toFixed(2)),
+      ghost_tx_status: snap.ghost_transactions.map((t) => ({
+        id: t.spec.tx_id,
+        status: t.status,
+      })),
+    })
+  );
+  assert.strictEqual(snap.telemetry.xruns, 0);
+  assert(snap.telemetry.decks[0].playhead_sample > 0);
+
+  const nullMode = engine.setAudioBackendMode('null_clock');
+  assert.strictEqual(nullMode, 'null_clock');
+  const backShared = engine.setAudioBackendMode('wasapi_shared');
+  assert(['wasapi_shared', 'wasapi_exclusive', 'core_audio', 'pipe_wire_alsa', 'null_clock'].includes(backShared));
+
+  engine.dispatchCommand({ type: 'panic_override' });
+  await new Promise((r) => setTimeout(r, 40));
+  const postPanic = engine.getSnapshot();
+  assert.strictEqual(postPanic.telemetry.manual_override_active, true);
+  if (fx1.temp) { try { fs.unlinkSync(fx1.filePath); } catch {} }
+  if (fx2.temp) { try { fs.unlinkSync(fx2.filePath); } catch {} }
+  console.log('Node .node Addon Smoke Test PASSED!');
+  process.exit(0);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

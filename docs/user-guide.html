@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>User Guide: CueDeck Documentation</title>
+    <meta
+      name="description"
+      content="Complete CueDeck operator manual: first 5 minutes, Split-Cue setup, CDJ Cue/Play interlocks, 4-stem pads, BS.1770-4 scopes, Arrange exports, and QWERTY shortcuts."
+    />
+    <link rel="stylesheet" href="./styles.css" />
+    <script defer src="./app.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to content</a>
+
+    <header class="mobile-bar">
+      <a class="brand-lockup" href="./index.html">
+        <svg width="24" height="24" viewBox="0 0 1024 1024" aria-hidden="true">
+          <rect x="64" y="64" width="896" height="896" rx="204" fill="#14171f" stroke="#444c5e" stroke-width="24" />
+          <path d="M 336.64 687.36 A 248 248 0 1 1 687.36 687.36" fill="none" stroke="#22c55e" stroke-width="76" stroke-linecap="round" />
+          <polygon points="492,482 500,234 512,194 524,234 532,482" fill="#f59e0b" />
+          <circle cx="512" cy="512" r="46" fill="#cbd5e1" />
+        </svg>
+        <span class="brand-title">CueDeck</span>
+      </a>
+      <button
+        type="button"
+        class="mobile-menu-btn"
+        data-nav-toggle
+        aria-expanded="false"
+        aria-controls="portal-sidebar"
+      >
+        Menu
+      </button>
+    </header>
+    <div class="drawer-backdrop" data-nav-backdrop></div>
+
+    <div class="portal-shell">
+      <aside id="portal-sidebar" class="sidebar" data-sidebar aria-label="Documentation Navigation">
+        <a class="brand-lockup" href="./index.html">
+          <svg width="32" height="32" viewBox="0 0 1024 1024" aria-hidden="true">
+            <rect x="64" y="64" width="896" height="896" rx="204" fill="#14171f" stroke="#444c5e" stroke-width="24" />
+            <path d="M 336.64 687.36 A 248 248 0 1 1 687.36 687.36" fill="none" stroke="#22c55e" stroke-width="76" stroke-linecap="round" />
+            <polygon points="492,482 500,234 512,194 524,234 532,482" fill="#f59e0b" />
+            <circle cx="512" cy="512" r="46" fill="#cbd5e1" />
+          </svg>
+          <div>
+            <div class="brand-title">CueDeck</div>
+            <div class="brand-version">v0.1.0 Documentation</div>
+          </div>
+        </a>
+
+        <nav class="nav-group" aria-label="Portal Pages">
+          <p class="nav-group-label">Portal</p>
+          <a class="nav-link" href="./index.html">Home and Quickstart</a>
+          <a class="nav-link is-active" href="./user-guide.html" aria-current="page">User Guide</a>
+          <div class="nav-sub-list">
+            <a class="nav-sub-link" href="#part-1-first-5-minutes">Part 1: First 5 Minutes</a>
+            <a class="nav-sub-link" href="#part-2-live-performance">Part 2: Live Performance</a>
+            <a class="nav-sub-link" href="#part-3-mastering-arrange">Part 3: Metering and Arrange</a>
+            <a class="nav-sub-link" href="#part-4-keyboard-reference">Part 4: QWERTY Reference</a>
+          </div>
+          <a class="nav-link" href="./ai-mcp.html">AI and MCP Bridge</a>
+          <a class="nav-link" href="./architecture-dsp.html">Architecture and DSP</a>
+          <a class="nav-link" href="./contributing.html">Contributing</a>
+        </nav>
+
+        <div class="sidebar-footer">
+          <a href="https://github.com/Pratham-Solanki911/cuedeck/releases/latest">Latest Release</a>
+          <a href="https://github.com/Pratham-Solanki911/cuedeck">GitHub Repository</a>
+          <span>MIT OR Apache-2.0</span>
+        </div>
+      </aside>
+
+      <main id="main-content" class="doc-main">
+        <article class="doc-article is-wide">
+          <h1>CueDeck User Guide</h1>
+          <p class="lead">
+            Operator manual for bedroom setups, club CDJ workflows, real-time 4-stem mixing,
+            broadcast metering, and offline transition exports.
+          </p>
+
+          <h2 id="part-1-first-5-minutes">Part 1: First 5 Minutes (Bedroom and Laptop Setup)</h2>
+
+          <h3>Importing Tracks and Using Quick Crate</h3>
+          <p>
+            CueDeck decodes <code>.wav</code>, <code>.mp3</code>, <code>.flac</code>, <code>.ogg</code>,
+            and <code>.m4a</code> audio files off the audio thread using <code>symphonia</code> and
+            resamples them to the active engine sample rate (<code>48 kHz</code> default) with
+            <code>rubato</code>.
+          </p>
+          <ol>
+            <li>
+              Open <strong>Library</strong> (<kbd>F1</kbd>) or import files directly with
+              <kbd>Ctrl</kbd>+<kbd>O</kbd> (<kbd>Cmd</kbd>+<kbd>O</kbd> on macOS), or add a watched
+              music directory in <strong>Preferences</strong> under <strong>Library &amp; Recording</strong>.
+            </li>
+            <li>
+              On decode, CueDeck analyzes <code>ITU-R BS.1770-4</code> Integrated Loudness
+              (<code>-14.0 LUFS</code> auto-gain target, clamped at <code>+9.0 dB</code> max boost),
+              detects BPM (<code>75</code> to <code>175 BPM</code>) and downbeat phase, segments
+              phrases (<code>Intro</code>, <code>Build</code>, <code>Drop</code>,
+              <code>Breakdown</code>, <code>Outro</code>), and builds a 4-level GPU mipmap pyramid.
+            </li>
+            <li>
+              In <strong>Perform</strong> (<kbd>F2</kbd>), press <kbd>Tab</kbd> to toggle the
+              <strong>Quick Crate</strong> drawer. Select a track and press
+              <kbd>Shift</kbd>+<kbd>Left Arrow</kbd> to load the left deck or
+              <kbd>Shift</kbd>+<kbd>Right Arrow</kbd> to load the right deck.
+            </li>
+          </ol>
+
+          <h3>3.5 mm Split-Cue Mono Splitter Setup</h3>
+          <p>
+            When performing on a laptop without a multi-channel USB audio interface, plug a passive
+            <code>3.5 mm</code> stereo-to-dual-mono TRS DJ splitter cable into the headphone jack.
+            Connect the Left leg to your speakers and the Right leg to your headphones.
+          </p>
+          <p>
+            Open <strong>Preferences</strong> (<kbd>Ctrl</kbd>+<kbd>,</kbd>), stay on
+            <strong>Audio &amp; Routing</strong>, and check <strong>Split-Cue Mono (Master Left -3 dB / PFL Right)</strong>.
+            Inside <code>SplitCueMatrix</code>, Master L/R sums to mono at <code>-3.01 dB</code> on
+            Physical Left and PFL Cue L/R sums to mono at <code>-3.01 dB</code> on Physical Right.
+            Press <kbd>F</kbd> (Deck A) or <kbd>;</kbd> (Deck B) to audition tracks in your headphones
+            before bringing up the channel fader.
+          </p>
+
+          <h3>Camelot Harmonic Badges</h3>
+          <p>
+            Each deck header displays a Camelot key badge (such as <code>8A</code> or
+            <code>9A</code>). Compatible harmonic pairs highlight when the two loaded decks share the
+            same key (<code>8A</code> with <code>8A</code>), move one step around the wheel
+            (<code>8A</code> with <code>7A</code> or <code>9A</code>), or switch relative major/minor
+            mode (<code>8A</code> with <code>8B</code>). Toggle <strong>KEY</strong>
+            (<kbd>Shift</kbd>+<kbd>D</kbd> or <kbd>Shift</kbd>+<kbd>L</kbd>) to lock musical pitch
+            during tempo adjustments via <code>Signalsmith Stretch</code>.
+          </p>
+
+          <h3>Beatmatching: Sync vs. Manual Jog Platter</h3>
+          <ul>
+            <li>
+              <strong>Beat Sync (<kbd>D</kbd> / <kbd>L</kbd>):</strong> Single press engages
+              tempo and beat-phase sync to the Master deck. Double-tapping within <code>300 ms</code>
+              promotes that deck to <strong>MST</strong>. If software sync shifts the tempo away from
+              your physical hardware slider, <strong>Soft Takeover</strong> holds the audio steady until
+              you move the slider within <code>0.15%</code> of the software value.
+            </li>
+            <li>
+              <strong>Outer Platter Rim (&gt;= 72% radius) and Bend Buttons:</strong> Applies
+              temporary pitch nudge without moving the tempo slider.
+            </li>
+            <li>
+              <strong>Center Platter (&lt; 72% radius):</strong> Engages vinyl scratch across
+              <code>[-8.0x, +8.0x]</code> using 4-point cubic Hermite interpolation, with a
+              <code>180 ms</code> exponential inertia release when flicked.
+            </li>
+          </ul>
+
+          <h3>On-Air Lock Protection</h3>
+          <p>
+            <strong>On-Air Lock</strong> (top rail <strong>LOCK</strong> button, enabled by default)
+            blocks accidental track loads, pauses, or CUE jumps on any deck that is playing
+            (<code>PLAYING_LATCHED</code>) with audible weight above <code>5%</code>
+            (<code>channelFader * crossfaderWeight &gt; 0.05</code>). Hold <kbd>Shift</kbd> while
+            pressing Play, CUE, or loading a track to override intentionally.
+          </p>
+
+          <h2 id="part-2-live-performance">Part 2: Live Performance and Stem Mixing</h2>
+
+          <h3>CDJ Cue and Play Interlock State Machine</h3>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="CDJ Cue and Play Interlock State Machine">
+            <table>
+              <thead>
+                <tr>
+                  <th>Current State</th>
+                  <th>Action</th>
+                  <th>Resulting Behavior</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>STOPPED_AT_CUE</code></td>
+                  <td>Hold <strong>CUE</strong> (<kbd>S</kbd> / <kbd>K</kbd>)</td>
+                  <td>Enters <code>CUE_PREVIEW_HOLD</code> and plays from <code>cue_sample</code>.</td>
+                </tr>
+                <tr>
+                  <td><code>CUE_PREVIEW_HOLD</code></td>
+                  <td>Release <strong>CUE</strong></td>
+                  <td>Returns to <code>cue_sample</code> with a <code>2 ms</code> de-click ramp and stops.</td>
+                </tr>
+                <tr>
+                  <td><code>CUE_PREVIEW_HOLD</code></td>
+                  <td>Tap <strong>PLAY</strong> (<kbd>A</kbd> / <kbd>J</kbd>) while holding <strong>CUE</strong></td>
+                  <td>Latches into <code>PLAYING_LATCHED</code>; releasing <strong>CUE</strong> keeps playing.</td>
+                </tr>
+                <tr>
+                  <td><code>PAUSED_AWAY</code></td>
+                  <td>Tap <strong>CUE</strong></td>
+                  <td>Stores current position (snapped within <code>+-50 ms</code> if Quantize is on) as new <code>cue_sample</code>.</td>
+                </tr>
+                <tr>
+                  <td><code>PLAYING_LATCHED</code></td>
+                  <td><kbd>Shift</kbd> + <strong>CUE</strong></td>
+                  <td><strong>Stutter Cue:</strong> Re-triggers from <code>cue_sample</code> with a <code>2 ms</code> equal-power overlap and zero mute gap.</td>
+                </tr>
+                <tr>
+                  <td>Any non-locked state</td>
+                  <td><kbd>Alt</kbd> + <strong>CUE</strong></td>
+                  <td><strong>CUP:</strong> Holds at <code>cue_sample</code> and launches into <code>PLAYING_LATCHED</code> on release.</td>
+                </tr>
+                <tr>
+                  <td><code>PLAYING_LATCHED</code></td>
+                  <td>Tap <strong>PLAY</strong> (Vinyl mode ON)</td>
+                  <td><code>450 ms</code> Vinyl Brake to pause; tapping Play mid-brake triggers <code>180 ms</code> spinup.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Auto-Loops, Slip Mode, and Censor Reverse</h3>
+          <ul>
+            <li>
+              <strong>Auto-Loop (<kbd>T</kbd> / <kbd>Y</kbd> or <code>4</code> pad):</strong>
+              Engages a <code>4-beat</code> loop snapped to the beatgrid when Quantize is active
+              (<code>10 ms</code> hard minimum floor). Drag or click <strong>IN</strong> /
+              <strong>OUT</strong> to adjust loop bounds live.
+            </li>
+            <li>
+              <strong>Loop Halve / Double (<kbd>Z</kbd>/<kbd>X</kbd> and <kbd>M</kbd>/<kbd>,</kbd>):</strong>
+              Scales active loops down to <code>1/32</code> beat or up to <code>64</code> beats.
+            </li>
+            <li>
+              <strong>Slip Mode (<kbd>Shift</kbd>+<kbd>F</kbd> / <kbd>Shift</kbd>+<kbd>;</kbd>):</strong>
+              Keeps a secondary Signal Vermilion playhead running at <code>1.0x</code> tempo beneath
+              scratches or loop rolls, snapping back with a <code>4 ms</code> de-click ramp on release.
+            </li>
+            <li>
+              <strong>Censor Reverse (<kbd>Alt</kbd>+<kbd>R</kbd> / <kbd>Alt</kbd>+<kbd>U</kbd>):</strong>
+              Plays backward at <code>-1.0x</code> while held, then jumps forward to the slipped
+              timeline position upon release.
+            </li>
+          </ul>
+
+          <h3>Real-Time 4-Stem Isolator Pads</h3>
+          <p>
+            Each deck splits audio in real time into <strong>Drums</strong>, <strong>Bass</strong>,
+            <strong>Vocals</strong>, and <strong>Other</strong> using <code>RtStemIsolator</code>.
+            Click <strong>M</strong> (or press the stem key) to mute a stem, or click
+            <strong>S</strong> to solo one stem and mute the other three. When all four gains are at
+            unity (<code>1.0</code>), the isolator passes the input signal bit-exact at
+            <code>0.0 dB</code>.
+          </p>
+
+          <h3>3/16 Dotted Dub Echo, 4-Deck Mode, Instant Doubles, and Recording</h3>
+          <ul>
+            <li>
+              <strong>Dub Echo:</strong> Turning up a channel's <strong>ECHO</strong> knob feeds a
+              <code>3/16</code> dotted-eighth stereo ping-pong delay (<code>0.75 * 60 / BPM</code>
+              seconds) with <code>260 Hz</code> HPF, <code>4.2 kHz</code> LPF, and soft
+              <code>tanh</code> saturation.
+            </li>
+            <li>
+              <strong>4-Deck Mode (<code>2D | 4D</code>, <kbd>Shift</kbd>+<kbd>F2</kbd>):</strong>
+              Expands the center mixer from 2 channels to 4 channels. Use <kbd>G</kbd> to switch left
+              focus between Deck <code>A</code> and <code>C</code>, and <kbd>H</kbd> to switch right
+              focus between Deck <code>B</code> and <code>D</code>.
+            </li>
+            <li>
+              <strong>Instant Doubles (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Left</kbd>/<kbd>Right</kbd>):</strong>
+              Clones the track, fractional sample position, transport state, cues, loops, and tempo to
+              the opposite deck in the same callback tick (<code>0-sample</code> phase offset).
+            </li>
+            <li>
+              <strong>Live Mix Recording (<code>REC</code> or <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>R</kbd>):</strong>
+              Records the post-limiter master bus to a <code>16-bit PCM</code> stereo
+              <code>.wav</code> file via a <code>131,072</code>-frame lock-free ring.
+            </li>
+          </ul>
+
+          <h2 id="part-3-mastering-arrange">Part 3: Mastering Scopes and Arrange Timeline</h2>
+
+          <figure class="doc-figure">
+            <img
+              src="./assets/master-metering.png"
+              alt="CueDeck Master and Metering Drawer showing BS.1770-4 LUFS, 64-band FFT spectrum, Lissajous vectorscope, and LR4 crossover"
+            />
+            <figcaption>
+              Master &amp; Metering drawer (<kbd>F4</kbd>): BS.1770-4 loudness readouts, 64-band FFT
+              spectrum, polar Lissajous vectorscope, and live LR4 crossover controls.
+            </figcaption>
+          </figure>
+
+          <h3>Reading Broadcast Metering and Scopes</h3>
+          <ul>
+            <li>
+              <strong>ITU-R BS.1770-4 Loudness:</strong> Monitor <strong>Integrated</strong>,
+              <strong>Short-Term (3.0 s)</strong>, and <strong>Momentary (400 ms)</strong>
+              <code>LUFS</code>, <strong>Loudness Range (LRA)</strong> in <code>LU</code>, and
+              <code>4x</code> oversampled <strong>True-Peak Ceiling</strong> in <code>dBTP</code>
+              (default brickwall limiter ceiling <code>-1.0 dBTP</code>).
+            </li>
+            <li>
+              <strong>64-Band FFT Spectrum:</strong> Driven by a <code>2048-point</code> Hann
+              radix-2 FFT across <code>20 Hz</code> to <code>20 kHz</code>. Toggle
+              <code>4.5 dB</code> vs <code>3.0 dB</code> octave tilt, peak-hold contour, and the
+              <code>60 Hz</code> sub-bass mono reference zone.
+            </li>
+            <li>
+              <strong>Lissajous Vectorscope &amp; Phase Correlation:</strong> Plots <code>128</code>
+              stereo <code>[L, R]</code> pairs along <code>+45 deg</code> Left,
+              <code>-45 deg</code> Right, <code>+M</code> (Mid), and <code>S</code> (Side) axes.
+              Keep Pearson correlation positive (<code>&gt; +0.3</code>) during bass swaps so club
+              mono subwoofers do not cancel low end.
+            </li>
+            <li>
+              <strong>LR4 24 dB/octave Crossover Tuning:</strong> Drag <strong>Low/Mid</strong>
+              (default <code>250 Hz</code>, range <code>60 Hz</code> to <code>800 Hz</code>) and
+              <strong>Mid/High</strong> (default <code>2500 Hz</code>) to tune where channel EQ bands
+              split. Phase alignment keeps unity sum within <code>+-0.005 dB</code>.
+            </li>
+          </ul>
+
+          <h3>Arrange Transition Timeline (<kbd>F3</kbd>)</h3>
+          <figure class="doc-figure">
+            <img
+              src="./assets/arrange-timeline.png"
+              alt="CueDeck Arrange view showing 16-bar overlap automation lanes, summed mixdown preview, and WAV export"
+            />
+            <figcaption>
+              Arrange workspace (<kbd>F3</kbd>): Multi-lane bar-snapped transition editor with
+              dry-run True-Peak verification, Ghost staging, and offline WAV bounce.
+            </figcaption>
+          </figure>
+          <p>
+            Select an overlap length (<code>8</code>, <code>16</code>, or <code>32</code> bars) and a
+            preset shape (<strong>Bass Swap</strong>, <strong>Equal Power</strong>,
+            <strong>Dub Wash Out</strong>, or <strong>Smooth Blend</strong>), refine individual
+            fader or Low EQ breakpoints, press <kbd>Space</kbd> to audition live, then click
+            <strong>Stage to Perform Ghost (F2)</strong> or <strong>Export Mix (.wav)</strong> to
+            render an offline <code>16-bit PCM</code> stereo transition.
+          </p>
+
+          <h2 id="part-4-keyboard-reference">Part 4: Complete QWERTY Keyboard Shortcut Reference</h2>
+          <p>
+            All single-key and <kbd>Shift</kbd>+Letter deck bindings suspend automatically when any
+            text box or modal input has focus. <kbd>Shift</kbd>+<kbd>Esc</kbd> triggers Emergency
+            Hardware Panic unconditionally from anywhere in the app.
+          </p>
+
+          <h3>Global, Workspaces, and Drawers</h3>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Global Keyboard Shortcuts">
+            <table>
+              <thead>
+                <tr>
+                  <th>Shortcut</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><kbd>F1</kbd> / <kbd>F2</kbd> / <kbd>F3</kbd></td><td>Switch between <strong>Library</strong>, <strong>Perform</strong>, and <strong>Arrange</strong></td></tr>
+                <tr><td><kbd>Shift</kbd>+<kbd>F2</kbd></td><td>Toggle <code>2D</code> / <code>4D</code> deck layout</td></tr>
+                <tr><td><kbd>F4</kbd></td><td>Toggle <strong>Master &amp; Metering</strong> drawer</td></tr>
+                <tr><td><kbd>F5</kbd> / <kbd>Ctrl</kbd>+<kbd>,</kbd></td><td>Open <strong>Preferences</strong> (F5 jumps to AI &amp; MCP Bridge)</td></tr>
+                <tr><td><kbd>Tab</kbd></td><td>Toggle <strong>Quick Crate</strong> drawer (in Perform)</td></tr>
+                <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd> / <kbd>Ctrl</kbd>+<kbd>O</kbd> / <kbd>Ctrl</kbd>+<kbd>R</kbd></td><td>Focus search / Import files / Start or stop WAV recording</td></tr>
+                <tr><td><kbd>\</kbd> or <kbd>Ctrl</kbd>+<kbd>K</kbd></td><td>Open <strong>AI Command Spotlight</strong></td></tr>
+                <tr><td><kbd>Shift</kbd>+<kbd>Q</kbd></td><td>Toggle Global Beat <strong>Quantize</strong> (<code>Q</code>)</td></tr>
+                <tr><td><kbd>=</kbd> / <kbd>-</kbd></td><td>Zoom active waveforms in / out</td></tr>
+                <tr><td><kbd>Enter</kbd></td><td>Approve currently <code>STAGED</code> Ghost-Fader transition</td></tr>
+                <tr><td><kbd>Esc</kbd></td><td>Close topmost overlay or abort staged Ghost transition</td></tr>
+                <tr><td><kbd>Shift</kbd>+<kbd>Esc</kbd></td><td><strong>Emergency Hardware Panic</strong> (clears all AI automation)</td></tr>
+                <tr><td><kbd>Space</kbd></td><td>Unbound in <strong>Perform</strong> (safety); Audition Play/Pause in <strong>Arrange</strong></td></tr>
+                <tr><td><kbd>Shift</kbd>+<kbd>Left</kbd> / <kbd>Right</kbd></td><td>Load selected crate track to left / right deck</td></tr>
+                <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Left</kbd> / <kbd>Right</kbd></td><td>Sample-exact <strong>Instant Doubles</strong> across active decks</td></tr>
+                <tr><td><kbd>Alt</kbd>+<kbd>W</kbd></td><td>Drop elastic warp anchor on active left deck</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Two-Handed Deck Matrices (Left: Deck A / C, Right: Deck B / D)</h3>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Two-Handed Deck Keyboard Shortcuts">
+            <table>
+              <thead>
+                <tr>
+                  <th>Left Key (A / C)</th>
+                  <th>Right Key (B / D)</th>
+                  <th>Primary Action</th>
+                  <th>With <kbd>Shift</kbd> or <kbd>Alt</kbd></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><kbd>A</kbd></td>
+                  <td><kbd>J</kbd></td>
+                  <td>Play / Pause</td>
+                  <td><kbd>Shift</kbd>: Override On-Air Lock (playing) or Vinyl Mode (paused)</td>
+                </tr>
+                <tr>
+                  <td><kbd>S</kbd></td>
+                  <td><kbd>K</kbd></td>
+                  <td>CUE (hold preview / set cue)</td>
+                  <td><kbd>Shift</kbd>: Stutter Cue / <kbd>Alt</kbd>: CUP</td>
+                </tr>
+                <tr>
+                  <td><kbd>D</kbd></td>
+                  <td><kbd>L</kbd></td>
+                  <td>Sync (double-tap <code>300 ms</code> sets Master)</td>
+                  <td><kbd>Shift</kbd>: Toggle Keylock</td>
+                </tr>
+                <tr>
+                  <td><kbd>F</kbd></td>
+                  <td><kbd>;</kbd></td>
+                  <td>PFL Headphone Cue</td>
+                  <td><kbd>Shift</kbd>: Toggle Slip Mode</td>
+                </tr>
+                <tr>
+                  <td><kbd>1</kbd>–<kbd>4</kbd></td>
+                  <td><kbd>7</kbd>–<kbd>0</kbd></td>
+                  <td>Hot Cues 1 to 4</td>
+                  <td><kbd>Shift</kbd>: Clear Hot Cue slot</td>
+                </tr>
+                <tr>
+                  <td><kbd>Q</kbd> / <kbd>W</kbd> / <kbd>E</kbd> / <kbd>R</kbd></td>
+                  <td><kbd>U</kbd> / <kbd>I</kbd> / <kbd>O</kbd> / <kbd>P</kbd></td>
+                  <td>Stem Mute (Drums, Bass, Vocals, Other)</td>
+                  <td><kbd>Shift</kbd>: Solo stem (except <kbd>Shift</kbd>+<kbd>Q</kbd> = Quantize) / <kbd>Alt</kbd>+<kbd>R</kbd> or <kbd>Alt</kbd>+<kbd>U</kbd>: Censor</td>
+                </tr>
+                <tr>
+                  <td><kbd>T</kbd></td>
+                  <td><kbd>Y</kbd></td>
+                  <td>4-beat Auto-Loop</td>
+                  <td><kbd>Shift</kbd>: Toggle Saved Loop Auto-Engage</td>
+                </tr>
+                <tr>
+                  <td><kbd>Z</kbd> / <kbd>X</kbd></td>
+                  <td><kbd>M</kbd> / <kbd>,</kbd></td>
+                  <td>Loop Halve (<code>1/2</code>) / Double (<code>2x</code>)</td>
+                  <td><kbd>Shift</kbd>: Beatjump <code>-4</code> / <code>+4</code> beats</td>
+                </tr>
+                <tr>
+                  <td><kbd>C</kbd> / <kbd>V</kbd></td>
+                  <td><kbd>.</kbd> / <kbd>/</kbd></td>
+                  <td>Beatjump <code>-4</code> / <code>+4</code> beats</td>
+                  <td><kbd>Shift</kbd>: Tempo <code>-0.5%</code> / <code>+0.5%</code></td>
+                </tr>
+                <tr>
+                  <td><kbd>G</kbd></td>
+                  <td><kbd>H</kbd></td>
+                  <td>Switch focus Deck <code>A/C</code> or <code>B/D</code></td>
+                  <td><kbd>Shift</kbd>: Instant Doubles <code>A/C</code> or <code>B/D</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <nav class="doc-pager" aria-label="Page Navigation">
+            <a class="pager-link" href="./index.html">
+              <span class="pager-dir">Previous</span>
+              <span class="pager-title">Home and Quickstart</span>
+            </a>
+            <a class="pager-link" href="./ai-mcp.html">
+              <span class="pager-dir">Next</span>
+              <span class="pager-title">AI and MCP Bridge</span>
+            </a>
+          </nav>
+        </article>
+      </main>
+    </div>
+  </body>
+</html>

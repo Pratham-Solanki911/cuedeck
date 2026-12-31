@@ -1,0 +1,14 @@
+[package]
+name = "opendj-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lock-free pro audio DSP primitives, Signalsmith Stretch MIT FFI, LR4 isolator, 4-stem RT matrix, dub echo, 4x True-Peak limiter, and Beat-Quantized DSL compiler for CueDeck"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+cc.workspace = true

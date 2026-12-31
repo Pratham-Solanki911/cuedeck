@@ -1,0 +1,82 @@
+name: CueDeck Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package-release:
+    name: Release (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux audio & packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Build native N-API addon (release)
+        run: node crates/opendj-napi/build-addon.mjs
+
+      - name: Install desktop dependencies
+        run: npm --prefix apps/desktop ci
+
+      - name: Build Electron + Vite desktop bundle
+        run: npm --prefix apps/desktop run build
+
+      - name: Package Windows release (NSIS + Portable ZIP)
+        if: runner.os == 'Windows'
+        working-directory: apps/desktop
+        run: npx --no-install electron-builder --win nsis zip --x64 --publish never
+
+      - name: Package macOS release (DMG + ZIP)
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: npx --no-install electron-builder --mac dmg zip --publish never
+
+      - name: Package Linux release (AppImage + DEB)
+        if: runner.os == 'Linux'
+        working-directory: apps/desktop
+        run: npx --no-install electron-builder --linux AppImage deb --publish never
+
+      - name: Upload release artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          overwrite_files: true
+          files: |
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.zip
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.AppImage
+            apps/desktop/release/*.deb
+            apps/desktop/release/*.blockmap
+            apps/desktop/release/latest*.yml
+          fail_on_unmatched_files: false

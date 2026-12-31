@@ -1,0 +1,118 @@
+{
+  "name": "@cuedeck/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "productName": "CueDeck",
+  "description": "CueDeck — Real-Time Rust Audio Mixing, 4-Stem Isolation & Beat-Quantized AI MCP Workstation",
+  "author": "CueDeck Contributors",
+  "license": "MIT OR Apache-2.0",
+  "homepage": "https://pratham-solanki911.github.io/cuedeck/",
+  "repository": "https://github.com/Pratham-Solanki911/cuedeck",
+  "main": "dist-electron/main.cjs",
+  "type": "module",
+  "scripts": {
+    "dev:renderer": "vite",
+    "build:electron": "esbuild electron/main.ts electron/preload.ts --bundle --platform=node --format=cjs --outdir=dist-electron --out-extension:.js=.cjs --external:electron --external:*.node",
+    "build:renderer": "vite build",
+    "build": "npm run build:electron && npm run build:renderer",
+    "electron": "npm run build:electron && electron .",
+    "dist": "npm run build && electron-builder --publish never",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@fontsource/ibm-plex-mono": "^5.1.0",
+    "@fontsource/ibm-plex-sans": "^5.1.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/react": "^19.0.2",
+    "@types/react-dom": "^19.0.2",
+    "@vitejs/plugin-react": "^4.3.4",
+    "@webgpu/types": "^0.1.53",
+    "electron": "^34.0.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.24.2",
+    "jsdom": "^25.0.1",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.6",
+    "vitest": "^2.1.8"
+  },
+  "build": {
+    "appId": "com.cuedeck.studio",
+    "productName": "CueDeck",
+    "directories": {
+      "buildResources": "build",
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../../crates/opendj-napi/opendj-napi.node",
+        "to": "native/opendj-napi.node"
+      },
+      {
+        "from": "../../crates/opendj-napi/index.js",
+        "to": "native/index.js"
+      },
+      {
+        "from": "scripts/mcp-bridge.mjs",
+        "to": "scripts/mcp-bridge.mjs"
+      },
+      {
+        "from": "build/icon.ico",
+        "to": "build/icon.ico"
+      },
+      {
+        "from": "build/icon.png",
+        "to": "build/icon.png"
+      }
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "${productName}-${version}-win-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "artifactName": "${productName}-Setup-${version}-${arch}.${ext}"
+    },
+    "mac": {
+      "icon": "build/icon.icns",
+      "target": [
+        "dmg",
+        "zip"
+      ]
+    },
+    "linux": {
+      "icon": "build/icons",
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "AudioVideo"
+    }
+  }
+}
