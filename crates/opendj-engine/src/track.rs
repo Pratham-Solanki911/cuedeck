@@ -699,6 +699,25 @@ fn resample_stereo_rubato(
     Ok(output)
 }
 
+/// Returns `true` when an overdub stem should receive the `-2.8 dB @ 1850 Hz` (`Q = 0.9`)
+/// Mid-channel vocal-pocket carve so melodic instruments sit cleanly around the main vocal,
+/// while leaving extracted vocals and rhythm/bass stems un-carved.
+pub fn should_carve_overdub_vocal_pocket(instrument_kind: &str) -> bool {
+    let lower_inst = instrument_kind.trim().to_ascii_lowercase();
+    if lower_inst == "stem_vocals"
+        || lower_inst == "stem_drums"
+        || lower_inst == "stem_bass"
+        || lower_inst == "drums"
+    {
+        return false;
+    }
+    lower_inst == "electric_guitar"
+        || lower_inst == "guitar_and_drums"
+        || lower_inst == "stem_other"
+        || lower_inst == "violin"
+        || lower_inst.contains("guitar")
+}
+
 /// Applies a 15 ms smooth raised-cosine fade-in / fade-out onto an overdub clip so
 /// region entry and exit never produce step clicks.
 pub fn apply_overdub_edge_fades(frames: &mut [[f32; 2]], sample_rate: u32) {
@@ -981,10 +1000,7 @@ impl DiskWorkerHandle {
         _label: &str,
         instrument_kind: &str,
     ) -> Result<(), TrackDecodeError> {
-        let lower_inst = instrument_kind.trim().to_ascii_lowercase();
-        let vocal_pocket_carve = lower_inst == "electric_guitar"
-            || lower_inst == "guitar_and_drums"
-            || lower_inst.contains("guitar");
+        let vocal_pocket_carve = should_carve_overdub_vocal_pocket(instrument_kind);
         self.job_tx
             .send(DiskJob::LoadOverdub {
                 deck,

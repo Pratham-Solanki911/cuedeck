@@ -242,6 +242,83 @@ async function runBuiltInAcousticSolverAgent(
     return { ok: true, providerUsed: 'acoustic_solver', assistantText: abRes.text, steps };
   }
 
+  if (
+    lower.includes('extract') ||
+    lower.includes('from another song') ||
+    lower.includes('violin') ||
+    lower.includes('melody stem') ||
+    lower.includes('donor') ||
+    lower.includes('inject stem')
+  ) {
+    const deckId = lower.includes('deck b') ? 'B' : 'A';
+    const stemType = lower.includes('vocal')
+      ? 'vocals'
+      : lower.includes('drum')
+        ? 'drums'
+        : lower.includes('bass')
+          ? 'bass'
+          : 'other';
+
+    pushStep({
+      stepType: 'tool_call',
+      toolName: 'list_library_tracks',
+      summary: 'Finding donor track in library',
+    });
+    const lib = await callMcpTool(router, 'list_library_tracks', {});
+    pushStep({
+      stepType: 'tool_result',
+      toolName: 'list_library_tracks',
+      summary: summarizeToolResult('list_library_tracks', lib.text),
+    });
+
+    const tracksList = Array.isArray(lib.data?.tracks)
+      ? (lib.data!.tracks as Array<{ id: string; title: string; fileName?: string; durationSeconds?: number }>)
+      : [];
+    const decksObj = (live.data?.decks ?? {}) as Record<string, { track?: { id?: string } }>;
+    const activeId = decksObj[deckId]?.track?.id;
+    const matched =
+      tracksList.find((t) => t.id !== activeId && lower.includes(t.title.toLowerCase())) ??
+      tracksList.find((t) => t.id !== activeId) ??
+      tracksList[0];
+
+    if (!matched) {
+      const noDonor = 'No donor track available in library to extract from.';
+      pushStep({ stepType: 'assistant_text', summary: noDonor });
+      return { ok: false, providerUsed: 'acoustic_solver', assistantText: noDonor, steps };
+    }
+
+    const donorDur = Math.max(12, matched.durationSeconds ?? 40);
+    const srcStart = Math.max(0, Math.round(donorDur * 0.72));
+    const srcEnd = Math.min(donorDur, Math.max(srcStart + 6, Math.round(donorDur * 0.92)));
+
+    pushStep({
+      stepType: 'tool_call',
+      toolName: 'extract_song_stem_overdub',
+      summary: `Extracting ${stemType} stem from "${matched.title}" (${srcStart}..${srcEnd}s) onto Deck ${deckId}`,
+    });
+    const extRes = await callMcpTool(router, 'extract_song_stem_overdub', {
+      deck_id: deckId,
+      start_sec: 8,
+      end_sec: 20,
+      source_file_path: matched.fileName ?? matched.id,
+      source_start_sec: srcStart,
+      source_end_sec: srcEnd,
+      stem_type: stemType,
+      vram_mode: 'auto',
+      gain: 0.9,
+    });
+    pushStep({
+      stepType: 'tool_result',
+      toolName: 'extract_song_stem_overdub',
+      summary: summarizeToolResult('extract_song_stem_overdub', extRes.text),
+    });
+    const msg = extRes.isError
+      ? `Stem extraction failed: ${extRes.text}`
+      : `Extracted ${stemType} stem from "${matched.title}" and layered onto Deck ${deckId} (8s–20s).`;
+    pushStep({ stepType: 'assistant_text', summary: msg });
+    return { ok: !extRes.isError, providerUsed: 'acoustic_solver', assistantText: msg, steps };
+  }
+
   if (lower.includes('guitar') || lower.includes('drum') || lower.includes('overdub') || lower.includes('bandmate')) {
     const deckId = lower.includes('deck b') ? 'B' : 'A';
     const instrument =

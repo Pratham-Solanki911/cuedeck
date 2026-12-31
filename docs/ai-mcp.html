@@ -6,7 +6,7 @@
     <title>AI and MCP Bridge: CueDeck Documentation</title>
     <meta
       name="description"
-      content="Built-in multi-provider tool-calling DJ Co-Pilot, 1-click MCP client auto-installer, and 16-tool cuedeck-mcp API reference for CueDeck v0.4.0."
+      content="Built-in multi-provider tool-calling DJ Co-Pilot, 1-click MCP client auto-installer, and 17-tool cuedeck-mcp API reference for CueDeck v0.4.1."
     />
     <link rel="stylesheet" href="./styles.css" />
     <script defer src="./app.js"></script>
@@ -47,7 +47,7 @@
           </svg>
           <div>
             <div class="brand-title">CueDeck</div>
-            <div class="brand-version">v0.4.0 Documentation</div>
+            <div class="brand-version">v0.4.1 Documentation</div>
           </div>
         </a>
 
@@ -61,7 +61,7 @@
             <a class="nav-sub-link" href="#copilot-agent">Multi-Provider DJ Agent</a>
             <a class="nav-sub-link" href="#capability-scopes">Scopes and On-Air Lock</a>
             <a class="nav-sub-link" href="#client-configs">1-Click Client Installer</a>
-            <a class="nav-sub-link" href="#api-spec">16-Tool MCP Specification</a>
+            <a class="nav-sub-link" href="#api-spec">17-Tool MCP Specification</a>
           </div>
           <a class="nav-link" href="./architecture-dsp.html">Architecture and DSP</a>
           <a class="nav-link" href="./contributing.html">Contributing</a>
@@ -80,7 +80,7 @@
           <p class="lead">
             Built-in multi-provider tool-calling DJ Agent (<code>electron/aiAgent.ts</code>),
             1-click external client auto-installer (<code>electron/mcpInstaller.ts</code>), and
-            16-tool loopback JSON-RPC 2.0 MCP server (<code>cuedeck-mcp</code> at
+            17-tool loopback JSON-RPC 2.0 MCP server (<code>cuedeck-mcp</code> at
             <code>http://127.0.0.1:49200/mcp</code>).
           </p>
 
@@ -209,7 +209,7 @@
                 <tr>
                   <td><code>stage_ghost_curves_and_crates</code></td>
                   <td><code>ON</code></td>
-                  <td><code>stage_ghost_transition</code>, <code>stage_custom_ghost_choreography</code>, <code>generate_ai_instrument_overdub</code>, <code>clear_deck_overdub</code></td>
+                  <td><code>stage_ghost_transition</code>, <code>stage_custom_ghost_choreography</code>, <code>generate_ai_instrument_overdub</code>, <code>extract_song_stem_overdub</code>, <code>clear_deck_overdub</code></td>
                 </tr>
                 <tr>
                   <td><code>control_live_transport_and_mixer</code></td>
@@ -316,7 +316,7 @@ env = { CUEDECK_ENDPOINT = "http://127.0.0.1:49200/mcp" }</code></pre>
 }</code></pre>
           </div>
 
-          <h2 id="api-spec">MCP Resource and 16-Tool Specification</h2>
+          <h2 id="api-spec">MCP Resource and 17-Tool Specification</h2>
 
           <h3>Resource</h3>
           <ul>
@@ -329,8 +329,8 @@ env = { CUEDECK_ENDPOINT = "http://127.0.0.1:49200/mcp" }</code></pre>
             </li>
           </ul>
 
-          <h3>16 Tools</h3>
-          <div class="table-wrap" tabindex="0" role="region" aria-label="16-Tool MCP Specification">
+          <h3>17 Tools</h3>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="17-Tool MCP Specification">
             <table>
               <thead>
                 <tr>
@@ -414,6 +414,11 @@ env = { CUEDECK_ENDPOINT = "http://127.0.0.1:49200/mcp" }</code></pre>
                   <td><code>generate_ai_instrument_overdub</code></td>
                   <td><code>deck</code> (<code>A..D</code>), <code>instrument</code> (<code>electric_guitar</code>, <code>drums</code>, <code>guitar_and_drums</code>), <code>startBar</code>, <code>durationBars</code> (<code>8</code> or <code>16</code>), <code>mode</code> (<code>instant_dsp</code>, <code>fast_6gb</code>, <code>stream_4gb</code>, <code>mps_fp16</code>, <code>cpu</code>)</td>
                   <td>Generates a vocal-tone and chord-conditioned Electric Guitar or Drum Beat backing part into one of up to <code>4</code> deck overdub slots (<code>MAX_OVERDUB_SLOTS = 4</code>).</td>
+                </tr>
+                <tr>
+                  <td><code>extract_song_stem_overdub</code></td>
+                  <td><code>deck</code> (<code>A..D</code>), <code>donorTrackPath</code>, <code>stem</code> (<code>other</code>, <code>vocals</code>, <code>drums</code>, <code>bass</code>), <code>donorMoment</code> (<code>ending_climax</code>, <code>mid_hook</code>, <code>intro_hook</code>, or custom timestamps), <code>startBar</code>, <code>durationBars</code>, <code>mode</code></td>
+                  <td>Extracts an isolated stem from a second audio file via <code>HTDemucs</code> + phase-locked STFT vocoder (or <code>&lt; 400 ms</code> <code>Instant</code> Mid/Side fallback), locks key (<code>-5</code> to <code>+6</code> semitones) and BPM, and mounts it into a deck overdub slot.</td>
                 </tr>
                 <tr>
                   <td><code>clear_deck_overdub</code></td>

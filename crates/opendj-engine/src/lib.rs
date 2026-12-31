@@ -1375,4 +1375,108 @@ mod tests {
         assert_eq!(retired_overdub_count, 1);
         assert!(!core.snapshot_telemetry().decks[0].overdubs[0].loaded);
     }
+
+    #[test]
+    fn test_overdub_vocal_pocket_instrument_selection_and_attenuation() {
+        use crate::track::should_carve_overdub_vocal_pocket;
+        assert!(should_carve_overdub_vocal_pocket("stem_other"));
+        assert!(should_carve_overdub_vocal_pocket("violin"));
+        assert!(should_carve_overdub_vocal_pocket("electric_guitar"));
+        assert!(should_carve_overdub_vocal_pocket("guitar_and_drums"));
+        assert!(!should_carve_overdub_vocal_pocket("stem_vocals"));
+        assert!(!should_carve_overdub_vocal_pocket("stem_drums"));
+        assert!(!should_carve_overdub_vocal_pocket("stem_bass"));
+        assert!(!should_carve_overdub_vocal_pocket("drums"));
+
+        let sr = 48_000_u32;
+        let (mut core, mut cmd_tx, _auto_tx, mut load_tx, mut ov_tx, _retire_rx, _ev_rx) =
+            make_headless_rt_harness_full(sr, 128);
+        let mut out = [0.0_f32; 256];
+
+        let silent_base = Arc::new(DecodedTrack {
+            track_id: 9002,
+            sample_rate: sr,
+            frames: vec![[0.0, 0.0]; (sr as usize) * 2],
+            discrete_stems: None,
+            original_bpm: 120.0,
+            first_beat_sample: 0,
+            integrated_lufs: -70.0,
+            autogain_trim_db: 0.0,
+            autogain_linear: 1.0,
+        });
+        load_tx
+            .push(LoadedDeckAsset {
+                deck: DeckIndex::DeckA,
+                track: silent_base,
+                shift_override: true,
+            })
+            .unwrap();
+        cmd_tx
+            .push(RtCommand::SetKeyLock {
+                deck: DeckIndex::DeckA,
+                enabled: false,
+            })
+            .unwrap();
+        cmd_tx
+            .push(RtCommand::PlayToggle {
+                deck: DeckIndex::DeckA,
+                shift_override: true,
+            })
+            .unwrap();
+
+        // Pure 1850 Hz centered tone (where the -2.8 dB Mid vocal-pocket peaking cut sits)
+        let mut tone_1850 = Vec::with_capacity(sr as usize);
+        for i in 0..(sr as usize) {
+            let s = 0.4 * (2.0 * std::f32::consts::PI * 1850.0 * (i as f32) / (sr as f32)).sin();
+            tone_1850.push([s, s]);
+        }
+        let tone_arc = Arc::new(tone_1850);
+
+        let measure_rms = |core_ref: &mut Box<RtEngineCore>, cmd_tx_ref: &mut rtrb::Producer<RtCommand>, out_buf: &mut [f32; 256]| -> f32 {
+            cmd_tx_ref
+                .push(RtCommand::SeekSample {
+                    deck: DeckIndex::DeckA,
+                    sample: 0,
+                    shift_override: true,
+                })
+                .unwrap();
+            for _ in 0..8 {
+                core_ref.process_interleaved_pure(out_buf, 2);
+            }
+            let sum: f32 = out_buf.iter().map(|x| x * x).sum();
+            (sum / out_buf.len() as f32).sqrt()
+        };
+
+        // 1. "stem_vocals" => vocal_pocket_carve = false (un-carved at 1850 Hz)
+        ov_tx
+            .push(LoadedOverdubAsset {
+                deck: DeckIndex::DeckA,
+                slot: 0,
+                start_sample: 0,
+                gain: 1.0,
+                vocal_pocket_carve: should_carve_overdub_vocal_pocket("stem_vocals"),
+                frames: Arc::clone(&tone_arc),
+            })
+            .unwrap();
+        let vocal_rms = measure_rms(&mut core, &mut cmd_tx, &mut out);
+
+        // 2. "stem_other" => vocal_pocket_carve = true (-2.8 dB at 1850 Hz Mid)
+        ov_tx
+            .push(LoadedOverdubAsset {
+                deck: DeckIndex::DeckA,
+                slot: 0,
+                start_sample: 0,
+                gain: 1.0,
+                vocal_pocket_carve: should_carve_overdub_vocal_pocket("stem_other"),
+                frames: tone_arc,
+            })
+            .unwrap();
+        let other_rms = measure_rms(&mut core, &mut cmd_tx, &mut out);
+
+        let attenuation_db = 20.0 * (vocal_rms / other_rms.max(1e-9)).log10();
+        assert!(
+            attenuation_db > 2.2 && attenuation_db < 3.4,
+            "Expected ~2.8 dB 1850 Hz Mid pocket cut for stem_other vs stem_vocals, got {attenuation_db:.2} dB"
+        );
+    }
 }

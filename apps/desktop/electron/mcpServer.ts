@@ -11,6 +11,7 @@ import {
   OverdubGenerateRequest,
   OverdubGenerateResult,
   OverdubInstrument,
+  OverdubStemType,
   OverdubStyle,
   OverdubVramMode,
   SetArchitectPlan,
@@ -281,6 +282,25 @@ export const MCP_TOOLS_LIST = [
       },
     },
   },
+  {
+    name: 'extract_song_stem_overdub',
+    description: 'Extract an isolated stem (melody/other, vocals, drums, bass) from a second song slice [source_start_sec..source_end_sec], auto-match its key & BPM, and layer it onto [start_sec..end_sec] of a deck.',
+    inputSchema: {
+      type: 'object',
+      required: ['deck_id', 'start_sec', 'end_sec', 'source_file_path', 'source_start_sec', 'source_end_sec'],
+      properties: {
+        deck_id: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
+        start_sec: { type: 'number', minimum: 0 },
+        end_sec: { type: 'number', minimum: 1 },
+        source_file_path: { type: 'string' },
+        source_start_sec: { type: 'number', minimum: 0 },
+        source_end_sec: { type: 'number', minimum: 1 },
+        stem_type: { type: 'string', enum: ['other', 'vocals', 'drums', 'bass'] },
+        vram_mode: { type: 'string', enum: ['auto', 'fast_6gb', 'stream_4gb', 'instant_dsp'] },
+        gain: { type: 'number', minimum: 0, maximum: 1.5 },
+      },
+    },
+  },
 ];
 
 export class McpJsonRpcRouter {
@@ -436,6 +456,7 @@ export class McpJsonRpcRouter {
               title: t.title,
               artist: t.artist,
               fileName: t.fileName,
+              filePath: t.filePath,
               bpm: t.bpm,
               camelotKey: t.camelotKey,
               durationSeconds: t.durationSeconds,
@@ -933,6 +954,69 @@ export class McpJsonRpcRouter {
           this.emitAudit(
             toolName,
             `deck=${deckId} ${instrument} ${startSec.toFixed(1)}..${endSec.toFixed(1)}s`,
+            res.ok ? 'OK' : 'DENIED_CAPABILITY',
+            t0,
+          );
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              isError: !res.ok,
+              content: [{ type: 'text', text: JSON.stringify(res) }],
+            },
+          };
+        }
+
+        case 'extract_song_stem_overdub': {
+          const deckId = normalizeDeckArg(args.deck_id ?? args.deck);
+          if (!deckId) {
+            return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid deck_id' } };
+          }
+          const sourceAudioPath = String(args.source_file_path ?? '').trim();
+          if (!sourceAudioPath) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              error: { code: -32602, message: 'source_file_path is required' },
+            };
+          }
+          const startSec = Math.max(0, Number(args.start_sec ?? 0));
+          const endSec = Math.max(startSec + 2, Number(args.end_sec ?? startSec + 12));
+          const sourceStartSec = Math.max(0, Number(args.source_start_sec ?? 0));
+          const sourceEndSec = Math.max(
+            sourceStartSec + 1,
+            Number(args.source_end_sec ?? sourceStartSec + 9),
+          );
+          const stemType = (['other', 'vocals', 'drums', 'bass'].includes(String(args.stem_type ?? ''))
+            ? String(args.stem_type)
+            : 'other') as OverdubStemType;
+          const vramMode = (['auto', 'fast_6gb', 'stream_4gb', 'instant_dsp'].includes(
+            String(args.vram_mode ?? ''),
+          )
+            ? String(args.vram_mode)
+            : 'auto') as OverdubVramMode;
+          const gain = clampRange(Number(args.gain ?? 0.9), 0, 1.5).value;
+
+          const res = (await this.ctx.generateOverdub?.({
+            deckId,
+            startSec,
+            endSec,
+            instrument: `stem_${stemType}` as OverdubInstrument,
+            style: 'match_singer',
+            vramMode,
+            gain,
+            sourceMode: 'extract_stem',
+            sourceAudioPath,
+            sourceStartSec,
+            sourceEndSec,
+            stemType,
+            autoMatchKey: true,
+            autoMatchBpm: true,
+          })) ?? { ok: false, error: 'Cross-song stem extractor unavailable in standalone mode' };
+
+          this.emitAudit(
+            toolName,
+            `deck=${deckId} stem=${stemType} ${sourceStartSec.toFixed(1)}..${sourceEndSec.toFixed(1)}s`,
             res.ok ? 'OK' : 'DENIED_CAPABILITY',
             t0,
           );

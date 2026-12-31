@@ -1,6 +1,6 @@
 # CueDeck User Guide
 
-This manual covers the **`AutoMix`** home player, **AI Bandmate Guitar & Drum Overdubs**, **`Library`**, **`Studio`** multi-track transition editor, **`Pro Decks`** manual booth, broadcast metering, and keyboard shortcuts for **CueDeck v0.4.0**.
+This manual covers the **`AutoMix`** home player, **`From Another Song`** cross-song stem extraction, **AI Bandmate Guitar & Drum Overdubs**, **`Library`**, **`Studio`** multi-track transition editor, **`Pro Decks`** manual booth, broadcast metering, and keyboard shortcuts for **CueDeck v0.4.1**.
 
 ---
 
@@ -21,7 +21,15 @@ On first launch, CueDeck scans your default `~/Music` folder (or lets you drop `
 3. Click **`Mix Next Now`** at any moment to trigger an immediate beat-quantized transition into the next track in your queue.
 4. Click anywhere along the horizontal waveform bar for 1-click seek, or toggle **`Smart Harmonic Order`** to sequence your queue by Camelot compatibility and lowest vocal clash.
 
-### 1.3 AI Bandmate Overdubs (`+ Add Guitar / Drums`)
+### 1.3 `From Another Song` (Cross-Song Stem Extraction & Key/BPM Lock)
+
+Choose **`From Another Song`** to pull an isolated instrument or vocal stem from a second audio file directly into a selected bar region of the currently playing song:
+
+- **Donor Moment & Stem:** Pick **`Ending Climax`**, **`Mid Hook`**, **`Intro Hook`**, or a custom timestamp window from the second file and extract **Melody / Violin / Synth** (`other`), **Vocals**, **Drum Groove**, or **Bassline**.
+- **Automatic Harmonic & Tempo Lock:** Runs GPU `HTDemucs` separation (with a `< 400 ms` zero-download `Instant` Mid/Side fallback), matches key (`-5` to `+6` semitones) and folded half/double-time BPM via a phase-locked STFT phase vocoder, applies a `0.9 s` stereo hall reverb decay tail, and limits output at `-1.0 dBTP` (`4.33 s` and `550.6 MB` peak VRAM on an RTX 3050 6GB).
+- **Automatic Vocal-Pocket Routing:** Melodic extracted stems (`stem_other`) engage the pre-allocated `-2.8 dB` at `1850 Hz` Mid-channel vocal-pocket cut (`should_carve_overdub_vocal_pocket`) inside Rust, while extracted vocal stems (`stem_vocals`) play un-notched.
+
+### 1.4 AI Bandmate Overdubs (`+ Add Guitar / Drums`)
 
 Select any 8-bar or 16-bar region of a song in **`AutoMix`** or **`Studio`** and click **`+ Add Guitar / Drums`** to layer an **Electric Guitar**, **Drum Beat**, or **Guitar + Drums** backing part conditioned on the singer's voice and chord progression:
 
@@ -29,7 +37,7 @@ Select any 8-bar or 16-bar region of a song in **`AutoMix`** or **`Studio`** and
 - **Optional Neural GPU Pack (`HTDemucs` + `MusicGen-Melody`):** Downloads on demand into local user app data (`HTDemucs` is `MIT`; `facebook/musicgen-melody` weights are `CC-BY-NC 4.0`). Choose **`6GB Fast FP16 Mode`** (`fast_6gb`, `3,044.5 MB` peak VRAM) or **`4GB Double-Buffered Layer-Streaming Mode`** (`stream_4gb`, `843.5 MB` total peak VRAM, `560.2 MB` decoder peak), with Apple Silicon `MPS` (`mps_fp16`) and CPU fallbacks.
 - **Vocal-Pocket Ducking & WAV Mixdown:** Generated overdubs duck `-3.0 dB` behind singing, swell `+2.0 dB` in vocal breathing gaps, apply a pre-allocated `-2.8 dB` at `1850 Hz` Mid cut on guitar stems inside Rust (`MAX_OVERDUB_SLOTS = 4` per deck), and render into `.wav` mixdown exports.
 
-### 1.4 Single-Jack 3.5 mm Split-Cue Setup (Optional for Headphone Pre-Listening)
+### 1.5 Single-Jack 3.5 mm Split-Cue Setup (Optional for Headphone Pre-Listening)
 
 If you switch into **`Pro Decks`** on a laptop with only one `3.5 mm` stereo headphone output and want to pre-listen (PFL) before bringing a track live:
 
@@ -38,7 +46,7 @@ If you switch into **`Pro Decks`** on a laptop with only one `3.5 mm` stereo hea
 3. Inside `SplitCueMatrix`, CueDeck sums Master Left and Right to mono using the `-3.01 dB` pan law (`(L + R) / sqrt(2)`) on Physical Left and sums PFL Cue channels to mono at `-3.01 dB` on Physical Right.
 4. Press <kbd>F</kbd> (Deck A) or <kbd>;</kbd> (Deck B) or click a channel's headphone **CUE** button to audition that deck in your headphones.
 
-### 1.5 Audio Driver Modes
+### 1.6 Audio Driver Modes
 
 In **Preferences / Audio & Routing**, select your output device and backend mode:
 

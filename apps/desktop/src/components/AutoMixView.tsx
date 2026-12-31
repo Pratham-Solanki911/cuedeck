@@ -442,8 +442,8 @@ const AutoMixViewInner: React.FC<AutoMixViewProps> = ({
                   <PlusGlyph size={11} />
                   <span>
                     {activeDeck.overdubs.length > 0
-                      ? `Guitar / Drums (${activeDeck.overdubs.length})`
-                      : 'Add Guitar / Drums'}
+                      ? `Layers / Stems (${activeDeck.overdubs.length})`
+                      : 'Add Guitar / Stem'}
                   </span>
                 </button>
                 <span className="hw-pill automix-status-pill is-play-soft">Vocal Guard ON</span>
@@ -493,23 +493,29 @@ const AutoMixViewInner: React.FC<AutoMixViewProps> = ({
                   aria-hidden="true"
                 />
               )}
-              {activeDeck.overdubs.map((od) => {
+              {activeDeck.overdubs.map((od, idx) => {
                 const leftPct = Math.max(0, Math.min(98, (od.startSec / Math.max(1, durSec)) * 100));
                 const widthPct = Math.max(
                   2.5,
                   Math.min(100 - leftPct, (od.durationSec / Math.max(1, durSec)) * 100),
                 );
                 const instrClass =
-                  od.instrument === 'drums'
-                    ? 'is-drums'
-                    : od.instrument === 'guitar_and_drums'
-                      ? 'is-band'
-                      : 'is-guitar';
+                  od.instrument.startsWith('stem_')
+                    ? 'is-stem'
+                    : od.instrument === 'drums'
+                      ? 'is-drums'
+                      : od.instrument === 'guitar_and_drums'
+                        ? 'is-band'
+                        : 'is-guitar';
                 return (
                   <div
                     key={`marker-${od.slot}`}
                     className={`overdub-wave-marker ${instrClass} ${od.muted ? 'is-muted' : ''}`}
-                    style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                    style={{
+                      left: `${leftPct}%`,
+                      width: `${widthPct}%`,
+                      bottom: `${idx * 4}px`,
+                    }}
                     title={`${od.label} (${formatClock(od.startSec)}–${formatClock(od.startSec + od.durationSec)})`}
                     aria-hidden="true"
                   />

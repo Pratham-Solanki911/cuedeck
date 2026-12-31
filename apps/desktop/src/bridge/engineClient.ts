@@ -6,6 +6,7 @@ import {
   ArrangeExportRequest,
   DeckId,
   DeckLoadResult,
+  DonorPickResult,
   EngineHealthSnapshot,
   ExternalMcpClientStatus,
   GhostStageRequest,
@@ -699,6 +700,17 @@ export class EngineBridgeClient {
       return window.opendjBridge.installNeuralOverdub();
     }
     return { ok: false, message: 'Neural GPU installer requires Electron desktop runtime.' };
+  }
+
+  public async pickOverdubDonor(): Promise<DonorPickResult> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.pickOverdubDonor === 'function'
+    ) {
+      return window.opendjBridge.pickOverdubDonor();
+    }
+    return { canceled: true };
   }
 
   public async generateOverdub(req: OverdubGenerateRequest): Promise<OverdubGenerateResult> {

@@ -1,6 +1,6 @@
 # CueDeck AI and Model Context Protocol (MCP) Reference
 
-CueDeck (`v0.4.0`) includes a built-in multi-provider tool-calling DJ Agent (`apps/desktop/electron/aiAgent.ts`), a 1-click `.bak`-backed external client installer (`apps/desktop/electron/mcpInstaller.ts`), and a 16-tool loopback **Model Context Protocol (MCP)** JSON-RPC 2.0 server (`cuedeck-mcp`, protocol version `2024-11-05`) at `http://127.0.0.1:49200/mcp` paired with a zero-dependency stdio bridge at `apps/desktop/scripts/mcp-bridge.mjs`.
+CueDeck (`v0.4.1`) includes a built-in multi-provider tool-calling DJ Agent (`apps/desktop/electron/aiAgent.ts`), a 1-click `.bak`-backed external client installer (`apps/desktop/electron/mcpInstaller.ts`), and a 17-tool loopback **Model Context Protocol (MCP)** JSON-RPC 2.0 server (`cuedeck-mcp`, protocol version `2024-11-05`) at `http://127.0.0.1:49200/mcp` paired with a zero-dependency stdio bridge at `apps/desktop/scripts/mcp-bridge.mjs`.
 
 ---
 
@@ -46,7 +46,7 @@ Open **Preferences** (<kbd>F5</kbd> or <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>,</kb
 |---|---|---|
 | `read_library_and_analysis` | `ON` | `list_library_tracks`, `get_track_acoustic_dna`, `analyze_transition_compatibility`, `architect_full_set_mix` |
 | `read_live_telemetry` | `ON` | `get_live_state` |
-| `stage_ghost_curves_and_crates` | `ON` | `stage_ghost_transition`, `stage_custom_ghost_choreography`, `generate_ai_instrument_overdub`, `clear_deck_overdub` |
+| `stage_ghost_curves_and_crates` | `ON` | `stage_ghost_transition`, `stage_custom_ghost_choreography`, `generate_ai_instrument_overdub`, `extract_song_stem_overdub`, `clear_deck_overdub` |
 | `control_live_transport_and_mixer` | `OFF` | `load_track_to_deck`, `set_mixer_params`, `approve_staged_transition`, `set_ai_auto_carve`, `seek_deck_to_bar`, `set_deck_key_shift` |
 
 - **On-Air Lock Enforcement:** `load_track_to_deck` and `seek_deck_to_bar` always check `isDeckOnAirLocked(deck)`. If a deck is live on-air (`> 5%` audible weight), CueDeck rejects the call (`REJECTED_ON_AIR`) and logs it in the audit table.
@@ -124,13 +124,13 @@ env = { CUEDECK_ENDPOINT = "http://127.0.0.1:49200/mcp" }
 
 ---
 
-## 5. MCP Resources and 16-Tool Specification
+## 5. MCP Resources and 17-Tool Specification
 
 ### Resources
 
 - `cuedeck://engine/state/live` (`application/json`): Real-time 4-deck transport, mixer, LUFS/dBTP, and Ghost-Fader state (`resources/list` and `resources/read`). Legacy `opendj://engine/state/live` URIs also resolve in `resources/read` for backwards compatibility.
 
-### 16 Tools (`tools/list` and `tools/call`)
+### 17 Tools (`tools/list` and `tools/call`)
 
 | Tool Name | Input Arguments | Behavior and Bounds |
 |---|---|---|
@@ -149,6 +149,7 @@ env = { CUEDECK_ENDPOINT = "http://127.0.0.1:49200/mcp" }
 | `seek_deck_to_bar` | `deck` (`"A" \| "B" \| "C" \| "D"`), `bar` (`>= 1`) | Seeks a deck to a 1-indexed musical bar; enforces On-Air Lock on live audible decks. |
 | `set_deck_key_shift` | `deck` (`"A" \| "B" \| "C" \| "D"`), `semitones` (`-12` to `+12`) | Harmonically transposes a deck (`-12` to `+12` semitones) while keeping tempo locked. |
 | `generate_ai_instrument_overdub` | `deck` (`"A" \| "B" \| "C" \| "D"`), `instrument` (`electric_guitar`, `drums`, `guitar_and_drums`), `startBar`, `durationBars` (`8` or `16`), `mode` (`instant_dsp`, `fast_6gb`, `stream_4gb`, `mps_fp16`, `cpu`) | Generates a vocal-tone and chord-conditioned Electric Guitar or Drum Beat overdub into one of up to `4` deck region slots (`MAX_OVERDUB_SLOTS = 4`). |
+| `extract_song_stem_overdub` | `deck` (`"A" \| "B" \| "C" \| "D"`), `donorTrackPath`, `stem` (`other`, `vocals`, `drums`, `bass`), `donorMoment` (`ending_climax`, `mid_hook`, `intro_hook`, or custom timestamps), `startBar`, `durationBars`, `mode` | Extracts an isolated stem from a second audio file via `HTDemucs` + phase-locked STFT vocoder (or `< 400 ms` `Instant` Mid/Side fallback), locks key (`-5` to `+6` semitones) and BPM, and mounts it into a deck overdub slot. |
 | `clear_deck_overdub` | `deck` (`"A" \| "B" \| "C" \| "D"`), optional `slotIndex` (`0` to `3`) | Clears a specific region overdub slot or all overdub slots on the target deck. |
 
 ### Example JSON-RPC `curl` Requests

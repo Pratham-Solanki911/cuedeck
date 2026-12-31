@@ -47,7 +47,7 @@
           </svg>
           <div>
             <div class="brand-title">CueDeck</div>
-            <div class="brand-version">v0.4.0 Documentation</div>
+            <div class="brand-version">v0.4.1 Documentation</div>
           </div>
         </a>
 
@@ -82,8 +82,8 @@
           <p class="lead">
             Internal engineering reference for the 4-thread wait-free audio runtime, telemetry memory
             layout, WebGPU mipmap pipeline, bar-by-bar Acoustic DNA, Cross-Deck Auto-Carve,
-            10-lane choreography DSP, and AI Bandmate 4 GB / 6 GB GPU layer-streaming in CueDeck
-            v0.4.0.
+            10-lane choreography DSP, AI Bandmate 4 GB / 6 GB GPU layer-streaming, and From Another
+            Song phase-locked stem extraction in CueDeck v0.4.1.
           </p>
 
           <h2 id="four-thread-model">4-Thread Real-Time Architecture</h2>
@@ -363,6 +363,43 @@
               breathing gaps.
             </li>
           </ol>
+
+          <h3>Cross-Song Stem Extraction (<code>overdub_worker.py --mode extract_stem</code>)</h3>
+          <p>
+            Extracts any stem (<strong>Melody / Violin / Synth</strong> <code>other</code>,
+            <strong>Vocals</strong>, <strong>Drum Groove</strong>, or <strong>Bassline</strong>) from
+            a donor moment (<code>Ending Climax</code>, <code>Mid Hook</code>,
+            <code>Intro Hook</code>, or custom timestamp window) of a second audio file and mounts it
+            onto the target deck's selected bar region:
+          </p>
+          <ul>
+            <li>
+              <strong>Donor Separation &amp; Key/BPM Detection:</strong> Separates the donor stem via
+              <code>HTDemucs</code> with padded context (plus a <code>165 Hz</code> 4th-order
+              zero-phase Butterworth HPF on melodic stems), detects donor and target 12-bin
+              Krumhansl-Schmuckler keys across <code>+-16 s</code> context, and resolves folded
+              half/double-time BPM ratios. Also provides a <code>&lt; 400 ms</code> zero-download
+              <code>Instant</code> Mid/Side stem fallback.
+            </li>
+            <li>
+              <strong>Phase-Locked STFT Vocoder &amp; Decay Tail:</strong> Transposes tonic pitch
+              (<code>-5</code> to <code>+6</code> semitones) and time-stretches via a Laroche-Dolson
+              peak phase-locked STFT phase vocoder (<code>n_fft = 4096</code>,
+              <code>hop = 512</code>) paired with a Kaiser-sinc resampler, appends a
+              <code>0.9 s</code> stereo hall reverb decay tail, and limits peaks at
+              <code>-1.0 dBTP</code> via lookahead true-peak limiting. Benchmarked on an
+              <code>NVIDIA GeForce RTX 3050 6GB Laptop GPU</code> in <code>4.33 s</code> peaking at
+              <code>550.6 MB</code> (<code>0.55 GB</code>) VRAM (running on 2 GB, 4 GB, and 6 GB
+              GPUs, Apple Silicon <code>MPS</code>, and CPU).
+            </li>
+            <li>
+              <strong>Sample-Locked Vocal-Pocket Routing:</strong> Melodic extracted stems
+              (<code>stem_other</code>) automatically engage the pre-allocated <code>-2.8 dB</code>
+              at <code>1850 Hz</code> Mid-channel vocal-pocket biquad cut
+              (<code>should_carve_overdub_vocal_pocket</code>) in Rust, while extracted vocal stems
+              (<code>stem_vocals</code>) play un-notched.
+            </li>
+          </ul>
 
           <h3>Rust Sample-Locked Playback &amp; Weight Licensing</h3>
           <ul>

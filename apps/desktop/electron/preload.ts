@@ -7,6 +7,7 @@ import {
   ArrangeExportRequest,
   DeckId,
   DeckLoadResult,
+  DonorPickResult,
   EngineHealthSnapshot,
   ExternalMcpClientStatus,
   GhostStageRequest,
@@ -279,6 +280,8 @@ const api: OpenDjPreloadApi = {
     ipcRenderer.invoke('opendj:overdub-status', forceRefresh),
   installNeuralOverdub: () =>
     ipcRenderer.invoke('opendj:overdub-install'),
+  pickOverdubDonor: (): Promise<DonorPickResult> =>
+    ipcRenderer.invoke('opendj:overdub-pick-donor'),
   generateOverdub: (req: OverdubGenerateRequest): Promise<OverdubGenerateResult> =>
     ipcRenderer.invoke('opendj:overdub-generate', req),
   cancelOverdub: (): Promise<{ ok: boolean }> =>

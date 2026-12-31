@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -80,6 +81,8 @@ REQUIRED_PACKAGES = (
     "numpy",
 )
 VALID_INSTRUMENTS = ("electric_guitar", "drums", "guitar_and_drums")
+VALID_MODES = ("generate", "extract_stem")
+VALID_STEM_TYPES = ("other", "vocals", "drums", "bass")
 VALID_VRAM_MODES = ("auto", "fast_6gb", "stream_4gb")
 VRAM_FAST_THRESHOLD_MB = 5324.8  # 5.2 GiB
 MUSICGEN_SR = 32000
@@ -285,6 +288,112 @@ def resample_tensor(wav: torch.Tensor, orig_sr: int, target_sr: int) -> torch.Te
     return torchaudio.functional.resample(
         wav, orig_freq=orig_sr, new_freq=target_sr, rolloff=0.945, lowpass_filter_width=24
     )
+
+
+def estimate_bass_root_distribution(bass_mono: np.ndarray, sr: int) -> np.ndarray:
+    """Return normalized 12-bin pitch-class distribution from 25-180 Hz bass fundamental."""
+    dist = np.zeros(12, dtype=np.float64)
+    if bass_mono.size < 2048 or float(np.sqrt(np.mean(bass_mono * bass_mono) + 1e-12)) < 1e-4:
+        return dist
+
+    try:
+        import librosa
+
+        f0 = librosa.yin(bass_mono.astype(np.float32), fmin=25.0, fmax=180.0, sr=sr, frame_length=8192, hop_length=1024)
+        rms = librosa.feature.rms(y=bass_mono.astype(np.float32), frame_length=8192, hop_length=1024)[0]
+        valid = (rms > max(1e-4, 0.22 * float(np.percentile(rms, 90)))) & (f0 > 26.0) & (f0 < 172.0)
+        if np.any(valid):
+            midis = np.mod(np.round(69.0 + 12.0 * np.log2(f0[valid] / 440.0)).astype(np.int64), 12)
+            dist = np.bincount(midis, weights=rms[valid], minlength=12).astype(np.float64)
+    except Exception:
+        n_fft = 16384
+        hop = 4096
+        pad = np.pad(bass_mono, (0, max(0, n_fft - bass_mono.size)))
+        _, _, zxx = signal.stft(pad, fs=sr, nperseg=n_fft, noverlap=n_fft - hop, window="hann")
+        mag = np.abs(zxx)
+        freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+        mask = (freqs >= 25.0) & (freqs <= 172.0)
+        sub_m = mag[mask]
+        sub_f = freqs[mask]
+        if sub_m.size:
+            peak_idx = np.argmax(sub_m, axis=0)
+            peak_f = sub_f[peak_idx]
+            peak_e = sub_m[peak_idx, np.arange(sub_m.shape[1])]
+            midis = np.mod(np.round(69.0 + 12.0 * np.log2(np.maximum(peak_f, 20.0) / 440.0)).astype(np.int64), 12)
+            dist = np.bincount(midis, weights=peak_e, minlength=12).astype(np.float64)
+
+    total = float(dist.sum())
+    if total > 1e-12:
+        dist /= total
+    return dist
+
+
+def estimate_key_with_bass(melody_mono: np.ndarray, bass_mono: np.ndarray, sr: int) -> str:
+    """Combine 12-bin melodic chroma with isolated bass f0 tonic + dominant-pedal resolution."""
+    n_fft = 8192
+    hop = 2048
+    m_pad = np.pad(melody_mono, (0, max(0, n_fft - melody_mono.size)))
+    _, _, zxx = signal.stft(m_pad, fs=sr, nperseg=n_fft, noverlap=n_fft - hop, window="hann")
+    mag = np.abs(zxx)
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+    valid = (freqs >= 65.0) & (freqs <= 4500.0)
+    power_v = (mag[valid] ** 2).sum(axis=1)
+    if float(power_v.sum()) <= 1e-12:
+        return "C major"
+
+    midi = 69.0 + 12.0 * np.log2(freqs[valid] / 440.0)
+    pitch_class = np.mod(np.round(midi).astype(np.int64), 12)
+    chroma = np.bincount(pitch_class, weights=power_v, minlength=12).astype(np.float64)
+    chroma_n = chroma - chroma.mean()
+    chroma_std = float(np.linalg.norm(chroma_n))
+    if chroma_std <= 1e-12:
+        return "C major"
+
+    bass_dist = estimate_bass_root_distribution(bass_mono, sr)
+    has_bass = float(bass_dist.sum()) > 0.5
+    maj_n = KRUMHANSL_MAJOR - KRUMHANSL_MAJOR.mean()
+    min_n = KRUMHANSL_MINOR - KRUMHANSL_MINOR.mean()
+    maj_den = float(np.linalg.norm(maj_n)) * chroma_std
+    min_den = float(np.linalg.norm(min_n)) * chroma_std
+
+    best_score = -1e9
+    best_key = "C major"
+    for root in range(12):
+        rot = np.roll(chroma_n, -root)
+        maj_c = float(np.dot(rot, maj_n) / maj_den)
+        min_c = float(np.dot(rot, min_n) / min_den)
+        if has_bass:
+            v_pc = (root + 7) % 12
+            b6_of_v = (v_pc + 8) % 12  # b3 of parent minor
+            b2_of_v = (v_pc + 1) % 12  # b6 of parent minor
+            nat2_of_v = (v_pc + 2) % 12
+            is_phrygian_pedal_of_root = (
+                bass_dist[v_pc] >= 0.25
+                and bass_dist[b6_of_v] >= 0.12
+                and bass_dist[b2_of_v] > bass_dist[nat2_of_v] * 2.0
+            )
+            # If current `root` itself is acting as a Phrygian V-pedal of `(root + 5) % 12`, withhold tonic credit
+            self_is_phrygian_v = (
+                bass_dist[root] >= 0.25
+                and bass_dist[(root + 8) % 12] >= 0.12
+                and bass_dist[(root + 1) % 12] > bass_dist[(root + 2) % 12] * 2.0
+            )
+            direct_bass = -0.45 if self_is_phrygian_v else float(bass_dist[root])
+            pedal_bass = (float(bass_dist[v_pc]) + 0.5 * float(bass_dist[b6_of_v])) if is_phrygian_pedal_of_root else 0.0
+            maj_score = 0.55 * maj_c + 0.35 * direct_bass
+            min_score = 0.55 * min_c + 0.35 * direct_bass + 0.60 * pedal_bass
+        else:
+            maj_score = maj_c
+            min_score = min_c
+
+        if maj_score > best_score:
+            best_score = maj_score
+            best_key = f"{PITCH_CLASSES[root]} major"
+        if min_score > best_score:
+            best_score = min_score
+            best_key = f"{PITCH_CLASSES[root]} minor"
+
+    return best_key
 
 
 def estimate_key_and_scale(mono: np.ndarray, sr: int) -> str:
@@ -728,6 +837,285 @@ def apply_vocal_pocket_and_edges(
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
+def compute_musical_semitone_shift(donor_key: str, target_key: str) -> float:
+    """Smallest transposition in [-5, +6] semitones aligning tonic pitch class."""
+
+    def _root_pc(label: str) -> int:
+        parts = label.strip().split()
+        if not parts:
+            return 0
+        pc_name = parts[0]
+        return PITCH_CLASSES.index(pc_name) if pc_name in PITCH_CLASSES else 0
+
+    diff = (_root_pc(target_key) - _root_pc(donor_key)) % 12
+    if diff > 6:
+        diff -= 12
+    return float(diff)
+
+
+def compute_folded_bpm_ratio(donor_bpm: float, target_bpm: float) -> float:
+    """Duration multiplier to match donor BPM to target BPM, folding 0.5x/2x half/double-time."""
+    if donor_bpm <= 0.0 or target_bpm <= 0.0:
+        return 1.0
+    best_mult = min((0.5, 1.0, 2.0), key=lambda m: abs(math.log2((donor_bpm * m) / target_bpm)))
+    ratio = (donor_bpm * best_mult) / target_bpm
+    return float(min(1.45, max(0.68, ratio)))
+
+
+def phase_locked_time_stretch(
+    audio_2ch: np.ndarray,
+    stretch_ratio: float,
+    n_fft: int = 4096,
+    hop: int = 512,
+) -> np.ndarray:
+    """Laroche-Dolson peak phase-locked STFT phase vocoder preserving bowed transients and stereo coherence."""
+    n_samples = audio_2ch.shape[1]
+    if n_samples == 0 or abs(stretch_ratio - 1.0) < 1e-4:
+        return np.ascontiguousarray(audio_2ch, dtype=np.float32)
+
+    target_len = max(1, int(round(n_samples * stretch_ratio)))
+    win = signal.windows.hann(n_fft, sym=False).astype(np.float64)
+    pad = n_fft
+    padded = np.pad(audio_2ch.astype(np.float64), ((0, 0), (pad, pad + n_fft)))
+    total_pad_len = padded.shape[1]
+    t_in = 1 + (total_pad_len - n_fft) // hop
+
+    # Vectorized analysis STFT: shape (2, F, T_in)
+    frames_l = np.lib.stride_tricks.sliding_window_view(padded[0], n_fft)[::hop][:t_in]
+    frames_r = np.lib.stride_tricks.sliding_window_view(padded[1], n_fft)[::hop][:t_in]
+    spec = np.stack(
+        [np.fft.rfft(frames_l * win[None, :], axis=1).T, np.fft.rfft(frames_r * win[None, :], axis=1).T],
+        axis=0,
+    )
+    n_bins = spec.shape[1]
+    omega = (2.0 * np.pi * np.arange(n_bins, dtype=np.float64) * hop) / float(n_fft)
+
+    mag_spec = np.abs(spec)
+    angle_spec = np.angle(spec)
+    mag_shared = np.sqrt(0.5 * (mag_spec[0] ** 2 + mag_spec[1] ** 2))
+    bin_indices = np.arange(n_bins)
+
+    t_out = max(2, int(round((t_in - 1) * stretch_ratio)) + 1)
+    out_len = (t_out - 1) * hop + n_fft
+    out_buf = np.zeros((2, out_len), dtype=np.float64)
+    norm_buf = np.zeros(out_len, dtype=np.float64)
+    win_sq = win * win
+
+    prev_theta = angle_spec[:, :, 0].copy()
+    for m in range(t_out):
+        pos = m / stretch_ratio
+        i = min(int(math.floor(pos)), t_in - 2)
+        frac = pos - i
+        i_near = i if frac < 0.5 else i + 1
+
+        mag = (1.0 - frac) * mag_spec[:, :, i] + frac * mag_spec[:, :, i + 1]
+        if m == 0:
+            synth_phase = angle_spec[:, :, 0].copy()
+        else:
+            dphi = angle_spec[:, :, i + 1] - angle_spec[:, :, i] - omega[None, :]
+            dphi = (dphi + np.pi) % (2.0 * np.pi) - np.pi
+            true_adv = omega[None, :] + dphi
+
+            shared_m = (1.0 - frac) * mag_shared[:, i] + frac * mag_shared[:, i + 1]
+            inner_peaks = np.where((shared_m[1:-1] >= shared_m[:-2]) & (shared_m[1:-1] >= shared_m[2:]))[0] + 1
+            peaks = inner_peaks if inner_peaks.size > 0 else np.array([0, n_bins - 1], dtype=np.int64)
+
+            right = np.searchsorted(peaks, bin_indices)
+            left = np.clip(right - 1, 0, peaks.size - 1)
+            right_c = np.clip(right, 0, peaks.size - 1)
+            choose_right = np.abs(peaks[right_c] - bin_indices) < np.abs(bin_indices - peaks[left])
+            nearest_peak = peaks[np.where(choose_right, right_c, left)]
+
+            theta_peaks = prev_theta[:, peaks] + true_adv[:, peaks]
+            nearest_idx = np.where(choose_right, right_c, left)
+            ana_near = angle_spec[:, :, i_near]
+            synth_phase = theta_peaks[:, nearest_idx] + (ana_near - ana_near[:, peaks][:, nearest_idx])
+
+        prev_theta = synth_phase
+        y_frame = np.fft.irfft(mag * np.exp(1j * synth_phase), n=n_fft, axis=1)
+        start = m * hop
+        out_buf[:, start : start + n_fft] += y_frame * win[None, :]
+        norm_buf[start : start + n_fft] += win_sq
+
+    valid = norm_buf > 1e-8
+    out_buf[:, valid] /= norm_buf[valid][None, :]
+
+    pad_out = int(round(pad * stretch_ratio))
+    sliced = out_buf[:, pad_out : pad_out + target_len]
+    if sliced.shape[1] < target_len:
+        sliced = np.pad(sliced, ((0, 0), (0, target_len - sliced.shape[1])))
+    return np.ascontiguousarray(sliced, dtype=np.float32)
+
+
+def kaiser_sinc_resample(audio_2ch: np.ndarray, ratio: float) -> np.ndarray:
+    """Anti-aliased Kaiser-windowed polyphase sinc resampling by exact sample ratio."""
+    if abs(ratio - 1.0) < 1e-5 or audio_2ch.shape[1] == 0:
+        return np.ascontiguousarray(audio_2ch, dtype=np.float32)
+    target_len = max(1, int(round(audio_2ch.shape[1] * ratio)))
+    frac = Fraction(ratio).limit_denominator(512)
+    resampled = signal.resample_poly(
+        audio_2ch.astype(np.float64), frac.numerator, frac.denominator, axis=1, window=("kaiser", 12.0)
+    )
+    if resampled.shape[1] < target_len:
+        resampled = np.pad(resampled, ((0, 0), (0, target_len - resampled.shape[1])))
+    else:
+        resampled = resampled[:, :target_len]
+    return np.ascontiguousarray(resampled, dtype=np.float32)
+
+
+def pitch_shift_and_time_stretch(
+    audio_2ch: np.ndarray,
+    semitones: float,
+    stretch_ratio: float,
+    sr: int = 48000,
+    n_fft: int = 4096,
+    hop: int = 512,
+) -> np.ndarray:
+    """Independent pitch shift (semitones) and tempo time-stretch (duration multiplier)."""
+    n_samples = audio_2ch.shape[1]
+    if n_samples == 0 or (abs(semitones) < 1e-4 and abs(stretch_ratio - 1.0) < 1e-4):
+        return np.ascontiguousarray(audio_2ch, dtype=np.float32)
+
+    expected_len = max(1, int(round(n_samples * stretch_ratio)))
+    try:
+        import pedalboard
+
+        if hasattr(pedalboard, "time_stretch"):
+            pad_s = 0.40
+            pad_n = int(round(pad_s * sr))
+            padded = np.pad(audio_2ch.astype(np.float32), ((0, 0), (pad_n, pad_n)))
+            stretched = pedalboard.time_stretch(
+                padded,
+                sr,
+                stretch_factor=1.0 / max(stretch_ratio, 1e-4),
+                pitch_shift_in_semitones=float(semitones),
+                high_quality=True,
+            )
+            trim_n = int(round(pad_n * stretch_ratio))
+            out = stretched[:, trim_n : trim_n + expected_len]
+            if out.shape[1] < expected_len:
+                out = np.pad(out, ((0, 0), (0, expected_len - out.shape[1])))
+            return np.ascontiguousarray(out[:, :expected_len], dtype=np.float32)
+    except Exception:
+        pass
+
+    pitch_factor = 2.0 ** (semitones / 12.0)
+    pv_stretch = stretch_ratio * pitch_factor
+    stretched = phase_locked_time_stretch(audio_2ch, pv_stretch, n_fft=n_fft, hop=hop)
+    out = kaiser_sinc_resample(stretched, 1.0 / pitch_factor)
+    if out.shape[1] < expected_len:
+        out = np.pad(out, ((0, 0), (0, expected_len - out.shape[1])))
+    else:
+        out = out[:, :expected_len]
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def apply_peaking_eq(audio_2ch: np.ndarray, sr: int, freq_hz: float, gain_db: float, q: float) -> np.ndarray:
+    if abs(gain_db) < 1e-3 or freq_hz >= 0.45 * sr:
+        return audio_2ch
+    a_lin = 10.0 ** (gain_db / 40.0)
+    w0 = 2.0 * math.pi * freq_hz / float(sr)
+    alpha = math.sin(w0) / (2.0 * q)
+    b0 = 1.0 + alpha * a_lin
+    b1 = -2.0 * math.cos(w0)
+    b2 = 1.0 - alpha * a_lin
+    a0 = 1.0 + alpha / a_lin
+    a1 = -2.0 * math.cos(w0)
+    a2 = 1.0 - alpha / a_lin
+    b = np.array([b0 / a0, b1 / a0, b2 / a0], dtype=np.float64)
+    a = np.array([1.0, a1 / a0, a2 / a0], dtype=np.float64)
+    return signal.filtfilt(b, a, audio_2ch, axis=1).astype(np.float32)
+
+
+def apply_stereo_hall_reverb_tail(
+    audio_2ch: np.ndarray,
+    sr: int,
+    decay_sec: float = 0.9,
+    wet_db: float = -14.0,
+    tail_pad_sec: float = 0.95,
+    seed: int = 101,
+) -> np.ndarray:
+    """Apply subtle studio hall/plate stereo reverb (400 Hz HPF / 6 kHz LPF) with natural tail."""
+    ir_len = max(int(round(decay_sec * 2.2 * sr)), 1024)
+    rng = np.random.default_rng(seed)
+    t = np.arange(ir_len, dtype=np.float64) / float(sr)
+    tau = max(0.05, decay_sec / 4.6)
+    env = np.exp(-t / tau)
+    ir = rng.standard_normal((2, ir_len)) * env[None, :]
+
+    # Distinct stereo pre-delay and early reflections
+    pre_l = int(round(0.018 * sr))
+    pre_r = int(round(0.024 * sr))
+    ir[0, :pre_l] = 0.0
+    ir[1, :pre_r] = 0.0
+    for tap_ms, gain in ((22, 0.35), (37, 0.28), (53, 0.20), (71, 0.14)):
+        idx_l = min(ir_len - 1, int(round(tap_ms * 0.001 * sr)))
+        idx_r = min(ir_len - 1, int(round((tap_ms + 5) * 0.001 * sr)))
+        ir[0, idx_l] += gain
+        ir[1, idx_r] -= gain * 0.9
+
+    sos_bp = signal.butter(2, [400.0 / (0.5 * sr), min(0.95, 6000.0 / (0.5 * sr))], btype="bandpass", output="sos")
+    ir = signal.sosfilt(sos_bp, ir, axis=1)
+    for ch in range(2):
+        norm = float(np.sqrt(np.sum(ir[ch] ** 2) + 1e-12))
+        ir[ch] /= norm
+
+    pad_samples = int(round(tail_pad_sec * sr))
+    dry_pad = np.pad(audio_2ch.astype(np.float64), ((0, 0), (0, pad_samples)))
+    wet_lin = 10.0 ** (wet_db / 20.0)
+    out = dry_pad.copy()
+    for ch in range(2):
+        wet_ch = signal.fftconvolve(audio_2ch[ch].astype(np.float64), ir[ch], mode="full")[: dry_pad.shape[1]]
+        out[ch] += wet_lin * wet_ch
+
+    # Smooth tail fade-out over last 220 ms so tail decays cleanly to zero
+    fade_len = min(int(round(0.220 * sr)), out.shape[1] // 4)
+    if fade_len > 1:
+        ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_len, dtype=np.float64)))
+        out[:, -fade_len:] *= ramp[None, :]
+
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def lookahead_true_peak_limit(audio_2ch: np.ndarray, sr: int, ceiling_dbtp: float = -1.0) -> tuple[np.ndarray, float]:
+    """Smooth lookahead peak limiter guaranteeing 4x oversampled true peak <= ceiling_dbtp."""
+    from scipy.ndimage import maximum_filter1d
+
+    out = audio_2ch.astype(np.float64, copy=True)
+    # 4x oversampled true peak probe + safety target (-0.05 dB margin)
+    target_lin = 10.0 ** ((ceiling_dbtp - 0.06) / 20.0)
+    os_4x = signal.resample_poly(out, 4, 1, axis=1)
+    true_peak_before = float(np.max(np.abs(os_4x))) if os_4x.size else 0.0
+
+    # Compute local peak envelope across 4x oversampled mapped back to 1x
+    abs_env = np.max(np.abs(os_4x), axis=0)
+    # Downsample 4x envelope by taking max of each 4-sample block
+    pad_4 = (-abs_env.size) % 4
+    if pad_4:
+        abs_env = np.pad(abs_env, (0, pad_4))
+    env_1x = abs_env.reshape(-1, 4).max(axis=1)[: out.shape[1]]
+
+    lookahead = max(3, int(round(0.004 * sr)))
+    held = maximum_filter1d(env_1x, size=lookahead * 2 + 1)
+    desired_gain = np.where(held > target_lin, target_lin / np.maximum(held, 1e-12), 1.0)
+    smooth_win = max(5, int(round(0.012 * sr)) | 1)
+    kernel = np.hanning(smooth_win + 2)[1:-1]
+    kernel /= kernel.sum()
+    gain_smooth = np.minimum(desired_gain, np.convolve(desired_gain, kernel, mode="same"))
+
+    out *= gain_smooth[None, :]
+    os_after = signal.resample_poly(out, 4, 1, axis=1)
+    true_peak_after = float(np.max(np.abs(os_after))) if os_after.size else 0.0
+    ceiling_lin = 10.0 ** (ceiling_dbtp / 20.0)
+    if true_peak_after > ceiling_lin:
+        scale = (ceiling_lin * 0.995) / true_peak_after
+        out *= scale
+        true_peak_after *= scale
+
+    tp_db = round(20.0 * math.log10(max(true_peak_after, 1e-12)), 3)
+    return np.ascontiguousarray(out, dtype=np.float32), tp_db
+
+
 class OverdubEngine:
     def __init__(self) -> None:
         self.htdemucs: Any = None
@@ -1024,6 +1412,7 @@ class OverdubEngine:
         analysis_dict.pop("gap_mask", None)
         return {
             **analysis_dict,
+            "mode": "generate",
             "instrument": instrument,
             "vram_mode_used": mode_used,
             "peak_vram_mb": peak_vram_mb,
@@ -1033,6 +1422,244 @@ class OverdubEngine:
             "channels": int(shaped_stem.shape[0]),
             "duration_sec": round(duration_sec, 3),
             "prompt_used": prompt,
+            "overdub_stem_path": str(stem_path),
+            "preview_mixed_path": str(preview_path),
+        }
+
+    def extract_stem(
+        self,
+        input_path: Path,
+        start_sec: float,
+        end_sec: float,
+        source_audio: Path,
+        source_start_sec: float,
+        source_end_sec: float,
+        output_dir: Path,
+        stem_type: str = "other",
+        auto_match_key: bool = True,
+        auto_match_bpm: bool = True,
+        semitone_override: float | None = None,
+        donor_instrumental: bool | None = None,
+        lead_in_sec: float = 2.0,
+        vram_mode: str = "auto",
+    ) -> dict[str, Any]:
+        if stem_type not in VALID_STEM_TYPES:
+            raise ValueError(f"Unsupported stem_type={stem_type!r}; expected one of {VALID_STEM_TYPES}")
+
+        t0 = time.perf_counter()
+        device, mode_used = resolve_execution_mode(vram_mode)
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        emit("progress", stage="init", pct=5, vram_mb=get_cuda_vram_mb(device), mode="extract_stem")
+
+        # Stage 1: Target track analysis (key, BPM, vocal pockets)
+        target_slice, src_sr, tgt_lead_in, target_samples = read_audio_slice(
+            input_path, start_sec, end_sec, lead_in_sec
+        )
+        duration_sec = target_samples / float(src_sr)
+        song_region = target_slice[:, tgt_lead_in : tgt_lead_in + target_samples]
+
+        emit("progress", stage="stage1_target_analyze", pct=18, vram_mb=get_cuda_vram_mb(device))
+        tgt_stems, demucs_sr = self._run_htdemucs(target_slice, src_sr, device)
+        tgt_lead_d = int(round(tgt_lead_in * (demucs_sr / float(src_sr))))
+        tgt_len_d = int(round(target_samples * (demucs_sr / float(src_sr))))
+        tgt_vocals = tgt_stems["vocals"][:, tgt_lead_d : tgt_lead_d + tgt_len_d]
+        tgt_other = tgt_stems["other"][:, tgt_lead_d : tgt_lead_d + tgt_len_d]
+        tgt_bass = tgt_stems["bass"][:, tgt_lead_d : tgt_lead_d + tgt_len_d]
+        tgt_mix_d = resample_tensor(torch.from_numpy(song_region), src_sr, demucs_sr).numpy()
+
+        tgt_analysis = analyze_vocals_and_gaps(
+            vocals_region=tgt_vocals,
+            other_region=tgt_other,
+            mix_region=tgt_mix_d,
+            sr=demucs_sr,
+            target_samples=target_samples,
+            bpm_override=None,
+        )
+
+        # Use wider context (+/- 16s) for reliable BPM/key estimation on short or drumless slices
+        target_info = sf.info(str(input_path))
+        ctx_t_start = max(0.0, start_sec - 16.0)
+        ctx_t_end = min(float(target_info.duration), end_sec + 16.0)
+        if (end_sec - start_sec) < 24.0 and (ctx_t_end - ctx_t_start) > (end_sec - start_sec) + 2.0:
+            ctx_t_audio, ctx_t_sr, _, _ = read_audio_slice(input_path, ctx_t_start, ctx_t_end, lead_in_sec=0.0)
+            ctx_t_stems, ctx_t_d_sr = self._run_htdemucs(ctx_t_audio, ctx_t_sr, device)
+            target_bpm = estimate_bpm((ctx_t_stems["drums"] + ctx_t_stems["bass"]).mean(axis=0), ctx_t_d_sr)
+            target_key = estimate_key_with_bass(
+                (ctx_t_stems["other"] + ctx_t_stems["vocals"]).mean(axis=0),
+                ctx_t_stems["bass"].mean(axis=0),
+                ctx_t_d_sr,
+            )
+        else:
+            target_bpm = tgt_analysis.detected_bpm
+            target_key = estimate_key_with_bass(
+                (tgt_other + tgt_vocals).mean(axis=0), tgt_bass.mean(axis=0), demucs_sr
+            )
+
+        # Stage 2: Padded donor extraction & analysis
+        emit("progress", stage="stage2_donor_extract", pct=45, vram_mb=get_cuda_vram_mb(device))
+        donor_info = sf.info(str(source_audio))
+        donor_pad_end = min(float(donor_info.duration), source_end_sec + 2.0)
+        donor_pad_slice, donor_sr, d_lead_in, d_target_samples = read_audio_slice(
+            source_audio, source_start_sec, source_end_sec, lead_in_sec=2.0
+        )
+        post_extra = int(round(max(0.0, donor_pad_end - source_end_sec) * donor_sr))
+        if post_extra > 0:
+            slice_start = max(0, int(round((source_start_sec - 2.0) * donor_sr)))
+            total_frames = min(int(donor_info.frames) - slice_start, d_lead_in + d_target_samples + post_extra)
+            with sf.SoundFile(str(source_audio), mode="r") as f:
+                f.seek(slice_start)
+                d_raw = f.read(total_frames, dtype="float32", always_2d=True)
+            if d_raw.shape[1] == 1:
+                d_raw = np.repeat(d_raw, 2, axis=1)
+            elif d_raw.shape[1] > 2:
+                d_raw = d_raw[:, :2]
+            donor_pad_slice = np.ascontiguousarray(d_raw.T)
+
+        donor_stems_d, donor_demucs_sr = self._run_htdemucs(donor_pad_slice, donor_sr, device)
+        d_lead_d = int(round(d_lead_in * (donor_demucs_sr / float(donor_sr))))
+        d_len_d = int(round(d_target_samples * (donor_demucs_sr / float(donor_sr))))
+
+        donor_other_d = donor_stems_d["other"][:, d_lead_d : d_lead_d + d_len_d]
+        donor_vocals_d = donor_stems_d["vocals"][:, d_lead_d : d_lead_d + d_len_d]
+        donor_bass_d = donor_stems_d["bass"][:, d_lead_d : d_lead_d + d_len_d]
+        donor_rhythm_d = (donor_stems_d["drums"] + donor_stems_d["bass"])[:, d_lead_d : d_lead_d + d_len_d]
+
+        # On vocal-free instrumental donor slices, HTDemucs routes upper violin/instrument harmonics
+        # into `vocals`; combining `other + vocals` preserves 100% of bow bite and vibrato.
+        other_rms_db = 20.0 * math.log10(max(float(np.sqrt(np.mean(donor_other_d * donor_other_d))), 1e-9))
+        voc_rms_db = 20.0 * math.log10(max(float(np.sqrt(np.mean(donor_vocals_d * donor_vocals_d))), 1e-9))
+        use_other_plus_vocals = stem_type == "other" and (
+            donor_instrumental is True or (donor_instrumental is None and voc_rms_db < other_rms_db - 9.0)
+        )
+        if use_other_plus_vocals:
+            donor_sel_d = donor_other_d + donor_vocals_d
+        else:
+            donor_sel_d = donor_stems_d[stem_type][:, d_lead_d : d_lead_d + d_len_d]
+
+        donor_mel_d = donor_other_d + donor_vocals_d
+        donor_bass_rms_db = 20.0 * math.log10(max(float(np.sqrt(np.mean(donor_bass_d * donor_bass_d))), 1e-9))
+        need_wide_donor_ctx = (source_end_sec - source_start_sec) < 24.0 or donor_bass_rms_db < -28.0
+        ctx_d_start = max(0.0, source_start_sec - 45.0)
+        ctx_d_end = min(float(donor_info.duration), source_end_sec + 45.0)
+        if ctx_d_end - ctx_d_start > 65.0:
+            # Prefer pre-context on outro/late slices, post-context on intro/early slices
+            if source_end_sec + 15.0 >= float(donor_info.duration):
+                ctx_d_start = max(0.0, ctx_d_end - 65.0)
+            else:
+                ctx_d_end = min(float(donor_info.duration), ctx_d_start + 65.0)
+        if need_wide_donor_ctx and (ctx_d_end - ctx_d_start) > (source_end_sec - source_start_sec) + 2.0:
+            ctx_d_audio, ctx_d_sr, _, _ = read_audio_slice(source_audio, ctx_d_start, ctx_d_end, lead_in_sec=0.0)
+            ctx_d_stems, ctx_d_d_sr = self._run_htdemucs(ctx_d_audio, ctx_d_sr, device)
+            donor_bpm = estimate_bpm((ctx_d_stems["drums"] + ctx_d_stems["bass"]).mean(axis=0), ctx_d_d_sr)
+            donor_key = estimate_key_with_bass(
+                (ctx_d_stems["other"] + ctx_d_stems["vocals"]).mean(axis=0),
+                ctx_d_stems["bass"].mean(axis=0),
+                ctx_d_d_sr,
+            )
+        else:
+            donor_bpm = estimate_bpm(donor_rhythm_d.mean(axis=0), donor_demucs_sr)
+            donor_key = estimate_key_with_bass(donor_mel_d.mean(axis=0), donor_bass_d.mean(axis=0), donor_demucs_sr)
+
+        # Bring selected donor stem to target sample rate and apply surgical stem EQ
+        donor_stem_sr = resample_tensor(torch.from_numpy(donor_sel_d), donor_demucs_sr, src_sr).numpy()
+        if stem_type == "other":
+            sos = signal.butter(4, 175.0 / (0.5 * src_sr), btype="highpass", output="sos")
+            donor_stem_sr = signal.sosfiltfilt(sos, donor_stem_sr, axis=1).astype(np.float32)
+        elif stem_type == "vocals":
+            sos = signal.butter(4, 110.0 / (0.5 * src_sr), btype="highpass", output="sos")
+            donor_stem_sr = signal.sosfiltfilt(sos, donor_stem_sr, axis=1).astype(np.float32)
+        elif stem_type == "bass":
+            sos = signal.butter(4, min(0.95, 220.0 / (0.5 * src_sr)), btype="lowpass", output="sos")
+            donor_stem_sr = signal.sosfiltfilt(sos, donor_stem_sr, axis=1).astype(np.float32)
+
+        # Stage 3: Key + BPM matching via pedalboard.time_stretch (with phase-locked STFT fallback)
+        emit("progress", stage="stage3_pitch_time_shape", pct=72, vram_mb=get_cuda_vram_mb(device))
+        if semitone_override is not None:
+            semitone_shift = float(semitone_override)
+        elif auto_match_key and stem_type != "drums":
+            semitone_shift = compute_musical_semitone_shift(donor_key, target_key)
+        else:
+            semitone_shift = 0.0
+
+        stretch_ratio = (
+            compute_folded_bpm_ratio(donor_bpm, target_bpm) if auto_match_bpm else 1.0
+        )
+
+        transformed = pitch_shift_and_time_stretch(
+            donor_stem_sr, semitones=semitone_shift, stretch_ratio=stretch_ratio, sr=src_sr
+        )
+
+        # Fit cleanly to target_samples with subtle reverb decay tail if shorter
+        if transformed.shape[1] < target_samples:
+            tail_pad = min(0.6, (target_samples - transformed.shape[1]) / float(src_sr))
+            if stem_type in ("other", "vocals") and tail_pad > 0.05:
+                transformed = apply_stereo_hall_reverb_tail(
+                    transformed, src_sr, decay_sec=0.6, wet_db=-16.0, tail_pad_sec=tail_pad
+                )
+            if transformed.shape[1] < target_samples:
+                transformed = np.pad(transformed, ((0, 0), (0, target_samples - transformed.shape[1])))
+        transformed = np.ascontiguousarray(transformed[:, :target_samples], dtype=np.float32)
+
+        # Level-match & apply vocal-pocket ducking when target vocals are active
+        rms = float(np.sqrt(np.mean(transformed * transformed) + 1e-12))
+        if rms > 1e-6:
+            target_rms = 10.0 ** (-17.5 / 20.0)
+            gain = min(target_rms / rms, 0.85 / max(float(np.max(np.abs(transformed))), 1e-6))
+            transformed *= gain
+
+        if stem_type in ("other", "vocals"):
+            transformed = apply_peaking_eq(
+                transformed, src_sr, freq_hz=1850.0, gain_db=-3.0, q=1.1
+            ) * (1.0 - tgt_analysis.gap_mask)[None, :] + transformed * tgt_analysis.gap_mask[None, :]
+            env_db = -2.5 + 4.0 * tgt_analysis.gap_mask
+            transformed *= (10.0 ** (env_db / 20.0))[None, :]
+
+        # Smooth 80ms fade-in and 120ms fade-out
+        fade_in = min(int(round(0.080 * src_sr)), target_samples // 4)
+        fade_out = min(int(round(0.120 * src_sr)), target_samples // 4)
+        if fade_in > 1:
+            transformed[:, :fade_in] *= (0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fade_in, dtype=np.float32))))[None, :]
+        if fade_out > 1:
+            transformed[:, -fade_out:] *= (0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_out, dtype=np.float32))))[None, :]
+
+        if np.isnan(transformed).any() or np.isinf(transformed).any():
+            raise RuntimeError("Extracted stem contains NaN or Inf samples")
+
+        stem_rms_db = round(20.0 * math.log10(float(np.sqrt(np.mean(transformed * transformed) + 1e-12))), 2)
+
+        carved_song = apply_peaking_eq(song_region, src_sr, freq_hz=1450.0, gain_db=-2.0, q=0.85)
+        mixed_raw = carved_song + transformed
+        mixed, true_peak_db = lookahead_true_peak_limit(mixed_raw, src_sr, ceiling_dbtp=-1.0)
+
+        stem_path = output_dir / "overdub_stem.wav"
+        preview_path = output_dir / "preview_mixed.wav"
+        sf.write(str(stem_path), transformed.T, src_sr, subtype="PCM_24")
+        sf.write(str(preview_path), mixed.T, src_sr, subtype="PCM_24")
+
+        elapsed_sec = round(time.perf_counter() - t0, 2)
+        peak_vram_mb = get_cuda_peak_vram_mb(device)
+        emit("progress", stage="complete", pct=100, vram_mb=get_cuda_vram_mb(device), peak_vram_mb=peak_vram_mb)
+
+        return {
+            "mode": "extract_stem",
+            "stem_type": stem_type,
+            "detected_key": target_key,
+            "donor_key": donor_key,
+            "semitone_shift": semitone_shift,
+            "detected_bpm": target_bpm,
+            "donor_bpm": donor_bpm,
+            "stretch_ratio": round(stretch_ratio, 5),
+            "vram_mode_used": mode_used,
+            "peak_vram_mb": peak_vram_mb,
+            "generation_time_sec": elapsed_sec,
+            "stem_rms_db": stem_rms_db,
+            "preview_true_peak_db": true_peak_db,
+            "sample_rate": src_sr,
+            "channels": int(transformed.shape[0]),
+            "duration_sec": round(duration_sec, 3),
             "overdub_stem_path": str(stem_path),
             "preview_mixed_path": str(preview_path),
         }
@@ -1061,6 +1688,24 @@ def run_daemon(engine: OverdubEngine) -> int:
             elif cmd == "shutdown":
                 emit("shutdown_ack", id=req_id)
                 return 0
+            elif cmd == "extract_stem" or (cmd == "generate" and req.get("mode") == "extract_stem"):
+                result = engine.extract_stem(
+                    input_path=Path(req["input"]),
+                    start_sec=float(req["start_sec"]),
+                    end_sec=float(req["end_sec"]),
+                    source_audio=Path(req["source_audio"]),
+                    source_start_sec=float(req["source_start_sec"]),
+                    source_end_sec=float(req["source_end_sec"]),
+                    output_dir=Path(req["output_dir"]),
+                    stem_type=str(req.get("stem_type", "other")),
+                    auto_match_key=bool(req.get("auto_match_key", True)),
+                    auto_match_bpm=bool(req.get("auto_match_bpm", True)),
+                    semitone_override=float(req["semitone_override"]) if req.get("semitone_override") is not None else None,
+                    donor_instrumental=req.get("donor_instrumental"),
+                    lead_in_sec=float(req.get("lead_in_sec", 2.0)),
+                    vram_mode=str(req.get("vram_mode", "auto")),
+                )
+                emit("result", id=req_id, **result)
             elif cmd == "generate":
                 result = engine.generate(
                     input_path=Path(req["input"]),
@@ -1088,9 +1733,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--status-json", action="store_true", help="Print environment status JSON and exit")
     parser.add_argument("--cache-dir", type=Path, default=None, help="Model cache directory (overrides platform default)")
     parser.add_argument("--daemon", action="store_true", help="Run in stdin/stdout JSON-RPC daemon mode")
-    parser.add_argument("--input", type=Path, help="Input audio WAV/FLAC path")
-    parser.add_argument("--start-sec", type=float, help="Selection start in seconds")
-    parser.add_argument("--end-sec", type=float, help="Selection end in seconds")
+    parser.add_argument("--mode", choices=VALID_MODES, default="generate", help="Worker mode: generate or extract_stem")
+    parser.add_argument("--input", "--input-audio", dest="input", type=Path, help="Target input audio WAV/FLAC path")
+    parser.add_argument("--start-sec", type=float, help="Target selection start in seconds")
+    parser.add_argument("--end-sec", type=float, help="Target selection end in seconds")
     parser.add_argument("--instrument", choices=VALID_INSTRUMENTS, default="electric_guitar")
     parser.add_argument("--output-dir", type=Path, help="Directory for overdub_stem.wav and preview_mixed.wav")
     parser.add_argument("--vram-mode", choices=VALID_VRAM_MODES, default="auto")
@@ -1099,6 +1745,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--lead-in-sec", type=float, default=2.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--guidance-scale", type=float, default=3.0)
+    # extract_stem flags
+    parser.add_argument("--source-audio", type=Path, default=None, help="Donor audio WAV/FLAC path for extract_stem")
+    parser.add_argument("--source-start-sec", type=float, default=None, help="Donor slice start in seconds")
+    parser.add_argument("--source-end-sec", type=float, default=None, help="Donor slice end in seconds")
+    parser.add_argument("--stem-type", choices=VALID_STEM_TYPES, default="other")
+    parser.add_argument("--auto-match-key", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--auto-match-bpm", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--semitone-override", type=float, default=None)
+    parser.add_argument("--donor-instrumental", action=argparse.BooleanOptionalAction, default=None)
     return parser.parse_args(argv)
 
 
@@ -1117,19 +1772,43 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        result = engine.generate(
-            input_path=args.input,
-            start_sec=args.start_sec,
-            end_sec=args.end_sec,
-            instrument=args.instrument,
-            output_dir=args.output_dir,
-            vram_mode=args.vram_mode,
-            style_prompt=args.style_prompt,
-            bpm_override=args.bpm,
-            lead_in_sec=args.lead_in_sec,
-            seed=args.seed,
-            guidance_scale=args.guidance_scale,
-        )
+        if args.mode == "extract_stem":
+            if args.source_audio is None or args.source_start_sec is None or args.source_end_sec is None:
+                emit(
+                    "error",
+                    message="--source-audio, --source-start-sec, and --source-end-sec are required for --mode extract_stem",
+                )
+                return 2
+            result = engine.extract_stem(
+                input_path=args.input,
+                start_sec=args.start_sec,
+                end_sec=args.end_sec,
+                source_audio=args.source_audio,
+                source_start_sec=args.source_start_sec,
+                source_end_sec=args.source_end_sec,
+                output_dir=args.output_dir,
+                stem_type=args.stem_type,
+                auto_match_key=args.auto_match_key,
+                auto_match_bpm=args.auto_match_bpm,
+                semitone_override=args.semitone_override,
+                donor_instrumental=args.donor_instrumental,
+                lead_in_sec=args.lead_in_sec,
+                vram_mode=args.vram_mode,
+            )
+        else:
+            result = engine.generate(
+                input_path=args.input,
+                start_sec=args.start_sec,
+                end_sec=args.end_sec,
+                instrument=args.instrument,
+                output_dir=args.output_dir,
+                vram_mode=args.vram_mode,
+                style_prompt=args.style_prompt,
+                bpm_override=args.bpm,
+                lead_in_sec=args.lead_in_sec,
+                seed=args.seed,
+                guidance_scale=args.guidance_scale,
+            )
         emit("result", **result)
         return 0
     except Exception as exc:

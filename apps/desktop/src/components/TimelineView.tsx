@@ -688,29 +688,29 @@ const TimelineViewInner: React.FC<TimelineViewProps> = ({
         </div>
       )}
 
-      {/* Studio AI Overdub Tray & Active Overdub Stems */}
-      {(overdubOpen ||
-        state.decks.A.overdubs.length > 0 ||
-        state.decks.B.overdubs.length > 0) && (
-        <div className="studio-overdub-dock">
-          <OverdubBandmateTray
-            open={overdubOpen}
-            deckId={overdubDeck}
-            state={state}
-            store={store}
-            region={overdubRegion}
-            onRegionChange={setOverdubRegion}
-            onClose={() => setOverdubOpen(false)}
-            allowDeckSwitch
-            onSwitchDeck={(dk) => setOverdubDeck(dk === 'B' ? 'B' : 'A')}
-          />
-          <ActiveOverdubRibbons deckId="A" overdubs={state.decks.A.overdubs} store={store} />
-          <ActiveOverdubRibbons deckId="B" overdubs={state.decks.B.overdubs} store={store} />
-        </div>
-      )}
-
       {/* Multi-Track DAW Arrangement Workbench */}
       <div className="timeline-workbench">
+        {/* Studio AI Overdub Tray & Active Overdub Stems */}
+        {(overdubOpen ||
+          state.decks.A.overdubs.length > 0 ||
+          state.decks.B.overdubs.length > 0) && (
+          <div className="studio-overdub-dock">
+            <OverdubBandmateTray
+              open={overdubOpen}
+              deckId={overdubDeck}
+              state={state}
+              store={store}
+              region={overdubRegion}
+              onRegionChange={setOverdubRegion}
+              onClose={() => setOverdubOpen(false)}
+              allowDeckSwitch
+              onSwitchDeck={(dk) => setOverdubDeck(dk === 'B' ? 'B' : 'A')}
+            />
+            <ActiveOverdubRibbons deckId="A" overdubs={state.decks.A.overdubs} store={store} />
+            <ActiveOverdubRibbons deckId="B" overdubs={state.decks.B.overdubs} store={store} />
+          </div>
+        )}
+
         {/* Row 0: Beat/Bar Ruler */}
         <div className="timeline-grid-row">
           <div className="timeline-lane-header">
