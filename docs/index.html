@@ -6,7 +6,7 @@
     <title>CueDeck Documentation: Real-Time Rust DJ Engine and MCP Studio</title>
     <meta
       name="description"
-      content="Official documentation for CueDeck v0.4.0: AutoMix home player, AI Bandmate vocal-tone guitar and drum overdubs, 4 GB / 6 GB GPU layer-streaming, zero-allocation Rust DSP, and 16-tool MCP studio."
+      content="Official documentation for CueDeck v0.4.1: AutoMix home player, From Another Song cross-song stem extraction, AI Bandmate guitar and drum overdubs, 4 GB / 6 GB GPU layer-streaming, and 17-tool MCP studio."
     />
     <link rel="stylesheet" href="./styles.css" />
     <script defer src="./app.js"></script>
@@ -47,7 +47,7 @@
           </svg>
           <div>
             <div class="brand-title">CueDeck</div>
-            <div class="brand-version">v0.4.0 Documentation</div>
+            <div class="brand-version">v0.4.1 Documentation</div>
           </div>
         </a>
 
@@ -79,9 +79,9 @@
           <p class="lead">
             Drop in MP3, WAV, FLAC, OGG, or M4A tracks (or auto-load <code>~/Music</code>), click
             <strong>Play AutoMix</strong>, add <strong>AI Bandmate Electric Guitar or Drum Beat
-            Overdubs</strong> (<code>+ Add Guitar / Drums</code>) conditioned on the singer's voice
-            and chords, pick a Mix Vibe, or steer transitions with Claude, ChatGPT, Gemini, or
-            local Ollama. Switch to <strong>Library</strong>, <strong>Studio</strong>, or
+            Overdubs</strong> or extract stems <strong>From Another Song</strong> locked to key and
+            BPM, pick a Mix Vibe, or steer transitions with Claude, ChatGPT, Gemini, or local
+            Ollama. Switch to <strong>Library</strong>, <strong>Studio</strong>, or
             <strong>Pro Decks</strong> whenever you want manual control.
           </p>
 
@@ -128,10 +128,10 @@
           <p>
             Download the native installer for your operating system from
             <a href="https://github.com/Pratham-Solanki911/cuedeck/releases/latest">GitHub Releases</a>:
-            Windows <code>CueDeck-Setup-0.4.0.exe</code> (NSIS installer) or
-            <code>CueDeck-0.4.0-win.zip</code> (portable ZIP), macOS
-            <code>CueDeck-0.4.0-arm64.dmg</code> or <code>CueDeck-0.4.0-arm64-mac.zip</code>, or
-            Linux <code>CueDeck-0.4.0.AppImage</code> and <code>cuedeck_0.4.0_amd64.deb</code>.
+            Windows <code>CueDeck-Setup-0.4.1.exe</code> (NSIS installer) or
+            <code>CueDeck-0.4.1-win.zip</code> (portable ZIP), macOS
+            <code>CueDeck-0.4.1-arm64.dmg</code> or <code>CueDeck-0.4.1-arm64-mac.zip</code>, or
+            Linux <code>CueDeck-0.4.1.AppImage</code> and <code>cuedeck_0.4.1_amd64.deb</code>.
           </p>
 
           <h3>macOS Installation (Apple Silicon &amp; Intel)</h3>
@@ -213,18 +213,17 @@
             <a class="route-card" href="./user-guide.html">
               <h3 class="route-card-title">Listeners, Overdubs &amp; Pro Decks</h3>
               <p class="route-card-desc">
-                Start with AutoMix (Play AutoMix, 4 Mix Vibes, + Add Guitar / Drums AI Bandmate
-                overdubs), then explore Studio timeline exports and Pro Decks manual mixing.
+                Start with AutoMix (Play AutoMix, 4 Mix Vibes, + Add Guitar / Drums, From Another
+                Song stem extraction), then explore Studio exports and Pro Decks manual mixing.
               </p>
               <span class="route-card-meta">Open User Guide</span>
             </a>
 
             <a class="route-card" href="./ai-mcp.html">
-              <h3 class="route-card-title">AI Co-Pilot &amp; 16-Tool MCP</h3>
+              <h3 class="route-card-title">AI Co-Pilot &amp; 17-Tool MCP</h3>
               <p class="route-card-desc">
-                Steer mixes and overdubs with the built-in multi-provider DJ Co-Pilot (Acoustic
-                Solver, Claude, OpenAI, Gemini, OpenRouter, or Ollama) or 1-click install the
-                16-tool MCP server.
+                Steer mixes, overdubs, and cross-song stem extractions with the built-in AI Co-Pilot
+                or 1-click install the 17-tool MCP server.
               </p>
               <span class="route-card-meta">Open AI and MCP Reference</span>
             </a>
@@ -232,9 +231,9 @@
             <a class="route-card" href="./architecture-dsp.html">
               <h3 class="route-card-title">Systems, GPU Streaming &amp; DSP</h3>
               <p class="route-card-desc">
-                Inspect the 4-thread wait-free ring topology, 4-stage AI Bandmate pipeline (6 GB
-                fast FP16 vs. 4 GB double-buffered layer-streaming), sample-locked overdubs, and
-                Cross-Deck Auto-Carve math.
+                Inspect the 4-thread wait-free ring topology, From Another Song phase-locked
+                vocoder, 4-stage AI Bandmate pipeline (6 GB fast FP16 vs. 4 GB layer-streaming),
+                and Cross-Deck Auto-Carve math.
               </p>
               <span class="route-card-meta">Open Architecture and DSP</span>
             </a>

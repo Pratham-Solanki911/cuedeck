@@ -1305,8 +1305,8 @@ describe('CueDeck Desktop Booth Physics, Safety Interlocks & Bridge Suite', () =
     }
   });
 
-  it('(u) Expanded 16-Tool MCP AI DJ & Overdub Suite: acoustic DNA, transition analysis, custom choreography, Auto-Carve, Set Architect, bar seek, key-shift & overdubs', async () => {
-    expect(MCP_TOOLS_LIST.length).toBe(16);
+  it('(u) Expanded 17-Tool MCP AI DJ & Overdub Suite: acoustic DNA, transition analysis, custom choreography, Auto-Carve, Set Architect, bar seek, key-shift, overdubs & cross-song stem extraction', async () => {
+    expect(MCP_TOOLS_LIST.length).toBe(17);
     let carveEnabled = false;
     let keyShifted = 0;
 
@@ -1348,6 +1348,7 @@ describe('CueDeck Desktop Booth Physics, Safety Interlocks & Bridge Suite', () =
       'set_deck_key_shift',
       'generate_ai_instrument_overdub',
       'clear_deck_overdub',
+      'extract_song_stem_overdub',
     ]) {
       expect(toolNames).toContain(expected);
     }

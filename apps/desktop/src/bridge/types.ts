@@ -3,7 +3,16 @@ export type ViewId = 'automix' | 'F1' | 'F2' | 'F3';
 export type ThemeMode = 'dark';
 export type MixVibeId = 'smooth_blend' | 'party_drop' | 'vocal_mashup' | 'chill_radio';
 export type AutoMixRunState = 'idle' | 'playing' | 'transitioning' | 'paused';
-export type OverdubInstrument = 'electric_guitar' | 'drums' | 'guitar_and_drums';
+export type OverdubSourceMode = 'generate' | 'extract_stem';
+export type OverdubStemType = 'other' | 'vocals' | 'drums' | 'bass';
+export type OverdubInstrument =
+  | 'electric_guitar'
+  | 'drums'
+  | 'guitar_and_drums'
+  | 'stem_other'
+  | 'stem_vocals'
+  | 'stem_drums'
+  | 'stem_bass';
 export type OverdubStyle =
   | 'match_singer'
   | 'clean_ambient'
@@ -28,6 +37,10 @@ export interface OverdubSlotTelemetry {
   peakVramMb?: number;
   filePath?: string;
   trackId?: string;
+  sourceMode?: OverdubSourceMode;
+  stemType?: OverdubStemType;
+  donorKey?: string;
+  semitoneShift?: number;
 }
 
 export interface OverdubRuntimeStatus {
@@ -51,9 +64,20 @@ export interface OverdubProgressEvent {
   singerToneClass?: string;
   detectedKey?: string;
   detectedBpm?: number;
+  mode?: OverdubSourceMode;
+  donorKey?: string;
+  donorBpm?: number;
+  semitoneShift?: number;
   done?: boolean;
   cancelled?: boolean;
   error?: string;
+}
+
+export interface DonorPickResult {
+  canceled: boolean;
+  filePath?: string;
+  title?: string;
+  durationSec?: number;
 }
 
 export interface OverdubGenerateRequest {
@@ -66,6 +90,14 @@ export interface OverdubGenerateRequest {
   vramMode: OverdubVramMode;
   gain?: number;
   slot?: number;
+  sourceMode?: OverdubSourceMode;
+  sourceAudioPath?: string;
+  sourceTitle?: string;
+  sourceStartSec?: number;
+  sourceEndSec?: number;
+  stemType?: OverdubStemType;
+  autoMatchKey?: boolean;
+  autoMatchBpm?: boolean;
 }
 
 export interface OverdubGenerateResult {
@@ -81,6 +113,12 @@ export interface OverdubGenerateResult {
   detectedKey?: string;
   detectedBpm?: number;
   peakVramMb?: number;
+  sourceMode?: OverdubSourceMode;
+  stemType?: OverdubStemType;
+  donorKey?: string;
+  donorBpm?: number;
+  semitoneShift?: number;
+  stretchRatio?: number;
   error?: string;
 }
 export type AudioDriverMode =
@@ -570,6 +608,7 @@ export interface OpenDjPreloadApi {
   runDemucsStems?: (trackId: string) => Promise<{ ok: boolean; message: string }>;
   getOverdubStatus?: (forceRefresh?: boolean) => Promise<OverdubRuntimeStatus>;
   installNeuralOverdub?: () => Promise<{ ok: boolean; message: string; status?: OverdubRuntimeStatus }>;
+  pickOverdubDonor?: () => Promise<DonorPickResult>;
   generateOverdub?: (req: OverdubGenerateRequest) => Promise<OverdubGenerateResult>;
   cancelOverdub?: () => Promise<{ ok: boolean }>;
   onOverdubProgress?: (listener: (ev: OverdubProgressEvent) => void) => () => void;

@@ -221,6 +221,13 @@
   box-shadow: inset 0 0 0 1px var(--accent-ai-ghost);
 }
 
+.hw-btn.is-stem-active,
+.hw-pill.is-stem-active {
+  background-color: var(--accent-stem-soft);
+  color: var(--accent-stem-ink);
+  box-shadow: inset 0 0 0 1px var(--accent-stem);
+}
+
 .hw-btn.is-clip-active,
 .hw-pill.is-clip-active {
   background-color: var(--alert-clip-soft);
@@ -4031,25 +4038,26 @@ input[type='checkbox']:checked::before {
 .overdub-wave-marker {
   position: absolute;
   bottom: 0;
-  height: 5px;
-  border-radius: 2px 2px 0 0;
+  height: 3px;
+  border-radius: 2px;
   pointer-events: none;
-  opacity: 0.92;
+  opacity: 0.95;
 }
 
 .overdub-wave-marker.is-guitar {
   background-color: var(--accent-cue);
-  box-shadow: 0 -8px 0 var(--accent-cue-soft);
 }
 
 .overdub-wave-marker.is-drums {
   background-color: var(--accent-sync);
-  box-shadow: 0 -8px 0 var(--accent-sync-soft);
 }
 
 .overdub-wave-marker.is-band {
   background-color: var(--accent-play);
-  box-shadow: 0 -8px 0 var(--accent-play-soft);
+}
+
+.overdub-wave-marker.is-stem {
+  background-color: var(--accent-stem);
 }
 
 .overdub-wave-marker.is-muted {
@@ -4059,16 +4067,17 @@ input[type='checkbox']:checked::before {
 .studio-overdub-dock {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 8px 12px;
-  max-height: 280px;
-  overflow-y: auto;
+  gap: 6px;
+  padding: 6px 12px;
   flex-shrink: 0;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--border-control) var(--surface-void);
   background-color: var(--surface-panel);
   border-bottom: 1px solid var(--border-hairline);
+}
+
+.studio-overdub-dock .overdub-tray {
+  margin-top: 0;
+  padding: 8px 12px;
+  gap: 6px;
 }
 
 .overdub-tray {
@@ -4092,9 +4101,48 @@ input[type='checkbox']:checked::before {
 
 .overdub-control-row {
   display: grid;
-  grid-template-columns: 74px minmax(0, 1fr);
+  grid-template-columns: 82px minmax(0, 1fr);
   align-items: center;
   gap: 8px;
+}
+
+.overdub-donor-chip {
+  display: inline-block;
+  max-width: 220px;
+  line-height: 26px;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.overdub-donor-badge {
+  display: inline-block;
+  max-width: 240px;
+  line-height: 26px;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.overdub-slice-inputs {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.overdub-time-input {
+  width: 56px;
+  height: 24px;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-control);
+  background-color: var(--surface-void);
+  color: var(--ink-primary);
+  font-size: 11px;
+  text-align: right;
 }
 
 .overdub-row-label {
@@ -4220,6 +4268,11 @@ input[type='checkbox']:checked::before {
 .overdub-instr-tag.is-band {
   background-color: var(--accent-play-soft);
   color: var(--accent-play-ink);
+}
+
+.overdub-instr-tag.is-stem {
+  background-color: var(--accent-stem-soft);
+  color: var(--accent-stem-ink);
 }
 
 .overdub-ribbon-label {

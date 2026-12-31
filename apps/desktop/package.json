@@ -1,6 +1,6 @@
 {
   "name": "@cuedeck/desktop",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "productName": "CueDeck",
   "description": "CueDeck — Effortless AI AutoMix Player & Real-Time Rust Mixing Studio",

@@ -74,6 +74,7 @@
   --accent-sync: oklch(0.78 0.125 220);
   --accent-slip: oklch(0.68 0.195 32);
   --accent-ai-ghost: oklch(0.74 0.135 300);
+  --accent-stem: oklch(0.78 0.155 325);
 
   /* High-Contrast Foreground Ink Tokens (>= 7.5:1 over Dark -soft pills) */
   --accent-cue-ink: oklch(0.86 0.145 62);
@@ -81,6 +82,7 @@
   --accent-sync-ink: oklch(0.87 0.110 220);
   --accent-slip-ink: oklch(0.84 0.155 32);
   --accent-ai-ghost-ink: oklch(0.86 0.120 300);
+  --accent-stem-ink: oklch(0.88 0.130 325);
   --alert-clip-ink: oklch(0.84 0.165 26);
 
   --meter-nominal: oklch(0.72 0.155 148);
@@ -93,6 +95,7 @@
   --accent-sync-soft: oklch(0.78 0.125 220 / 0.18);
   --accent-slip-soft: oklch(0.68 0.195 32 / 0.20);
   --accent-ghost-soft: oklch(0.74 0.135 300 / 0.18);
+  --accent-stem-soft: oklch(0.78 0.155 325 / 0.18);
   --alert-clip-soft: oklch(0.63 0.225 26 / 0.22);
   --selection-bg: oklch(0.74 0.175 62 / 0.28);
 

@@ -531,7 +531,7 @@ export function createInitialBoothState(initialTracks: TrackMetadata[] = []): Bo
       transitionDurationSec: initialWinSec,
       transitionStartSec: Math.max(0, (track1?.durationSeconds ?? 40) - initialWinSec),
       plainEnglishReason:
-        'Key-matched blends with vocal guard. Click + Add Guitar / Drums to layer backing parts.',
+        'Key-matched blends with vocal guard. Click + Add Guitar / Stem to layer backing parts or song stems.',
       smartOrdered: false,
       aiPromptNotice: null,
     },

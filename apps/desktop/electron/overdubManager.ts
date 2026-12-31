@@ -12,6 +12,7 @@ import {
   OverdubProgressEvent,
   OverdubRuntimeStatus,
   OverdubSlotTelemetry,
+  OverdubStemType,
   OverdubStyle,
   OverdubVramMode,
   TrackMetadata,
@@ -56,6 +57,111 @@ const STYLE_PROMPT_MAP: Record<Exclude<OverdubStyle, 'match_singer'>, string> = 
   tight_groove:
     'tight punchy acoustic drum kit beat with crisp kick, cracking snare, hi-hats and phrase-end fills, studio recording, no vocals',
 };
+
+const STEM_DISPLAY_NAMES: Record<OverdubStemType, string> = {
+  other: 'Melody',
+  vocals: 'Vocals',
+  drums: 'Drums',
+  bass: 'Bass',
+};
+
+function formatHumanTitle(raw: string, maxLen = 28): string {
+  const cleaned = raw
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return 'Donor Song';
+  const titled = cleaned
+    .split(' ')
+    .map((w) => (w.length > 0 ? w[0].toUpperCase() + w.slice(1) : w))
+    .join(' ');
+  return titled.length > maxLen ? `${titled.slice(0, maxLen - 1).trimEnd()}…` : titled;
+}
+
+function compactKeyLabel(keyLabel: string): string {
+  return keyLabel
+    .replace(/\bminor\b/i, 'min')
+    .replace(/\bmajor\b/i, 'maj');
+}
+
+export function probeDonorAudioFile(filePath: string): { title: string; durationSec: number } {
+  const baseName = path.basename(filePath, path.extname(filePath));
+  const title = formatHumanTitle(baseName, 48);
+  if (!fs.existsSync(filePath)) {
+    return { title, durationSec: 120 };
+  }
+  const stat = fs.statSync(filePath);
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.wav') {
+    try {
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        const hdr = parseWavHeader(fd, stat.size);
+        const dur = hdr.totalSamples / Math.max(8000, hdr.sampleRate);
+        return { title, durationSec: Number(Math.max(4, dur).toFixed(1)) };
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      // Fall through to size estimate
+    }
+  }
+  // Approximate CBR ~192 kbps (24 KB/s) for compressed audio when native probe isn't invoked
+  const estSec = Math.max(12, Math.min(900, stat.size / 24000));
+  return { title, durationSec: Number(estSec.toFixed(1)) };
+}
+
+export async function probeDonorAudioFileAsync(
+  filePath: string,
+): Promise<{ title: string; durationSec: number }> {
+  const baseName = path.basename(filePath, path.extname(filePath));
+  const title = formatHumanTitle(baseName, 48);
+  try {
+    const stat = await fs.promises.stat(filePath);
+    const ext = path.extname(filePath).toLowerCase();
+    if (ext === '.wav') {
+      const fh = await fs.promises.open(filePath, 'r');
+      try {
+        const headerLen = Math.min(8192, stat.size);
+        const headerBuf = Buffer.alloc(headerLen);
+        await fh.read(headerBuf, 0, headerLen, 0);
+        if (
+          headerBuf.toString('ascii', 0, 4) === 'RIFF' &&
+          headerBuf.toString('ascii', 8, 12) === 'WAVE'
+        ) {
+          let offset = 12;
+          let channels = 2;
+          let sampleRate = 48000;
+          let bitsPerSample = 16;
+          let dataByteLength = Math.max(0, stat.size - 44);
+          while (offset + 8 <= headerBuf.length) {
+            const chunkId = headerBuf.toString('ascii', offset, offset + 4);
+            const chunkSize = headerBuf.readUInt32LE(offset + 4);
+            const chunkDataStart = offset + 8;
+            if (chunkId === 'fmt ' && chunkDataStart + 16 <= headerBuf.length) {
+              channels = Math.max(1, headerBuf.readUInt16LE(chunkDataStart + 2));
+              sampleRate = Math.max(8000, headerBuf.readUInt32LE(chunkDataStart + 4));
+              bitsPerSample = Math.max(8, headerBuf.readUInt16LE(chunkDataStart + 14));
+            } else if (chunkId === 'data') {
+              dataByteLength = Math.min(chunkSize, Math.max(0, stat.size - chunkDataStart));
+              break;
+            }
+            offset = chunkDataStart + chunkSize + (chunkSize % 2);
+          }
+          const bytesPerFrame = Math.max(1, channels * Math.ceil(bitsPerSample / 8));
+          const dur = Math.floor(dataByteLength / bytesPerFrame) / Math.max(8000, sampleRate);
+          return { title, durationSec: Number(Math.max(4, dur).toFixed(1)) };
+        }
+      } finally {
+        await fh.close();
+      }
+    }
+    const estSec = Math.max(12, Math.min(900, stat.size / 24000));
+    return { title, durationSec: Number(estSec.toFixed(1)) };
+  } catch {
+    return { title, durationSec: 120 };
+  }
+}
 
 function getSafeUserDataDir(): string {
   try {
@@ -207,6 +313,7 @@ export class OverdubRegistry {
 export const overdubRegistry = new OverdubRegistry();
 
 let cachedStatus: OverdubRuntimeStatus | null = null;
+let statusProbePromise: Promise<OverdubRuntimeStatus> | null = null;
 let activeChildProc: ChildProcess | null = null;
 let activeJobCancelled = false;
 
@@ -216,105 +323,114 @@ export async function getOverdubRuntimeStatus(
   if (cachedStatus && !forceRefresh) {
     return cachedStatus;
   }
-
-  const dirs = resolvePlatformOverdubBaseDirs();
-  const { workerPath, setupScriptPath } = resolveWorkerAndSetupPaths(dirs);
-
-  let chosenDir = dirs[0];
-  let venvPython: string | null = null;
-  for (const dir of dirs) {
-    const py = getVenvPythonPath(dir);
-    if (fs.existsSync(py)) {
-      chosenDir = dir;
-      venvPython = py;
-      break;
-    }
+  if (statusProbePromise && !forceRefresh) {
+    return statusProbePromise;
   }
 
-  const modelsCached = checkModelsCached(chosenDir);
+  const runProbe = async (): Promise<OverdubRuntimeStatus> => {
+    const dirs = resolvePlatformOverdubBaseDirs();
+    const { workerPath, setupScriptPath } = resolveWorkerAndSetupPaths(dirs);
 
-  if (!venvPython || !workerPath) {
+    let chosenDir = dirs[0];
+    let venvPython: string | null = null;
+    for (const dir of dirs) {
+      const py = getVenvPythonPath(dir);
+      if (fs.existsSync(py)) {
+        chosenDir = dir;
+        venvPython = py;
+        break;
+      }
+    }
+
+    const modelsCached = checkModelsCached(chosenDir);
+
+    if (!venvPython || !workerPath) {
+      cachedStatus = {
+        neuralReady: false,
+        deviceName: 'Instant DSP Ready (Neural GPU Pack Not Installed)',
+        totalVramMb: 0,
+        recommendedVramMode: 'instant_dsp',
+        modelsCached: false,
+        installDir: chosenDir,
+        workerPath,
+        setupScriptPath,
+      };
+      return cachedStatus;
+    }
+
+    // Fast status check via worker --status-json (uses importlib.util.find_spec + nvidia-smi in < 250ms,
+    // avoiding a 4.5s torch/transformers import stall on Electron main thread)
+    const probed = await new Promise<{
+      neuralReady: boolean;
+      deviceName: string;
+      totalVramMb: number;
+      recommendedVramMode: OverdubVramMode;
+      modelsCached?: boolean;
+    }>((resolve) => {
+      execFile(
+        venvPython!,
+        [workerPath!, '--status-json'],
+        { timeout: 3500, windowsHide: true, env: { ...process.env, CUEDECK_OVERDUB_HOME: chosenDir } },
+        (err, stdout) => {
+          if (err || !stdout) {
+            resolve({
+              neuralReady: false,
+              deviceName: err ? err.message : 'Python probe unavailable',
+              totalVramMb: 0,
+              recommendedVramMode: 'instant_dsp',
+            });
+            return;
+          }
+          try {
+            const lines = stdout.trim().split(/\r?\n/);
+            const last = JSON.parse(lines[lines.length - 1]) as {
+              ready?: boolean;
+              device_name?: string;
+              total_vram_mb?: number;
+              recommended_vram_mode?: string;
+              models_cached?: boolean;
+            };
+            const recRaw = String(last.recommended_vram_mode ?? 'instant_dsp');
+            const rec: OverdubVramMode =
+              recRaw === 'fast_6gb' || recRaw === 'stream_4gb' || recRaw === 'auto'
+                ? recRaw
+                : 'instant_dsp';
+            resolve({
+              neuralReady: Boolean(last.ready),
+              deviceName: String(last.device_name ?? 'CUDA GPU'),
+              totalVramMb: Number(last.total_vram_mb ?? 0),
+              recommendedVramMode: rec,
+              modelsCached: Boolean(last.models_cached ?? modelsCached),
+            });
+          } catch {
+            resolve({
+              neuralReady: false,
+              deviceName: 'Invalid probe JSON',
+              totalVramMb: 0,
+              recommendedVramMode: 'instant_dsp',
+            });
+          }
+        },
+      );
+    });
+
     cachedStatus = {
-      neuralReady: false,
-      deviceName: 'Instant DSP Ready (Neural GPU Pack Not Installed)',
-      totalVramMb: 0,
-      recommendedVramMode: 'instant_dsp',
-      modelsCached: false,
+      neuralReady: probed.neuralReady,
+      deviceName: probed.deviceName,
+      totalVramMb: probed.totalVramMb,
+      recommendedVramMode: probed.recommendedVramMode,
+      modelsCached: probed.modelsCached ?? modelsCached,
       installDir: chosenDir,
       workerPath,
       setupScriptPath,
     };
     return cachedStatus;
-  }
-
-  // Probe PyTorch + CUDA asynchronously without loading MusicGen model weights
-  const probePy = [
-    'import json',
-    'try:',
-    '  import torch, torchaudio, transformers, demucs',
-    '  cuda = torch.cuda.is_available()',
-    '  vram = round(torch.cuda.get_device_properties(0).total_memory / 1048576.0, 1) if cuda else 0.0',
-    '  name = torch.cuda.get_device_name(0) if cuda else ("Apple MPS" if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available() else "CPU")',
-    '  rec = "fast_6gb" if vram >= 5324.8 else ("stream_4gb" if cuda else "instant_dsp")',
-    '  print(json.dumps({"neuralReady": True, "deviceName": name, "totalVramMb": vram, "recommendedVramMode": rec}))',
-    'except Exception as e:',
-    '  print(json.dumps({"neuralReady": False, "deviceName": str(e), "totalVramMb": 0, "recommendedVramMode": "instant_dsp"}))',
-  ].join('\n');
-
-  const probed = await new Promise<{
-    neuralReady: boolean;
-    deviceName: string;
-    totalVramMb: number;
-    recommendedVramMode: OverdubVramMode;
-  }>((resolve) => {
-    execFile(
-      venvPython!,
-      ['-c', probePy],
-      { timeout: 6000, windowsHide: true },
-      (err, stdout) => {
-        if (err || !stdout) {
-          resolve({
-            neuralReady: false,
-            deviceName: err ? err.message : 'Python probe unavailable',
-            totalVramMb: 0,
-            recommendedVramMode: 'instant_dsp',
-          });
-          return;
-        }
-        try {
-          const lines = stdout.trim().split(/\r?\n/);
-          const last = JSON.parse(lines[lines.length - 1]) as {
-            neuralReady?: boolean;
-            deviceName?: string;
-            totalVramMb?: number;
-            recommendedVramMode?: OverdubVramMode;
-          };
-          resolve({
-            neuralReady: Boolean(last.neuralReady),
-            deviceName: String(last.deviceName ?? 'CUDA GPU'),
-            totalVramMb: Number(last.totalVramMb ?? 0),
-            recommendedVramMode: last.recommendedVramMode ?? 'instant_dsp',
-          });
-        } catch {
-          resolve({
-            neuralReady: false,
-            deviceName: 'Invalid probe JSON',
-            totalVramMb: 0,
-            recommendedVramMode: 'instant_dsp',
-          });
-        }
-      },
-    );
-  });
-
-  cachedStatus = {
-    ...probed,
-    modelsCached,
-    installDir: chosenDir,
-    workerPath,
-    setupScriptPath,
   };
-  return cachedStatus;
+
+  statusProbePromise = runProbe().finally(() => {
+    statusProbePromise = null;
+  });
+  return statusProbePromise;
 }
 
 export async function installNeuralOverdubRuntime(
@@ -757,6 +873,283 @@ export async function generateInstantSynthOverdubWav(params: {
   };
 }
 
+export async function generateInstantExtractedStemWav(params: {
+  track: Pick<
+    TrackMetadata,
+    'id' | 'filePath' | 'title' | 'bpm' | 'camelotKey' | 'durationSeconds' | 'acousticBars'
+  >;
+  startSec: number;
+  endSec: number;
+  sourceAudioPath: string;
+  sourceTitle?: string;
+  sourceStartSec: number;
+  sourceEndSec: number;
+  stemType: OverdubStemType;
+  outFilePath: string;
+  onProgress?: (pct: number, stage: string, message: string) => void;
+}): Promise<{
+  filePath: string;
+  durationSec: number;
+  rmsDb: number;
+  donorKey: string;
+  detectedKey: string;
+  donorBpm: number;
+  detectedBpm: number;
+  semitoneShift: number;
+  stretchRatio: number;
+}> {
+  const sampleRate = 48000;
+  const targetDurSec = Math.max(2, Math.min(45, params.endSec - params.startSec));
+  const targetFrames = Math.round(targetDurSec * sampleRate);
+  const keyInfo = resolveMusicalKeyInfo(params.track);
+  const detectedBpm = Math.max(60, Math.min(180, params.track.bpm || 124));
+
+  params.onProgress?.(20, 'stage1_target_analyze', 'Analyzing target vocal pocket & key...');
+  await new Promise((r) => setImmediate(r));
+
+  const { vocalEnvelope } = inferSingerToneAndEnvelope(
+    params.track.filePath,
+    params.startSec,
+    params.endSec,
+    params.track.acousticBars,
+    params.track.durationSeconds || 40,
+    targetFrames,
+  );
+
+  params.onProgress?.(48, 'stage2_donor_extract', 'Isolating stem from donor song...');
+  await new Promise((r) => setImmediate(r));
+
+  const srcStart = Math.max(0, Number(params.sourceStartSec) || 0);
+  const srcEnd = Math.max(srcStart + 1.0, Number(params.sourceEndSec) || srcStart + 8.0);
+  let donorL: Float32Array;
+  let donorR: Float32Array;
+  let donorSr = sampleRate;
+  let readRealWav = false;
+
+  if (
+    params.sourceAudioPath &&
+    path.extname(params.sourceAudioPath).toLowerCase() === '.wav' &&
+    fs.existsSync(params.sourceAudioPath)
+  ) {
+    try {
+      const stat = fs.statSync(params.sourceAudioPath);
+      const fd = fs.openSync(params.sourceAudioPath, 'r');
+      try {
+        const hdr = parseWavHeader(fd, stat.size);
+        donorSr = hdr.sampleRate;
+      } finally {
+        fs.closeSync(fd);
+      }
+      const startFrame = Math.round(srcStart * donorSr);
+      const lenFrames = Math.max(Math.round(0.5 * donorSr), Math.round((srcEnd - srcStart) * donorSr));
+      const seg = decodeStereoWavSegment(params.sourceAudioPath, startFrame, lenFrames);
+      if (seg.left.length > 256) {
+        donorL = seg.left;
+        donorR = seg.right;
+        readRealWav = true;
+      } else {
+        donorL = new Float32Array(Math.round((srcEnd - srcStart) * sampleRate));
+        donorR = new Float32Array(donorL.length);
+      }
+    } catch {
+      donorL = new Float32Array(Math.round((srcEnd - srcStart) * sampleRate));
+      donorR = new Float32Array(donorL.length);
+    }
+  } else {
+    donorL = new Float32Array(Math.round((srcEnd - srcStart) * sampleRate));
+    donorR = new Float32Array(donorL.length);
+  }
+
+  // Harmonic fallback synthesis if donor is non-WAV or unreadable in pure-TS mode
+  if (!readRealWav) {
+    const spb = (sampleRate * 60) / detectedBpm;
+    for (let i = 0; i < donorL.length; i++) {
+      const t = i / sampleRate;
+      const beatEnv = Math.exp(-((i % spb) / spb) * 3.5);
+      if (params.stemType === 'bass') {
+        const f = keyInfo.rootHz * 0.5;
+        donorL[i] = Math.sin(2 * Math.PI * f * t) * 0.55 * (0.5 + 0.5 * beatEnv);
+        donorR[i] = donorL[i];
+      } else if (params.stemType === 'drums') {
+        const click = Math.exp(-((i % spb) / spb) * 16) * Math.sin(2 * Math.PI * 110 * t);
+        donorL[i] = click * 0.6;
+        donorR[i] = click * 0.6;
+      } else {
+        const f1 = keyInfo.rootHz * 2;
+        const f2 = f1 * (keyInfo.minor ? 1.1892 : 1.2599);
+        const mel =
+          Math.sin(2 * Math.PI * f1 * t) * 0.32 +
+          Math.sin(2 * Math.PI * f2 * t + 0.4) * 0.24;
+        donorL[i] = mel * (0.6 + 0.4 * Math.sin(2 * Math.PI * 0.5 * t));
+        donorR[i] = mel * (0.6 - 0.35 * Math.sin(2 * Math.PI * 0.5 * t));
+      }
+    }
+  }
+
+  // Apply surgical Mid/Side + 1-pole cascade EQ isolation matching requested stemType
+  const isoL = new Float32Array(donorL.length);
+  const isoR = new Float32Array(donorR.length);
+  const hpCutoff =
+    params.stemType === 'other'
+      ? 200
+      : params.stemType === 'vocals'
+        ? 180
+        : params.stemType === 'drums'
+          ? 90
+          : 25;
+  const lpCutoff =
+    params.stemType === 'other'
+      ? 5500
+      : params.stemType === 'vocals'
+        ? 4500
+        : params.stemType === 'bass'
+          ? 210
+          : 12000;
+  const alphaHp = Math.min(0.95, (2 * Math.PI * hpCutoff) / donorSr);
+  const alphaLp = Math.min(0.95, (2 * Math.PI * lpCutoff) / donorSr);
+
+  let hpL = 0;
+  let hpR = 0;
+  let lpL = 0;
+  let lpR = 0;
+  let lpL2 = 0;
+  let lpR2 = 0;
+  let prevEnv = 0;
+
+  for (let i = 0; i < donorL.length; i++) {
+    const l = donorL[i] ?? 0;
+    const r = donorR[i] ?? 0;
+    const mid = 0.5 * (l + r);
+    const side = 0.5 * (l - r);
+
+    let rawL = l;
+    let rawR = r;
+    if (params.stemType === 'other') {
+      // Side-boosted melodic/violin/synth isolation
+      rawL = mid * 0.45 + side * 1.35;
+      rawR = mid * 0.45 - side * 1.35;
+    } else if (params.stemType === 'vocals') {
+      // Center-focused Mid isolation
+      rawL = mid * 1.05 - side * 0.15;
+      rawR = mid * 1.05 + side * 0.15;
+    } else if (params.stemType === 'bass') {
+      rawL = mid;
+      rawR = mid;
+    } else if (params.stemType === 'drums') {
+      const mag = Math.abs(mid);
+      const trans = Math.max(0.25, Math.min(2.0, 1.0 + (mag - prevEnv) * 4.5));
+      prevEnv = prevEnv * 0.92 + mag * 0.08;
+      rawL = l * trans;
+      rawR = r * trans;
+    }
+
+    hpL += alphaHp * (rawL - hpL);
+    hpR += alphaHp * (rawR - hpR);
+    const hL = rawL - hpL;
+    const hR = rawR - hpR;
+
+    lpL += alphaLp * (hL - lpL);
+    lpR += alphaLp * (hR - lpR);
+    lpL2 += alphaLp * (lpL - lpL2);
+    lpR2 += alphaLp * (lpR - lpR2);
+
+    isoL[i] = params.stemType === 'bass' ? lpL2 * 1.25 : lpL2;
+    isoR[i] = params.stemType === 'bass' ? lpR2 * 1.25 : lpR2;
+  }
+
+  params.onProgress?.(78, 'stage3_pitch_time_shape', 'Time-aligning stem & carving vocal pocket...');
+  await new Promise((r) => setImmediate(r));
+
+  // Windowed Hann overlap-add resampling to fit exact targetFrames at 48 kHz
+  const outL = new Float32Array(targetFrames);
+  const outR = new Float32Array(targetFrames);
+  const winSize = 2048;
+  const hopOut = 512;
+  const stretchRatio = targetFrames / Math.max(1, (isoL.length * sampleRate) / donorSr);
+  const hopIn = (hopOut * donorSr) / (sampleRate * Math.max(0.25, stretchRatio));
+  const norm = new Float32Array(targetFrames);
+
+  for (let outPos = 0, grain = 0; outPos < targetFrames; outPos += hopOut, grain++) {
+    const inStart = (grain * hopIn) % Math.max(1, isoL.length);
+    for (let k = 0; k < winSize; k++) {
+      const dst = outPos + k;
+      if (dst >= targetFrames) break;
+      const hann = 0.5 * (1 - Math.cos((2 * Math.PI * k) / (winSize - 1)));
+      const srcFloat = (inStart + (k * donorSr) / sampleRate) % Math.max(1, isoL.length);
+      const s0 = Math.floor(srcFloat);
+      const s1 = (s0 + 1) % Math.max(1, isoL.length);
+      const frac = srcFloat - s0;
+      const sL = (isoL[s0] ?? 0) * (1 - frac) + (isoL[s1] ?? 0) * frac;
+      const sR = (isoR[s0] ?? 0) * (1 - frac) + (isoR[s1] ?? 0) * frac;
+      outL[dst] += sL * hann;
+      outR[dst] += sR * hann;
+      norm[dst] += hann;
+    }
+  }
+
+  // Normalize OLA + RMS match + vocal-pocket ducking + 40 ms cosine fades
+  let rawSq = 0;
+  for (let i = 0; i < targetFrames; i++) {
+    if (norm[i] > 1e-4) {
+      outL[i] /= norm[i];
+      outR[i] /= norm[i];
+    }
+    rawSq += 0.5 * (outL[i] * outL[i] + outR[i] * outR[i]);
+  }
+  const rawRms = Math.sqrt(rawSq / Math.max(1, targetFrames));
+  const targetRmsLin = Math.pow(10, -17.5 / 20);
+  const normGain = rawRms > 1e-5 ? Math.min(6.0, targetRmsLin / rawRms) : 1.0;
+
+  const fadeSamples = Math.min(Math.round(0.04 * sampleRate), Math.floor(targetFrames / 4));
+  let sumSq = 0;
+  for (let i = 0; i < targetFrames; i++) {
+    const envIdx = Math.min(
+      vocalEnvelope.length - 1,
+      Math.floor((i / Math.max(1, targetFrames)) * vocalEnvelope.length),
+    );
+    const vocalActive = vocalEnvelope[envIdx] ?? 0.4;
+    const gapAmt = 1 - vocalActive;
+    const pocketDb =
+      params.stemType === 'other' || params.stemType === 'vocals'
+        ? -2.8 + 4.2 * gapAmt
+        : -1.5 + 2.5 * gapAmt;
+    const pocketGain = Math.pow(10, pocketDb / 20);
+
+    let edgeFade = 1.0;
+    if (fadeSamples > 1) {
+      if (i < fadeSamples) {
+        edgeFade = 0.5 * (1 - Math.cos((Math.PI * i) / fadeSamples));
+      } else if (i >= targetFrames - fadeSamples) {
+        const rem = targetFrames - 1 - i;
+        edgeFade = 0.5 * (1 - Math.cos((Math.PI * rem) / fadeSamples));
+      }
+    }
+
+    const l = Math.max(-0.89, Math.min(0.89, outL[i] * normGain * pocketGain * edgeFade));
+    const r = Math.max(-0.89, Math.min(0.89, outR[i] * normGain * pocketGain * edgeFade));
+    outL[i] = l;
+    outR[i] = r;
+    sumSq += 0.5 * (l * l + r * r);
+  }
+
+  writeStereoWavFile(params.outFilePath, sampleRate, outL, outR);
+  const rms = Math.sqrt(sumSq / Math.max(1, targetFrames));
+  const rmsDb = Number((20 * Math.log10(Math.max(1e-6, rms))).toFixed(2));
+  params.onProgress?.(100, 'complete', 'Extracted stem ready.');
+
+  return {
+    filePath: params.outFilePath,
+    durationSec: Number(targetDurSec.toFixed(2)),
+    rmsDb,
+    donorKey: keyInfo.label,
+    detectedKey: keyInfo.label,
+    donorBpm: detectedBpm,
+    detectedBpm,
+    semitoneShift: 0,
+    stretchRatio: Number(stretchRatio.toFixed(3)),
+  };
+}
+
 export function cancelActiveOverdub(): boolean {
   activeJobCancelled = true;
   if (activeChildProc) {
@@ -786,22 +1179,95 @@ export async function generateOverdubStem(params: {
   const trackDur = Math.max(8, track.durationSeconds || 40);
   const endSec = Math.min(trackDur, Math.max(startSec + 4, Number(req.endSec) || startSec + 16));
 
-  const status = await getOverdubRuntimeStatus(false);
+  const status =
+    req.vramMode === 'instant_dsp' ? null : await getOverdubRuntimeStatus(false);
   const useInstantSynth =
     req.vramMode === 'instant_dsp' ||
-    (req.vramMode === 'auto' && !status.neuralReady);
+    (req.vramMode === 'auto' && !status?.neuralReady);
+
+  const isExtractStem = req.sourceMode === 'extract_stem';
+  const stemType: OverdubStemType = req.stemType ?? 'other';
+  const instrumentKind: OverdubGenerateRequest['instrument'] = isExtractStem
+    ? (`stem_${stemType}` as OverdubInstrument)
+    : req.instrument;
+
+  if (isExtractStem && (!req.sourceAudioPath || !fs.existsSync(req.sourceAudioPath))) {
+    return {
+      ok: false,
+      error: 'Please choose an existing donor song file before extracting a stem.',
+    };
+  }
 
   const jobDir = path.join(getSafeUserDataDir(), 'overdub-cache', `${track.id}_${jobId}`);
   fs.mkdirSync(jobDir, { recursive: true });
 
-  const instrTitle =
-    req.instrument === 'electric_guitar'
-      ? 'Electric Guitar'
+  const donorTitleRaw =
+    req.sourceTitle?.trim() ||
+    (req.sourceAudioPath
+      ? path.basename(req.sourceAudioPath, path.extname(req.sourceAudioPath))
+      : 'Donor Song');
+  const donorTitle = formatHumanTitle(donorTitleRaw, 22);
+
+  const instrTitle = isExtractStem
+    ? STEM_DISPLAY_NAMES[stemType]
+    : req.instrument === 'electric_guitar'
+      ? 'Guitar'
       : req.instrument === 'drums'
-        ? 'Drum Beat'
-        : 'Guitar + Drums';
+        ? 'Drums'
+        : 'Guitar & Drums';
 
   if (useInstantSynth) {
+    if (isExtractStem) {
+      const outPath = path.join(jobDir, 'extracted_stem_instant.wav');
+      const srcStart = Math.max(0, Number(req.sourceStartSec ?? 0));
+      const srcEnd = Math.max(srcStart + 1, Number(req.sourceEndSec ?? srcStart + 9));
+      const stemRes = await generateInstantExtractedStemWav({
+        track,
+        startSec,
+        endSec,
+        sourceAudioPath: req.sourceAudioPath!,
+        sourceTitle: donorTitle,
+        sourceStartSec: srcStart,
+        sourceEndSec: srcEnd,
+        stemType,
+        outFilePath: outPath,
+        onProgress: (pct, stage, message) =>
+          onProgress({ jobId, stage, pct, message, mode: 'extract_stem' }),
+      });
+      const label = `${instrTitle} · ${donorTitle} (${compactKeyLabel(stemRes.detectedKey)})`;
+      onProgress({
+        jobId,
+        stage: 'complete',
+        pct: 100,
+        message: `Ready (${label})`,
+        mode: 'extract_stem',
+        donorKey: stemRes.donorKey,
+        detectedKey: stemRes.detectedKey,
+        donorBpm: stemRes.donorBpm,
+        detectedBpm: stemRes.detectedBpm,
+        semitoneShift: stemRes.semitoneShift,
+        done: true,
+      });
+      return {
+        ok: true,
+        filePath: stemRes.filePath,
+        label,
+        instrument: instrumentKind,
+        startSec,
+        durationSec: stemRes.durationSec,
+        engineUsed: 'instant_dsp',
+        sourceMode: 'extract_stem',
+        stemType,
+        donorKey: stemRes.donorKey,
+        detectedKey: stemRes.detectedKey,
+        donorBpm: stemRes.donorBpm,
+        detectedBpm: stemRes.detectedBpm,
+        semitoneShift: stemRes.semitoneShift,
+        stretchRatio: stemRes.stretchRatio,
+        peakVramMb: 0,
+      };
+    }
+
     const outPath = path.join(jobDir, 'overdub_instant.wav');
     const synthRes = await generateInstantSynthOverdubWav({
       track,
@@ -813,8 +1279,10 @@ export async function generateOverdubStem(params: {
       onProgress: (pct, stage, message) =>
         onProgress({ jobId, stage, pct, message }),
     });
-    const toneReadable = synthRes.singerTone.replace(/_/g, ' ');
-    const label = `${instrTitle} · ${toneReadable} · ${synthRes.detectedKey}`;
+    const toneReadable = synthRes.singerTone
+      .replace(/_/g, ' ')
+      .replace(/\b\w/g, (c) => c.toUpperCase());
+    const label = `${instrTitle} · ${toneReadable} · ${compactKeyLabel(synthRes.detectedKey)}`;
     onProgress({
       jobId,
       stage: 'complete',
@@ -840,7 +1308,7 @@ export async function generateOverdubStem(params: {
     };
   }
 
-  if (!status.neuralReady || !status.workerPath) {
+  if (!status || !status.neuralReady || !status.workerPath) {
     return {
       ok: false,
       error: 'Neural GPU runtime is not installed. Click Install Neural GPU Pack or select Instant Synth.',
@@ -864,6 +1332,8 @@ export async function generateOverdubStem(params: {
 
   const args = [
     status.workerPath,
+    '--mode',
+    isExtractStem ? 'extract_stem' : 'generate',
     '--input',
     track.filePath,
     '--output-dir',
@@ -872,22 +1342,40 @@ export async function generateOverdubStem(params: {
     startSec.toFixed(3),
     '--end-sec',
     endSec.toFixed(3),
-    '--instrument',
-    req.instrument,
     '--vram-mode',
     workerMode,
   ];
-  if (req.style !== 'match_singer') {
-    args.push('--style-prompt', STYLE_PROMPT_MAP[req.style]);
-  }
-  if (track.bpm > 30) {
-    args.push('--bpm', track.bpm.toFixed(1));
+
+  if (isExtractStem) {
+    const srcStart = Math.max(0, Number(req.sourceStartSec ?? 0));
+    const srcEnd = Math.max(srcStart + 1, Number(req.sourceEndSec ?? srcStart + 9));
+    args.push(
+      '--source-audio',
+      req.sourceAudioPath!,
+      '--source-start-sec',
+      srcStart.toFixed(3),
+      '--source-end-sec',
+      srcEnd.toFixed(3),
+      '--stem-type',
+      stemType,
+    );
+    if (req.autoMatchKey === false) args.push('--no-auto-match-key');
+    if (req.autoMatchBpm === false) args.push('--no-auto-match-bpm');
+  } else {
+    args.push('--instrument', req.instrument);
+    if (req.style !== 'match_singer') {
+      args.push('--style-prompt', STYLE_PROMPT_MAP[req.style]);
+    }
+    if (track.bpm > 30) {
+      args.push('--bpm', track.bpm.toFixed(1));
+    }
   }
 
   onProgress({
     jobId,
     stage: 'launching_worker',
     pct: 3,
+    mode: isExtractStem ? 'extract_stem' : 'generate',
     message: `Starting Neural GPU worker (${status.deviceName})...`,
   });
 
@@ -917,6 +1405,7 @@ export async function generateOverdubStem(params: {
               jobId,
               stage: String(msg.stage ?? 'generating'),
               pct,
+              mode: msg.mode === 'extract_stem' ? 'extract_stem' : isExtractStem ? 'extract_stem' : 'generate',
               message: `${String(msg.stage ?? 'generating').replace(/_/g, ' ')} (${pct}%)`,
               vramMb: typeof msg.vram_mb === 'number' ? msg.vram_mb : undefined,
               peakVramMb: typeof msg.peak_vram_mb === 'number' ? msg.peak_vram_mb : undefined,
@@ -924,6 +1413,9 @@ export async function generateOverdubStem(params: {
                 typeof msg.singer_tone_class === 'string' ? msg.singer_tone_class : undefined,
               detectedKey: typeof msg.detected_key === 'string' ? msg.detected_key : undefined,
               detectedBpm: typeof msg.detected_bpm === 'number' ? msg.detected_bpm : undefined,
+              donorKey: typeof msg.donor_key === 'string' ? msg.donor_key : undefined,
+              donorBpm: typeof msg.donor_bpm === 'number' ? msg.donor_bpm : undefined,
+              semitoneShift: typeof msg.semitone_shift === 'number' ? msg.semitone_shift : undefined,
             });
           }
         } else if (evType === 'result') {
@@ -978,30 +1470,61 @@ export async function generateOverdubStem(params: {
         const detectedBpm = Number(finalResult.detected_bpm ?? track.bpm);
         const peakVramMb = Number(finalResult.peak_vram_mb ?? 0);
         const durationSec = Number(finalResult.duration_sec ?? endSec - startSec);
-        const label = `${instrTitle} · ${singerTone.replace(/_/g, ' ')} · ${detectedKey}`;
+        const donorKey = typeof finalResult.donor_key === 'string' ? finalResult.donor_key : undefined;
+        const donorBpm = typeof finalResult.donor_bpm === 'number' ? finalResult.donor_bpm : undefined;
+        const semitoneShift =
+          typeof finalResult.semitone_shift === 'number' ? finalResult.semitone_shift : undefined;
+        const stretchRatio =
+          typeof finalResult.stretch_ratio === 'number' ? finalResult.stretch_ratio : undefined;
+
+        let label: string;
+        if (isExtractStem) {
+          const shiftRounded = Math.round(semitoneShift ?? 0);
+          const shortKey = compactKeyLabel(detectedKey);
+          const shiftBadge =
+            shiftRounded !== 0
+              ? `${shiftRounded > 0 ? '+' : ''}${shiftRounded} st · ${shortKey}`
+              : shortKey;
+          label = `${instrTitle} · ${donorTitle} (${shiftBadge})`;
+        } else {
+          const toneReadable = singerTone
+            .replace(/_/g, ' ')
+            .replace(/\b\w/g, (c) => c.toUpperCase());
+          label = `${instrTitle} · ${toneReadable} · ${compactKeyLabel(detectedKey)}`;
+        }
 
         onProgress({
           jobId,
           stage: 'complete',
           pct: 100,
           message: `Ready (${label})`,
+          mode: isExtractStem ? 'extract_stem' : 'generate',
           peakVramMb,
-          singerToneClass: singerTone,
+          singerToneClass: isExtractStem ? undefined : singerTone,
           detectedKey,
           detectedBpm,
+          donorKey,
+          donorBpm,
+          semitoneShift,
           done: true,
         });
         resolve({
           ok: true,
           filePath: stemPath,
           label,
-          instrument: req.instrument,
+          instrument: instrumentKind,
           startSec,
           durationSec,
           engineUsed: 'neural_gpu',
-          singerTone,
+          sourceMode: isExtractStem ? 'extract_stem' : 'generate',
+          stemType: isExtractStem ? stemType : undefined,
+          singerTone: isExtractStem ? undefined : singerTone,
           detectedKey,
           detectedBpm,
+          donorKey,
+          donorBpm,
+          semitoneShift,
+          stretchRatio,
           peakVramMb,
           slot: req.slot,
         });

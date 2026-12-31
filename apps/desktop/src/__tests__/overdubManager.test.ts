@@ -7,8 +7,16 @@ import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
 import { STANDALONE_FIXTURE_TRACKS } from '../bridge/engineClient';
 import { BoothStore } from '../engine/boothStore';
-import { OverdubBandmateTray } from '../components/OverdubBandmateTray';
-import { generateInstantSynthOverdubWav, OverdubRegistry } from '../../electron/overdubManager';
+import {
+  ActiveOverdubRibbons,
+  OverdubBandmateTray,
+} from '../components/OverdubBandmateTray';
+import {
+  generateInstantExtractedStemWav,
+  generateInstantSynthOverdubWav,
+  OverdubRegistry,
+  probeDonorAudioFileAsync,
+} from '../../electron/overdubManager';
 import { decodeStereoWavSegment, renderPlaylistAutoMixWav, writeStereoWavFile } from '../../electron/mixdownWav';
 import { McpJsonRpcRouter } from '../../electron/mcpServer';
 
@@ -247,5 +255,187 @@ describe('CueDeck v0.4.0 AI Bandmate Overdub Suite', () => {
     // setPreferredOverdubMode updates preference cleanly
     store.setPreferredOverdubMode('stream_4gb');
     expect(store.getState().preferredOverdubMode).toBe('stream_4gb');
+  });
+
+  it('(e) v0.4.1 Cross-Song Stem Extraction: Instant WAV extraction (other & drums), MCP extract_song_stem_overdub tool, and STM UI tab/ribbon', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cuedeck-stem-ext-'));
+    try {
+      const sr = 48000;
+      const donorFrames = sr * 6;
+      const donorL = new Float32Array(donorFrames);
+      const donorR = new Float32Array(donorFrames);
+      for (let i = 0; i < donorFrames; i++) {
+        const t = i / sr;
+        // Stereo melodic violin-like tone (wide side component) + kick pulse
+        const melL = Math.sin(2 * Math.PI * 659.25 * t) * 0.35;
+        const melR = Math.sin(2 * Math.PI * 659.25 * t + 1.1) * 0.35;
+        const kick = Math.sin(2 * Math.PI * 95 * t) * Math.exp(-((i % (sr / 2)) / (sr / 2)) * 8) * 0.4;
+        donorL[i] = melL + kick;
+        donorR[i] = melR + kick;
+      }
+      const donorPath = path.join(tmpDir, 'donor_song.wav');
+      writeStereoWavFile(donorPath, sr, donorL, donorR);
+
+      const outOther = path.join(tmpDir, 'stem_other.wav');
+      const resOther = await generateInstantExtractedStemWav({
+        track: STANDALONE_FIXTURE_TRACKS[0],
+        startSec: 4,
+        endSec: 10,
+        sourceAudioPath: donorPath,
+        sourceTitle: 'Donor Song',
+        sourceStartSec: 1,
+        sourceEndSec: 5,
+        stemType: 'other',
+        outFilePath: outOther,
+      });
+      expect(fs.existsSync(outOther)).toBe(true);
+      expect(resOther.durationSec).toBeCloseTo(6, 1);
+      expect(resOther.rmsDb).toBeGreaterThan(-45);
+      const pcmOther = decodeStereoWavSegment(outOther, 0, sr * 6);
+      expect(Math.abs(pcmOther.left[0])).toBeLessThan(0.001);
+      expect(Math.abs(pcmOther.left[pcmOther.left.length - 1])).toBeLessThan(0.001);
+
+      const outDrums = path.join(tmpDir, 'stem_drums.wav');
+      const resDrums = await generateInstantExtractedStemWav({
+        track: STANDALONE_FIXTURE_TRACKS[0],
+        startSec: 4,
+        endSec: 10,
+        sourceAudioPath: donorPath,
+        sourceTitle: 'Donor Song',
+        sourceStartSec: 1,
+        sourceEndSec: 5,
+        stemType: 'drums',
+        outFilePath: outDrums,
+      });
+      expect(fs.existsSync(outDrums)).toBe(true);
+      expect(resDrums.rmsDb).toBeGreaterThan(-45);
+
+      // MCP Tool #17 extract_song_stem_overdub routing
+      let capturedInstrument = '';
+      let capturedSourceMode = '';
+      const router = new McpJsonRpcRouter({
+        getLiveState: () => ({}),
+        listLibraryTracks: () => STANDALONE_FIXTURE_TRACKS,
+        getCapabilities: () => ({
+          read_library_and_analysis: true,
+          read_live_telemetry: true,
+          stage_ghost_curves_and_crates: true,
+          control_live_transport_and_mixer: false,
+        }),
+        isDeckOnAirLocked: () => false,
+        loadTrackToDeck: async () => ({ ok: true }),
+        setMixerParams: () => ({ ok: true, applied: {} }),
+        stageGhostTransition: async () => ({ txId: 'tx', status: 'staged', anchorBar: 1 }),
+        approveStagedTransition: async () => ({ ok: true }),
+        abortTransition: async () => ({ ok: true }),
+        generateOverdub: async (req) => {
+          capturedInstrument = req.instrument;
+          capturedSourceMode = req.sourceMode ?? '';
+          return {
+            ok: true,
+            slot: 0,
+            label: 'Melody Stem · Donor Song (+1 st · A minor)',
+            instrument: req.instrument,
+            sourceMode: req.sourceMode,
+            startSec: req.startSec,
+            durationSec: req.endSec - req.startSec,
+            engineUsed: 'instant_dsp',
+          };
+        },
+      });
+      const mcpRes = await router.handleRpc({
+        jsonrpc: '2.0',
+        id: 17,
+        method: 'tools/call',
+        params: {
+          name: 'extract_song_stem_overdub',
+          arguments: {
+            deck_id: 'A',
+            start_sec: 8,
+            end_sec: 16,
+            source_file_path: donorPath,
+            source_start_sec: 1,
+            source_end_sec: 5,
+            stem_type: 'other',
+            vram_mode: 'instant_dsp',
+          },
+        },
+      });
+      expect((mcpRes?.result as { isError?: boolean }).isError).toBe(false);
+      expect(capturedSourceMode).toBe('extract_stem');
+      expect(capturedInstrument).toBe('stem_other');
+
+      // UI tab switch + STM ribbon check (zero <select> elements)
+      const store = new BoothStore(STANDALONE_FIXTURE_TRACKS);
+      store.upsertDeckOverdub('A', {
+        slot: 0,
+        loaded: true,
+        label: 'Melody Stem · Donor Song (+1 st · A minor)',
+        instrument: 'stem_other',
+        startSec: 8,
+        durationSec: 8,
+        gain: 0.9,
+        muted: false,
+        activeNow: true,
+      });
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const root = createRoot(host);
+      try {
+        flushSync(() => {
+          root.render(
+            React.createElement(
+              React.Fragment,
+              null,
+              React.createElement(OverdubBandmateTray, {
+                open: true,
+                deckId: 'A',
+                state: store.getState(),
+                store,
+                region: { startSec: 8, endSec: 16 },
+                onRegionChange: () => {},
+                onClose: () => {},
+              }),
+              React.createElement(ActiveOverdubRibbons, {
+                deckId: 'A',
+                overdubs: store.getState().decks.A.overdubs,
+                store,
+              }),
+            ),
+          );
+        });
+        const fromSongTab = host.querySelector(
+          'button[aria-label="From Another Song"]',
+        ) as HTMLButtonElement | null;
+        expect(fromSongTab).not.toBeNull();
+        flushSync(() => {
+          fromSongTab!.click();
+        });
+        expect(host.querySelectorAll('select').length).toBe(0);
+        expect(host.querySelector('button[aria-label="Browse Source Song File"]')).not.toBeNull();
+        expect(host.querySelector('button[aria-label="Melody / Violin"]')).not.toBeNull();
+        expect(host.querySelector('button[aria-label="Select Donor Ending Climax"]')).not.toBeNull();
+        expect(host.querySelector('button[aria-label="Extract and Add Stem to Song"]')).not.toBeNull();
+        expect(host.querySelector('.overdub-instr-tag.is-stem')?.textContent).toBe('STM');
+        // Verify m:ss inputs (no raw seconds number input) & zero "Auto-fallback" jargon
+        const startInput = host.querySelector(
+          'input[aria-label="Source Slice Start Time"]',
+        ) as HTMLInputElement | null;
+        expect(startInput?.type).toBe('text');
+        expect(startInput?.value).toMatch(/^\d+:\d{2}$/);
+        expect(host.textContent).not.toContain('Auto-fallback');
+
+        const probed = await probeDonorAudioFileAsync(donorPath);
+        expect(probed.durationSec).toBeCloseTo(6, 1);
+        expect(probed.title).toBe('Donor Song');
+      } finally {
+        flushSync(() => {
+          root.unmount();
+        });
+        document.body.removeChild(host);
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

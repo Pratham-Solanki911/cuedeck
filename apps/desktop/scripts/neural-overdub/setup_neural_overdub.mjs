@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CUDA_INDEX_URL = "https://download.pytorch.org/whl/cu124";
-const RUNTIME_DEPS = ["transformers", "accelerate", "demucs", "scipy", "soundfile", "numpy"];
+const RUNTIME_DEPS = ["transformers", "accelerate", "demucs", "scipy", "soundfile", "numpy", "pedalboard", "librosa"];
 
 function defaultTargetDir() {
   if (process.platform === "win32") {
@@ -240,7 +240,7 @@ async function main() {
   progress("verify", 92, "Verifying Neural Overdub worker status");
   await runAsync(
     venvPython,
-    ["-c", "import torch, torchaudio, transformers, accelerate, demucs, scipy, soundfile, numpy"],
+    ["-c", "import torch, torchaudio, transformers, accelerate, demucs, scipy, soundfile, numpy, pedalboard, librosa"],
     "verify runtime imports"
   );
   const status = probeWorkerStatus(venvPython, workerPath, cacheDir);

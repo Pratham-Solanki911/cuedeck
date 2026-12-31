@@ -115,8 +115,45 @@ def test_error_boundaries_and_daemon_protocol() -> None:
     assert ack["event"] == "shutdown_ack" and ack["id"] == "3"
 
 
+def test_extract_stem_pitch_bpm_and_vocoder() -> None:
+    assert ow.compute_musical_semitone_shift("C minor", "C# minor") == 1.0
+    assert ow.compute_musical_semitone_shift("C minor", "C# major") == 1.0
+    assert ow.compute_musical_semitone_shift("B minor", "C minor") == 1.0
+
+    folded = ow.compute_folded_bpm_ratio(175.18, 87.59)
+    assert abs(folded - 1.0) < 1e-3, f"Expected ~1.0x folded ratio, got {folded}"
+    lok_ratio = ow.compute_folded_bpm_ratio(97.51, 87.59)
+    assert abs(lok_ratio - (97.51 / 87.59)) < 1e-4
+
+    sr = 48000
+    dur = 1.5
+    n = int(sr * dur)
+    t = np.arange(n, dtype=np.float32) / sr
+    # C4 (261.63 Hz) stereo tone -> +1 st should land at C#4 (277.18 Hz)
+    c4 = (0.4 * np.sin(2 * np.pi * 261.6256 * t)).astype(np.float32)
+    stereo = np.stack([c4, 0.8 * c4], axis=0)
+    shifted = ow.pitch_shift_and_time_stretch(stereo, semitones=1.0, stretch_ratio=lok_ratio)
+    expected_n = int(round(n * lok_ratio))
+    assert shifted.shape == (2, expected_n), f"Unexpected shape {shifted.shape} vs {(2, expected_n)}"
+    assert not np.isnan(shifted).any()
+
+    # Check FFT peak shifted to ~277.18 Hz (+/- 2 Hz)
+    mid = shifted[0, int(0.2 * sr) : int(1.2 * sr)]
+    spec = np.abs(np.fft.rfft(mid * np.hanning(mid.size)))
+    freqs = np.fft.rfftfreq(mid.size, d=1.0 / sr)
+    peak_hz = float(freqs[int(np.argmax(spec))])
+    assert abs(peak_hz - 277.18) < 2.5, f"Expected ~277.18 Hz after +1 st shift, got {peak_hz}"
+
+    # True-peak ceiling check on hot +3 dBFS signal
+    hot = np.stack([1.4 * np.sin(2 * np.pi * 440.0 * t)] * 2, axis=0).astype(np.float32)
+    limited, tp_db = ow.lookahead_true_peak_limit(hot, sr, ceiling_dbtp=-1.0)
+    assert tp_db <= -1.0, f"Expected <= -1.0 dBTP, got {tp_db}"
+    assert not np.isnan(limited).any()
+
+
 if __name__ == "__main__":
     test_status_json_fast_probe()
     test_acoustic_analysis_and_vocal_pocket_ducking()
+    test_extract_stem_pitch_bpm_and_vocoder()
     test_error_boundaries_and_daemon_protocol()
     print("ALL OVERDUB WORKER CHECKS PASSED")
