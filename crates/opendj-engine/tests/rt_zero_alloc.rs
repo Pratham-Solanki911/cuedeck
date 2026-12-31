@@ -318,6 +318,19 @@ fn test_rt_callback_zero_alloc() {
                         from_hardware: false,
                     })
                     .unwrap();
+                cmd_tx
+                    .push(RtCommand::SetAutoCarve {
+                        enabled: true,
+                        vocal_duck_db: -4.5,
+                        bass_duck_db: -4.0,
+                    })
+                    .unwrap();
+                cmd_tx
+                    .push(RtCommand::SetDubEchoSend {
+                        deck: DeckIndex::DeckA,
+                        send: 0.35,
+                    })
+                    .unwrap();
             }
             20_000 => {
                 // Vinyl Scrub with Slip + Platter flick release

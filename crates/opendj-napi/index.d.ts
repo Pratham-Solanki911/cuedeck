@@ -70,6 +70,55 @@ export interface JsPhraseSegment {
   endSample: number;
 }
 
+export interface JsBarAcousticPoint {
+  barIndex: number;
+  startSample: number;
+  endSample: number;
+  rmsDb: number;
+  subBassEnergy: number;
+  vocalPresence: number;
+  percussiveEnergy: number;
+}
+
+export type ChoreographyTarget =
+  | 'fader'
+  | 'eq_low_db'
+  | 'eq_mid_db'
+  | 'eq_high_db'
+  | 'filter'
+  | 'stem_drums'
+  | 'stem_bass'
+  | 'stem_vocals'
+  | 'stem_other'
+  | 'dub_echo_send';
+
+export interface JsCustomKeyframe {
+  beatOffset: number;
+  value: number;
+  curve?: string;
+}
+
+export interface JsCustomLaneEnvelope {
+  deck: string;
+  target: ChoreographyTarget | string;
+  keyframes: JsCustomKeyframe[];
+}
+
+export interface JsTransitionAnalysis {
+  fromDeck: string;
+  toDeck: string;
+  vocalClashScore: number;
+  vocalClashBars: number[];
+  bassClashScore: number;
+  recommendedOutBar: number;
+  recommendedInBar: number;
+  recommendedKeyShiftSemitones: number;
+  tempoDeltaBpm: number;
+  recommendAutoCarve: boolean;
+  rationale: string;
+  choreographyLanes: JsCustomLaneEnvelope[];
+}
+
 export interface JsMasterVisualAnalysis {
   phaseCorrelation: number;
   spectrumDb: Float32Array;
@@ -91,6 +140,9 @@ export interface JsLoadedTrack {
   firstBeatSample: number;
   beatgridConfidence: number;
   phrases: JsPhraseSegment[];
+  acousticBars: JsBarAcousticPoint[];
+  optimalMixInBar: number;
+  optimalMixOutBar: number;
 }
 
 export type EngineCommand =
@@ -141,6 +193,7 @@ export type EngineCommand =
   | { type: 'set_on_air_lock'; deck: DeckId; enabled: boolean }
   | { type: 'set_stem_gain'; deck: DeckId; stem: 'drums' | 'bass' | 'vocals' | 'other'; gain: number; from_hardware?: boolean }
   | { type: 'set_dub_echo_send'; deck: DeckId; send: number }
+  | { type: 'set_auto_carve'; enabled: boolean; vocalDuckDb?: number; bassDuckDb?: number; vocal_duck_db?: number; bass_duck_db?: number }
   | { type: 'set_crossfader_position'; position: number; from_hardware?: boolean }
   | { type: 'set_crossfader_curve'; curve: string; lag_mm?: number }
   | { type: 'set_crossfader_hamster'; enabled: boolean }
@@ -153,6 +206,28 @@ export declare class OpenDjEngine {
   static enumerateAudioDevices(): JsAudioDeviceInfo[];
   listAudioDevices(): JsAudioDeviceInfo[];
   loadTrack(deckId: DeckId, filePath: string, shiftOverride?: boolean): Promise<JsLoadedTrack>;
+  loadTrackDiscreteStems(
+    deckId: DeckId,
+    drumsPath: string,
+    bassPath: string,
+    vocalsPath: string,
+    otherPath: string,
+    shiftOverride?: boolean
+  ): Promise<JsLoadedTrack>;
+  analyzeDeckTransition(
+    fromDeck: string,
+    toDeck: string,
+    overlapBars: number,
+    camelotFrom?: string,
+    camelotTo?: string
+  ): JsTransitionAnalysis;
+  stageCustomChoreography(
+    anchorDeck: string,
+    anchorBar: number,
+    durationBars: number,
+    summary: string,
+    lanes: JsCustomLaneEnvelope[]
+  ): string;
   dispatchCommand(cmd: EngineCommand | string): void;
   stageTransaction(tx: Record<string, unknown> | string): Record<string, unknown>;
   approveTransaction(txId: string): void;

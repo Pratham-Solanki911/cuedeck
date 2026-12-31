@@ -82,9 +82,11 @@ impl SoftTakeoverTracker {
 }
 
 struct DeckAudioScratch {
-    block_buf: [[f32; 2]; MAX_RT_BLOCK_FRAMES],
-    sub_buf: [[f32; 2]; MAX_RT_BLOCK_FRAMES],
-    tail_buf: [[f32; 2]; MAX_DECLICK_FRAMES],
+    block_buf: Box<[[f32; 2]]>,
+    sub_buf: Box<[[f32; 2]]>,
+    tail_buf: Box<[[f32; 2]]>,
+    stem_block: [Box<[[f32; 2]]>; 4],
+    stem_sub: [Box<[[f32; 2]]>; 4],
 }
 
 /// Pre-allocated Hard-RT CDJ & Turntablist Deck (`A, B, C, D`).
@@ -140,6 +142,7 @@ pub struct RtDeck {
 
     // Time-Stretch / Pitch & Soft-Takeover
     pub pitch_processor: DeckTimePitchProcessor,
+    pub stem_stretchers: Box<[DeckTimePitchProcessor]>,
     pub pitch_takeover: SoftTakeoverTracker,
 
     // Channel Mixer Strip
@@ -158,7 +161,8 @@ pub struct RtDeck {
 
     // Jump de-clicker & Pre-allocated buffers
     jump_declick: DeclickCrossfader,
-    scratch: Box<DeckAudioScratch>,
+    stem_declick: [DeclickCrossfader; 4],
+    scratch: DeckAudioScratch,
     last_rendered_frame: [f32; 2],
     last_instant_rate: f64,
 
@@ -219,6 +223,10 @@ impl RtDeck {
             on_air_lock_enabled: true,
             on_air_rejections: 0,
             pitch_processor: DeckTimePitchProcessor::new(sr),
+            stem_stretchers: (0..4)
+                .map(|_| DeckTimePitchProcessor::new(sr))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             pitch_takeover: SoftTakeoverTracker::new(1.0),
             fader_ramp: LinearRamp::new(1.0),
             fader_takeover: SoftTakeoverTracker::new(1.0),
@@ -238,11 +246,23 @@ impl RtDeck {
             pfl_cue: false,
             crossfader_side: default_side,
             jump_declick: DeclickCrossfader::new(),
-            scratch: Box::new(DeckAudioScratch {
-                block_buf: [[0.0; 2]; MAX_RT_BLOCK_FRAMES],
-                sub_buf: [[0.0; 2]; MAX_RT_BLOCK_FRAMES],
-                tail_buf: [[0.0; 2]; MAX_DECLICK_FRAMES],
-            }),
+            stem_declick: [
+                DeclickCrossfader::new(),
+                DeclickCrossfader::new(),
+                DeclickCrossfader::new(),
+                DeclickCrossfader::new(),
+            ],
+            scratch: DeckAudioScratch {
+                block_buf: vec![[0.0; 2]; MAX_RT_BLOCK_FRAMES].into_boxed_slice(),
+                sub_buf: vec![[0.0; 2]; MAX_RT_BLOCK_FRAMES].into_boxed_slice(),
+                tail_buf: vec![[0.0; 2]; MAX_DECLICK_FRAMES].into_boxed_slice(),
+                stem_block: std::array::from_fn(|_| {
+                    vec![[0.0; 2]; MAX_RT_BLOCK_FRAMES].into_boxed_slice()
+                }),
+                stem_sub: std::array::from_fn(|_| {
+                    vec![[0.0; 2]; MAX_RT_BLOCK_FRAMES].into_boxed_slice()
+                }),
+            },
             last_rendered_frame: [0.0, 0.0],
             last_instant_rate: 0.0,
             last_peak_dbfs: -120.0,
@@ -431,7 +451,13 @@ impl RtDeck {
         self.slip_roll_active = false;
         self.slip_gesture_active = false;
         self.pitch_processor.reset();
+        for st in self.stem_stretchers.iter_mut() {
+            st.reset();
+        }
         self.jump_declick.reset();
+        for dc in &mut self.stem_declick {
+            dc.reset();
+        }
         self.stem_isolator.reset();
         self.dub_echo.reset();
         true
@@ -468,8 +494,17 @@ impl RtDeck {
         self.pitch_processor.set_tempo_ratio(ratio);
         self.pitch_processor.set_key_lock(key_lock);
         self.pitch_processor.set_semitone_shift(st);
+        for s in self.stem_stretchers.iter_mut() {
+            s.reset();
+            s.set_tempo_ratio(ratio);
+            s.set_key_lock(key_lock);
+            s.set_semitone_shift(st);
+        }
         self.pitch_takeover.set_software(ratio as f32);
         self.jump_declick.reset();
+        for dc in &mut self.stem_declick {
+            dc.reset();
+        }
     }
 
     // ========================================================================
@@ -968,6 +1003,18 @@ impl RtDeck {
             }
         }
 
+        let has_discrete_stems = track_arc.discrete_stems.is_some();
+        if has_discrete_stems {
+            let tr = self.pitch_processor.tempo_ratio();
+            let kl = self.pitch_processor.key_lock();
+            let sh = self.pitch_processor.semitone_shift();
+            for st in self.stem_stretchers.iter_mut() {
+                st.set_tempo_ratio(tr);
+                st.set_key_lock(kl);
+                st.set_semitone_shift(sh);
+            }
+        }
+
         // Render raw stretched/varispeed deck audio, handling 3 ms equal-power loop wraps cleanly!
         let mut produced = 0_usize;
         while produced < n {
@@ -978,12 +1025,25 @@ impl RtDeck {
                     if dist_to_out <= 0.0 {
                         // Capture 3 ms post-loop_out tail and wrap to loop_in!
                         let wrap_frames = ms_to_frames(3.0, self.sample_rate);
-                        let mut tail_pos = self.playhead_pos;
-                        for k in 0..wrap_frames {
-                            self.scratch.tail_buf[k] = sample_cubic_hermite_stereo(pcm, tail_pos);
-                            tail_pos += instant_rate;
+                        if let Some(stems) = &track_arc.discrete_stems {
+                            for s in 0..4 {
+                                let mut tail_pos = self.playhead_pos;
+                                for k in 0..wrap_frames {
+                                    self.scratch.tail_buf[k] =
+                                        sample_cubic_hermite_stereo(&stems[s], tail_pos);
+                                    tail_pos += instant_rate;
+                                }
+                                self.stem_declick[s].arm(&self.scratch.tail_buf[..wrap_frames]);
+                            }
+                        } else {
+                            let mut tail_pos = self.playhead_pos;
+                            for k in 0..wrap_frames {
+                                self.scratch.tail_buf[k] =
+                                    sample_cubic_hermite_stereo(pcm, tail_pos);
+                                tail_pos += instant_rate;
+                            }
+                            self.jump_declick.arm(&self.scratch.tail_buf[..wrap_frames]);
                         }
-                        self.jump_declick.arm(&self.scratch.tail_buf[..wrap_frames]);
                         let loop_len = (lout - lin) as f64;
                         self.playhead_pos =
                             (lin as f64) + ((self.playhead_pos - (lin as f64)).rem_euclid(loop_len));
@@ -991,38 +1051,82 @@ impl RtDeck {
                         let frames_until_wrap =
                             ((dist_to_out / instant_rate).ceil() as usize).max(1);
                         let chunk = rem.min(frames_until_wrap);
-                        let mut ph = self.playhead_pos;
-                        self.pitch_processor.render_block(
-                            pcm,
-                            &mut ph,
-                            instant_rate,
-                            allow_stretcher,
-                            &mut self.scratch.sub_buf[..chunk],
-                        );
-                        self.playhead_pos = ph;
-                        self.jump_declick
-                            .process_block(&mut self.scratch.sub_buf[..chunk]);
-                        self.scratch.block_buf[produced..produced + chunk]
-                            .copy_from_slice(&self.scratch.sub_buf[..chunk]);
+                        if let Some(stems) = &track_arc.discrete_stems {
+                            let mut next_ph = self.playhead_pos;
+                            for s in 0..4 {
+                                let mut ph_s = self.playhead_pos;
+                                self.stem_stretchers[s].render_block(
+                                    &stems[s],
+                                    &mut ph_s,
+                                    instant_rate,
+                                    allow_stretcher,
+                                    &mut self.scratch.stem_sub[s][..chunk],
+                                );
+                                self.stem_declick[s]
+                                    .process_block(&mut self.scratch.stem_sub[s][..chunk]);
+                                self.scratch.stem_block[s][produced..produced + chunk]
+                                    .copy_from_slice(&self.scratch.stem_sub[s][..chunk]);
+                                if s == 0 {
+                                    next_ph = ph_s;
+                                }
+                            }
+                            self.playhead_pos = next_ph;
+                        } else {
+                            let mut ph = self.playhead_pos;
+                            self.pitch_processor.render_block(
+                                pcm,
+                                &mut ph,
+                                instant_rate,
+                                allow_stretcher,
+                                &mut self.scratch.sub_buf[..chunk],
+                            );
+                            self.playhead_pos = ph;
+                            self.jump_declick
+                                .process_block(&mut self.scratch.sub_buf[..chunk]);
+                            self.scratch.block_buf[produced..produced + chunk]
+                                .copy_from_slice(&self.scratch.sub_buf[..chunk]);
+                        }
                         produced += chunk;
                         continue;
                     }
                 }
             }
 
-            let mut ph = self.playhead_pos;
-            self.pitch_processor.render_block(
-                pcm,
-                &mut ph,
-                instant_rate,
-                allow_stretcher,
-                &mut self.scratch.sub_buf[..rem],
-            );
-            self.playhead_pos = ph;
-            self.jump_declick
-                .process_block(&mut self.scratch.sub_buf[..rem]);
-            self.scratch.block_buf[produced..produced + rem]
-                .copy_from_slice(&self.scratch.sub_buf[..rem]);
+            if let Some(stems) = &track_arc.discrete_stems {
+                let mut next_ph = self.playhead_pos;
+                for s in 0..4 {
+                    let mut ph_s = self.playhead_pos;
+                    self.stem_stretchers[s].render_block(
+                        &stems[s],
+                        &mut ph_s,
+                        instant_rate,
+                        allow_stretcher,
+                        &mut self.scratch.stem_sub[s][..rem],
+                    );
+                    self.stem_declick[s]
+                        .process_block(&mut self.scratch.stem_sub[s][..rem]);
+                    self.scratch.stem_block[s][produced..produced + rem]
+                        .copy_from_slice(&self.scratch.stem_sub[s][..rem]);
+                    if s == 0 {
+                        next_ph = ph_s;
+                    }
+                }
+                self.playhead_pos = next_ph;
+            } else {
+                let mut ph = self.playhead_pos;
+                self.pitch_processor.render_block(
+                    pcm,
+                    &mut ph,
+                    instant_rate,
+                    allow_stretcher,
+                    &mut self.scratch.sub_buf[..rem],
+                );
+                self.playhead_pos = ph;
+                self.jump_declick
+                    .process_block(&mut self.scratch.sub_buf[..rem]);
+                self.scratch.block_buf[produced..produced + rem]
+                    .copy_from_slice(&self.scratch.sub_buf[..rem]);
+            }
             produced += rem;
         }
 
@@ -1037,7 +1141,7 @@ impl RtDeck {
             self.playhead_pos = 0.0;
         }
 
-        // Apply Real 4-Stem Isolator + AutoGain + Trim + LR4 Isolator + Bipolar Filter + Fader + Dub Echo
+        // Apply Discrete Stems OR Real 4-Stem Isolator + AutoGain + Trim + LR4 Isolator + Bipolar Filter + Fader + Dub Echo
         let eff_bpm = self.effective_bpm();
         let mut peak = 0.0_f32;
         let mut sq_sum = 0.0_f64;
@@ -1049,10 +1153,20 @@ impl RtDeck {
             let g_other = self.stem_gains[3].next_value();
             let fx_send = self.fx_dub_echo_send.next_value();
 
-            let raw = self.scratch.block_buf[i];
-            let stem_mix = self
-                .stem_isolator
-                .process_frame(raw, [g_drums, g_bass, g_vocals, g_other]);
+            let stem_mix = if has_discrete_stems {
+                let sd = self.scratch.stem_block[0][i];
+                let sb = self.scratch.stem_block[1][i];
+                let sv = self.scratch.stem_block[2][i];
+                let so = self.scratch.stem_block[3][i];
+                [
+                    sd[0] * g_drums + sb[0] * g_bass + sv[0] * g_vocals + so[0] * g_other,
+                    sd[1] * g_drums + sb[1] * g_bass + sv[1] * g_vocals + so[1] * g_other,
+                ]
+            } else {
+                let raw = self.scratch.block_buf[i];
+                self.stem_isolator
+                    .process_frame(raw, [g_drums, g_bass, g_vocals, g_other])
+            };
             let pre_eq = [stem_mix[0] * trim_lin, stem_mix[1] * trim_lin];
             let post_eq = self.eq.process_frame(pre_eq);
             let post_flt = self.filter.process_frame(post_eq);

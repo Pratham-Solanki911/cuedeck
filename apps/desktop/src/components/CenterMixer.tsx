@@ -487,6 +487,16 @@ export const CenterMixer: React.FC<CenterMixerProps> = ({ state, store }) => {
                   Split-Cue Mono
                 </button>
               </div>
+              <div className="popover-btn-row">
+                <button
+                  type="button"
+                  className={`hw-btn ${state.autoCarve.enabled ? 'is-ghost-active' : ''}`}
+                  aria-pressed={state.autoCarve.enabled}
+                  onClick={() => store.setAutoCarve(!state.autoCarve.enabled)}
+                >
+                  AI Auto-Carve {state.autoCarve.enabled ? 'ON' : 'OFF'}
+                </button>
+              </div>
             </div>
           </StudioPopoverPortal>
         </div>

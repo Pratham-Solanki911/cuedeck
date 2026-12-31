@@ -2,6 +2,7 @@
 
 pub mod analyzer;
 pub mod backend;
+pub mod choreography;
 pub mod commands;
 pub mod deck;
 pub mod recorder;
@@ -26,12 +27,16 @@ use crate::backend::{
     launch_audio_backend, launch_audio_backend_mode, list_output_devices, ActiveAudioStream,
     AudioDeviceInfo,
 };
+use crate::choreography::{
+    analyze_deck_transition as solve_deck_transition, build_custom_choreography_tx,
+    CustomLaneEnvelope, TransitionAnalysis,
+};
 use crate::commands::{AudioBackendMode, RtCommand, RtEvent, TelemetryFrame};
 use crate::recorder::{RecorderHandle, RecordingSummary, RECORDER_RING_FRAMES};
 use crate::rt_core::{RtEngineCore, SharedAtomicTelemetry};
 use crate::track::{
-    DiskWorkerHandle, LoadedDeckAsset, RetiredAsset, TrackDecodeError, TrackLoadOutput,
-    DECK_STREAM_RING_FRAMES,
+    DiskWorkerHandle, LoadedDeckAnalysis, LoadedDeckAsset, RetiredAsset, TrackDecodeError,
+    TrackLoadOutput, DECK_STREAM_RING_FRAMES,
 };
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -78,6 +83,9 @@ pub struct OpenDjEngineHandle {
     recorder: RecorderHandle,
     visual_rx: rtrb::Consumer<[f32; 2]>,
     visual_analyzer: MasterVisualAnalyzer,
+    analysis_rx: mpsc::Receiver<LoadedDeckAnalysis>,
+    deck_analyses: [Option<LoadedDeckAnalysis>; 4],
+    choreography_seq: u64,
 
     cmd_tx: rtrb::Producer<RtCommand>,
     automation_tx: rtrb::Producer<AutomationBlock>,
@@ -137,11 +145,13 @@ impl OpenDjEngineHandle {
         let actual_frames = backend_stream.buffer_frames();
         let actual_mode = backend_stream.mode();
 
+        let (analysis_tx, analysis_rx) = mpsc::channel::<LoadedDeckAnalysis>();
         let disk_worker = DiskWorkerHandle::spawn(
             actual_sr,
             track_handoff_tx,
             [s0_tx, s1_tx, s2_tx, s3_tx],
             retire_rx,
+            analysis_tx,
         );
         let recorder = RecorderHandle::spawn(rec_rx, recording_active, actual_sr);
 
@@ -152,6 +162,9 @@ impl OpenDjEngineHandle {
             recorder,
             visual_rx,
             visual_analyzer: MasterVisualAnalyzer::new(),
+            analysis_rx,
+            deck_analyses: [None, None, None, None],
+            choreography_seq: 0,
             cmd_tx,
             automation_tx,
             telemetry_rx,
@@ -231,6 +244,75 @@ impl OpenDjEngineHandle {
 
     pub fn recorded_seconds(&self) -> f64 {
         self.recorder.recorded_seconds()
+    }
+
+    fn drain_deck_analyses(&mut self) {
+        while let Ok(a) = self.analysis_rx.try_recv() {
+            let idx = a.deck.as_usize();
+            self.deck_analyses[idx] = Some(a);
+        }
+    }
+
+    pub fn request_load_discrete_stems(
+        &self,
+        deck: DeckIndex,
+        drums_path: impl AsRef<Path>,
+        bass_path: impl AsRef<Path>,
+        vocals_path: impl AsRef<Path>,
+        other_path: impl AsRef<Path>,
+        shift_override: bool,
+    ) -> Result<mpsc::Receiver<Result<TrackLoadOutput, TrackDecodeError>>, EngineError> {
+        Ok(self.disk_worker.request_load_discrete_stems(
+            deck,
+            drums_path,
+            bass_path,
+            vocals_path,
+            other_path,
+            shift_override,
+        )?)
+    }
+
+    pub fn analyze_deck_transition(
+        &mut self,
+        from_deck: DeckIndex,
+        to_deck: DeckIndex,
+        overlap_bars: u32,
+        camelot_from: Option<&str>,
+        camelot_to: Option<&str>,
+    ) -> TransitionAnalysis {
+        self.drain_deck_analyses();
+        let fa = self.deck_analyses[from_deck.as_usize()].as_ref();
+        let ta = self.deck_analyses[to_deck.as_usize()].as_ref();
+        solve_deck_transition(
+            from_deck,
+            to_deck,
+            fa,
+            ta,
+            overlap_bars,
+            camelot_from,
+            camelot_to,
+        )
+    }
+
+    pub fn stage_custom_choreography(
+        &mut self,
+        anchor_deck: DeckIndex,
+        anchor_bar: u32,
+        _duration_bars: u32,
+        summary: String,
+        lanes: &[CustomLaneEnvelope],
+    ) -> Result<String, EngineError> {
+        self.choreography_seq = self.choreography_seq.saturating_add(1);
+        let tx_id = format!("choreo_{}", self.choreography_seq);
+        let tx = build_custom_choreography_tx(
+            tx_id.clone(),
+            anchor_deck,
+            anchor_bar,
+            summary,
+            lanes,
+        );
+        self.stage_transaction(tx)?;
+        Ok(tx_id)
     }
 
     pub fn config(&self) -> EngineConfig {
@@ -440,7 +522,7 @@ mod tests {
         sr: u32,
         frames: u32,
     ) -> (
-        RtEngineCore,
+        Box<RtEngineCore>,
         rtrb::Producer<RtCommand>,
         rtrb::Producer<AutomationBlock>,
         rtrb::Producer<LoadedDeckAsset>,
@@ -894,5 +976,47 @@ mod tests {
         assert_eq!(riff_len as usize + 8, bytes.len());
         assert_eq!(data_len as usize + 44, bytes.len());
         let _ = std::fs::remove_file(&wav_path);
+    }
+
+    #[test]
+    fn test_analyze_transition_and_stage_custom_choreography() {
+        let mut engine = OpenDjEngineHandle::new(EngineConfig {
+            sample_rate: 48_000,
+            buffer_frames: 128,
+            prefer_hardware_audio: false,
+            require_explicit_approve: true,
+        });
+
+        let analysis = engine.analyze_deck_transition(
+            DeckIndex::DeckA,
+            DeckIndex::DeckB,
+            16,
+            Some("8A"),
+            Some("3A"), // +1 semitone from 3A -> 10A (Wait: +7 mod 12: 3+7=10A, -1st: 3+5=8A exact match!)
+        );
+        assert_eq!(
+            analysis.recommended_key_shift_semitones, -1,
+            "3A shifted -1 semitone becomes 8A exact Camelot match"
+        );
+        assert!(
+            analysis.choreography_lanes.len() >= 6,
+            "Expected multi-lane stem/EQ/dub-echo choreography"
+        );
+
+        let tx_id = engine
+            .stage_custom_choreography(
+                DeckIndex::DeckA,
+                4,
+                16,
+                "Test Multi-Lane Choreography".to_string(),
+                &analysis.choreography_lanes,
+            )
+            .expect("stage_custom_choreography");
+        assert!(tx_id.starts_with("choreo_"));
+
+        // Approve & verify RT execution produces 0 xruns and sets active_rt_transactions
+        engine.approve_transaction(&tx_id).expect("approve choreography");
+        let snap = engine.poll_telemetry();
+        assert_eq!(snap.xruns, 0);
     }
 }

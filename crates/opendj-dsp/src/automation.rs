@@ -9,7 +9,7 @@ use thiserror::Error;
 /// Maximum staged + armed transactions permitted simultaneously (`critic_audit.md` #12).
 pub const MAX_STAGED_TRANSACTIONS: usize = 8;
 pub const MAX_COMPILED_PRE_ACTIONS: usize = 16;
-pub const MAX_COMPILED_SEGMENTS: usize = 32;
+pub const MAX_COMPILED_SEGMENTS: usize = 64;
 pub const MAX_COMPILED_DISCRETE_OPS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -166,11 +166,11 @@ pub fn parse_target_path(target: &str) -> Result<(Option<DeckIndex>, TargetKind)
         "eq.high_db" | "eq_high_db" => TargetKind::Param(ParamLane::EqHighDb),
         "filter" | "filter_norm" | "eq.filter_norm" => TargetKind::Param(ParamLane::FilterNorm),
         "pitch_ratio" | "tempo_ratio" => TargetKind::Param(ParamLane::PitchRatio),
-        "stem.drums.gain" => TargetKind::Param(ParamLane::StemDrumsGain),
-        "stem.bass.gain" => TargetKind::Param(ParamLane::StemBassGain),
-        "stem.vocals.gain" => TargetKind::Param(ParamLane::StemVocalsGain),
-        "stem.other.gain" => TargetKind::Param(ParamLane::StemOtherGain),
-        "fx.dub_echo.send" => TargetKind::Param(ParamLane::FxDubEchoSend),
+        "stem.drums.gain" | "stem_drums" => TargetKind::Param(ParamLane::StemDrumsGain),
+        "stem.bass.gain" | "stem_bass" => TargetKind::Param(ParamLane::StemBassGain),
+        "stem.vocals.gain" | "stem_vocals" => TargetKind::Param(ParamLane::StemVocalsGain),
+        "stem.other.gain" | "stem_other" => TargetKind::Param(ParamLane::StemOtherGain),
+        "fx.dub_echo.send" | "dub_echo_send" => TargetKind::Param(ParamLane::FxDubEchoSend),
         _ => {
             return Err(ValidationError::InvalidTarget {
                 target: trimmed.to_string(),

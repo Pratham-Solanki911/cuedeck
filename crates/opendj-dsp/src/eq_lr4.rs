@@ -79,6 +79,59 @@ impl BiquadStereoF64 {
         self.a2 = a2;
     }
 
+    /// RBJ Peaking EQ filter (`gain_db` in `[-18.0, +18.0]`; `|gain_db| < 1e-4` is exact 0 dB identity).
+    pub fn set_peaking_eq(&mut self, freq_hz: f64, q: f64, gain_db: f64, sample_rate: f64) {
+        if gain_db.abs() < 1e-4 {
+            self.b0 = 1.0;
+            self.b1 = 0.0;
+            self.b2 = 0.0;
+            self.a1 = 0.0;
+            self.a2 = 0.0;
+            return;
+        }
+        let f = freq_hz.clamp(15.0, sample_rate * 0.48);
+        let q_safe = q.clamp(0.1, 12.0);
+        let a = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * f / sample_rate;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q_safe);
+
+        let a0 = 1.0 + alpha / a;
+        let inv_a0 = 1.0 / a0;
+        self.b0 = (1.0 + alpha * a) * inv_a0;
+        self.b1 = (-2.0 * cos_w0) * inv_a0;
+        self.b2 = (1.0 - alpha * a) * inv_a0;
+        self.a1 = (-2.0 * cos_w0) * inv_a0;
+        self.a2 = (1.0 - alpha / a) * inv_a0;
+    }
+
+    /// RBJ Low-Shelf EQ filter (`S = 1.0` Butterworth slope; `|gain_db| < 1e-4` is exact 0 dB identity).
+    pub fn set_low_shelf(&mut self, freq_hz: f64, gain_db: f64, sample_rate: f64) {
+        if gain_db.abs() < 1e-4 {
+            self.b0 = 1.0;
+            self.b1 = 0.0;
+            self.b2 = 0.0;
+            self.a1 = 0.0;
+            self.a2 = 0.0;
+            return;
+        }
+        let f = freq_hz.clamp(15.0, sample_rate * 0.48);
+        let a = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * f / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 * FRAC_1_SQRT_2;
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let inv_a0 = 1.0 / a0;
+        self.b0 = (a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) * inv_a0;
+        self.b1 = (2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0)) * inv_a0;
+        self.b2 = (a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha)) * inv_a0;
+        self.a1 = (-2.0 * ((a - 1.0) + (a + 1.0) * cos_w0)) * inv_a0;
+        self.a2 = ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha) * inv_a0;
+    }
+
     #[inline]
     pub fn process_stereo(&mut self, x: [f64; 2]) -> [f64; 2] {
         let mut y = [0.0; 2];

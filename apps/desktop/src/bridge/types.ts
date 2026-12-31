@@ -28,6 +28,141 @@ export interface PhraseSegment {
   endSample: number;
 }
 
+export type AiProviderId =
+  | 'acoustic_solver'
+  | 'anthropic'
+  | 'openai'
+  | 'gemini'
+  | 'openrouter'
+  | 'ollama';
+
+export interface AcousticBarFeature {
+  barIndex: number;
+  startSample: number;
+  endSample: number;
+  rmsDb: number;
+  subBassEnergy: number;
+  vocalPresence: number;
+  percussiveEnergy: number;
+}
+
+export interface ChoreographyKeyframe {
+  t: number; // 0..1
+  value: number;
+}
+
+export interface ChoreographyLane {
+  deck: DeckId;
+  parameter:
+    | 'fader'
+    | 'eq_low_db'
+    | 'eq_mid_db'
+    | 'eq_high_db'
+    | 'filter'
+    | 'stem_drums'
+    | 'stem_bass'
+    | 'stem_vocals'
+    | 'stem_other'
+    | 'dub_echo_send';
+  keyframes: ChoreographyKeyframe[];
+}
+
+export interface TransitionAnalysisResult {
+  fromDeck: DeckId;
+  toDeck: DeckId;
+  overlapBars: number;
+  recommendedOutBar: number;
+  recommendedInBar: number;
+  recommendedKeyShiftSemitones: number;
+  harmonicRelation: string;
+  harmonicScore: number;
+  vocalClashScore: number;
+  resolvedVocalClashScore: number;
+  vocalClashBars: number[];
+  bassClashScore: number;
+  tempoDeltaBpm: number;
+  recommendAutoCarve: boolean;
+  rationale: string;
+  choreographyLanes: ChoreographyLane[];
+  points: GhostCurvePoint[];
+}
+
+export interface AutoCarveState {
+  enabled: boolean;
+  vocalDuckDb: number;
+  bassDuckDb: number;
+  activeVocalDuckDb: number;
+  activeBassDuckDb: number;
+}
+
+export interface AiAgentStep {
+  id: string;
+  stepType: 'tool_call' | 'tool_result' | 'assistant_text';
+  toolName?: string;
+  summary: string;
+  timestampMs: number;
+}
+
+export interface AiAgentRunRequest {
+  prompt: string;
+  provider?: AiProviderId;
+  endpointUrl?: string;
+  modelName?: string;
+  history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+}
+
+export interface AiAgentRunResponse {
+  ok: boolean;
+  providerUsed: AiProviderId;
+  assistantText: string;
+  steps: AiAgentStep[];
+  error?: string;
+}
+
+export interface ExternalMcpClientStatus {
+  id: 'claude-desktop' | 'cursor' | 'claude-code' | 'codex-cli';
+  name: string;
+  configPath: string;
+  detected: boolean;
+  connected: boolean;
+  error?: string;
+}
+
+export interface StemCacheInfo {
+  activeEngineLabel: string;
+  demucsAvailable: boolean;
+  demucsVersion?: string;
+  cacheDir: string;
+  cachedTrackIds: string[];
+}
+
+export interface SetTransitionPlan {
+  index: number;
+  fromTrackId: string;
+  toTrackId: string;
+  fromTitle: string;
+  toTitle: string;
+  harmonicRelation: string;
+  harmonicScore: number;
+  vocalClashScore: number;
+  recommendedOutBar: number;
+  recommendedInBar: number;
+  recommendedKeyShift: number;
+  recommendAutoCarve: boolean;
+  overlapBars: number;
+  rationale: string;
+  points: GhostCurvePoint[];
+  choreographyLanes: ChoreographyLane[];
+}
+
+export interface SetArchitectPlan {
+  orderedTrackIds: string[];
+  transitions: SetTransitionPlan[];
+  averageHarmonicScore: number;
+  maxVocalClashScore: number;
+  summary: string;
+}
+
 export interface TrackMetadata {
   id: string;
   filePath: string;
@@ -49,6 +184,9 @@ export interface TrackMetadata {
   phrases: PhraseSegment[];
   /** Packed [low, mid, high] triples (40 columns = 120 floats) for F1 120x18px micro-waveform */
   microWaveform: number[];
+  acousticBars?: AcousticBarFeature[];
+  optimalMixInBar?: number;
+  optimalMixOutBar?: number;
 }
 
 export interface MipmapLevelData {
@@ -144,6 +282,11 @@ export interface LiveEngineTelemetryPacket {
   ghostTxId: string | null;
   ghostProgress: number;
   onAirRejectedDecks: DeckId[];
+  autoCarve?: {
+    enabled: boolean;
+    activeVocalDuckDb: number;
+    activeBassDuckDb: number;
+  };
   decks: Record<DeckId, LiveDeckTelemetry>;
 }
 
@@ -180,6 +323,9 @@ export interface GhostTransitionState {
   durationBeats: number;
   progress: number;
   points: GhostCurvePoint[];
+  choreographyLanes?: ChoreographyLane[];
+  vocalClashScore?: number;
+  autoCarveRecommended?: boolean;
   /** Bitmask of lanes yielded to human control within 2.67ms */
   humanOverrideMask: number;
 }
@@ -250,9 +396,12 @@ export interface PersistedPreferences {
   autoGainTargetLufs: number;
   watchedFolders: string[];
   recordingsDir: string;
+  aiProvider?: AiProviderId;
   aiEndpointUrl: string;
   aiModelName: string;
   aiApiKey: string;
+  aiKeyStored?: boolean;
+  aiKeyMasked?: string;
 }
 
 export interface OpenDjPreloadApi {
@@ -270,6 +419,7 @@ export interface OpenDjPreloadApi {
   startRecording?: (stateSnapshot?: Record<string, unknown>) => Promise<RecordingResult>;
   stopRecording?: (stateSnapshot?: Record<string, unknown>) => Promise<RecordingResult>;
   exportArrangeMix?: (req: ArrangeExportRequest) => Promise<RecordingResult>;
+  exportCueSheet?: (plan: SetArchitectPlan) => Promise<RecordingResult>;
   getPreferences?: () => Promise<PersistedPreferences>;
   savePreferences?: (prefs: Partial<PersistedPreferences>) => Promise<PersistedPreferences>;
   syncMcpState?: (snapshot: Record<string, unknown>) => Promise<void>;
@@ -279,6 +429,31 @@ export interface OpenDjPreloadApi {
   onMcpAudit?: (listener: (entry: McpAuditEntry) => void) => () => void;
   onMcpUiCommand?: (listener: (cmd: Record<string, unknown>) => void) => () => void;
   onMenuAction?: (listener: (action: string) => void) => () => void;
+  onAiStep?: (listener: (step: AiAgentStep) => void) => () => void;
+  runAiAgent?: (req: AiAgentRunRequest) => Promise<AiAgentRunResponse>;
+  analyzeTransition?: (
+    fromDeck: DeckId,
+    toDeck: DeckId,
+    overlapBars?: number,
+  ) => Promise<TransitionAnalysisResult>;
+  architectSet?: (trackIds?: string[], overlapBars?: number) => Promise<SetArchitectPlan>;
+  saveAiApiKey?: (
+    provider: AiProviderId,
+    apiKey: string,
+  ) => Promise<{ ok: boolean; keyStored: boolean; masked?: string; error?: string }>;
+  clearAiApiKey?: (provider: AiProviderId) => Promise<{ ok: boolean }>;
+  testAiConnection?: (
+    provider: AiProviderId,
+    endpointUrl: string,
+    modelName: string,
+  ) => Promise<{ ok: boolean; message: string }>;
+  listMcpClients?: () => Promise<ExternalMcpClientStatus[]>;
+  installMcpClient?: (
+    clientId: ExternalMcpClientStatus['id'],
+  ) => Promise<{ ok: boolean; backupPath?: string; message: string }>;
+  inspectStemRuntime?: () => Promise<StemCacheInfo>;
+  importDiscreteStems?: (trackId: string) => Promise<{ ok: boolean; message: string }>;
+  runDemucsStems?: (trackId: string) => Promise<{ ok: boolean; message: string }>;
   getPathForFile?: (file: File) => string;
   dispatchCommand: (cmd: Record<string, unknown>) => Promise<void>;
   stageTransaction?: (req: GhostStageRequest) => Promise<GhostStageResponse>;

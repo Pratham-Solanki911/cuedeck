@@ -227,10 +227,10 @@ pub const MAX_STRETCH_OUTPUT_FRAMES: usize = 2048;
 pub const MAX_STRETCH_INPUT_SCRATCH: usize = 16384;
 
 struct PreallocatedStretchScratch {
-    left_in: [f32; MAX_STRETCH_INPUT_SCRATCH],
-    right_in: [f32; MAX_STRETCH_INPUT_SCRATCH],
-    left_out: [f32; MAX_STRETCH_OUTPUT_FRAMES],
-    right_out: [f32; MAX_STRETCH_OUTPUT_FRAMES],
+    left_in: Box<[f32]>,
+    right_in: Box<[f32]>,
+    left_out: Box<[f32]>,
+    right_out: Box<[f32]>,
 }
 
 /// Pre-allocated hybrid Deck Time-Stretch & Varispeed engine:
@@ -242,7 +242,7 @@ struct PreallocatedStretchScratch {
 pub struct DeckTimePitchProcessor {
     sample_rate: f32,
     stretcher: SignalsmithStretcher,
-    scratch: Box<PreallocatedStretchScratch>,
+    scratch: PreallocatedStretchScratch,
     handoff_declick: DeclickCrossfader,
 
     tempo_ratio: f64,
@@ -265,12 +265,12 @@ impl DeckTimePitchProcessor {
         Self {
             sample_rate: sr,
             stretcher,
-            scratch: Box::new(PreallocatedStretchScratch {
-                left_in: [0.0; MAX_STRETCH_INPUT_SCRATCH],
-                right_in: [0.0; MAX_STRETCH_INPUT_SCRATCH],
-                left_out: [0.0; MAX_STRETCH_OUTPUT_FRAMES],
-                right_out: [0.0; MAX_STRETCH_OUTPUT_FRAMES],
-            }),
+            scratch: PreallocatedStretchScratch {
+                left_in: vec![0.0_f32; MAX_STRETCH_INPUT_SCRATCH].into_boxed_slice(),
+                right_in: vec![0.0_f32; MAX_STRETCH_INPUT_SCRATCH].into_boxed_slice(),
+                left_out: vec![0.0_f32; MAX_STRETCH_OUTPUT_FRAMES].into_boxed_slice(),
+                right_out: vec![0.0_f32; MAX_STRETCH_OUTPUT_FRAMES].into_boxed_slice(),
+            },
             handoff_declick: DeclickCrossfader::new(),
             tempo_ratio: 1.0,
             key_lock: true,

@@ -1,6 +1,6 @@
 # CueDeck User Guide
 
-This manual covers setup, live mixing, stem isolation, broadcast metering, offline transition rendering, and keyboard shortcuts for **CueDeck v0.1.0**.
+This manual covers setup, live mixing, stem isolation, Cross-Deck Auto-Carve, broadcast metering, AI Set Architect exports, and keyboard shortcuts for **CueDeck v0.2.0**.
 
 ---
 
@@ -80,7 +80,7 @@ CueDeck implements standard club CDJ transport logic (`RtDeck` in `crates/opendj
 - **Slip Mode (`SLIP`, or <kbd>Shift</kbd>+<kbd>F</kbd> / <kbd>Shift</kbd>+<kbd>;</kbd>):** Keeps a secondary Signal Vermilion virtual playhead advancing at `1.0x` tempo during scratches, loop rolls, or reverse cues, then jumps back to the slipped position with a `4 ms` de-click ramp on release.
 - **Censor / Slip-Reverse (`CENSOR` button, or hold <kbd>Alt</kbd>+<kbd>R</kbd> / <kbd>Alt</kbd>+<kbd>U</kbd>):** Reverses playback at `-1.0x` while held while tracking forward time silently underneath, snapping back in phase on release.
 
-### 2.3 Real-Time 4-Stem Isolator Pads
+### 2.3 Real-Time 4-Stem Isolator Pads and Discrete Neural Cache
 
 Each deck exposes four real-time stem channels under the **Stems** pad tab:
 
@@ -91,9 +91,13 @@ Each deck exposes four real-time stem channels under the **Stems** pad tab:
 
 Click **M** (or press the stem key) to mute a stem, or click **S** (or press <kbd>Shift</kbd> plus the stem key on `W/E/R/U/I/O/P`) to solo that stem and mute the other three. When all four stem gains are at `1.0`, `RtStemIsolator` bypasses processing for bit-exact `0.0 dB` transparency.
 
-### 2.4 Beat-Synced 3/16 Dotted Dub Echo
+For offline neural stem separation, open **Preferences / Library & Recording** to import 4 discrete `Demucs` `.wav` stem files (`+ Import 4 Discrete Stems`) or run `demucs` CLI separation into `userData/stem-cache/<trackId>` (`Separate Deck A (Demucs)`) alongside the zero-latency real-time DSP isolator.
+
+### 2.4 Beat-Synced 3/16 Dotted Dub Echo and Cross-Deck Auto-Carve
 
 Turn the **ECHO** knob on Channel A or B (or C/D in `4D` mode) to feed audio into `DubEchoDelay`, a pre-allocated stereo ping-pong delay locked to a `3/16` dotted-eighth note (`0.75 * 60 / BPM` seconds). The feedback loop passes through a `260 Hz` high-pass filter, a `4.2 kHz` low-pass filter, and soft `tanh` saturation so echo tails decay warmly without muddying sub-bass.
+
+When overlapping two tracks with active vocals or sub-bass, enable **Cross-Deck Auto-Carve** (via the AI Co-Pilot Palette or `set_ai_auto_carve`). `CrossDeckAutoCarver` passes solo playback untouched (`0.0 dB`), and when two or more decks collide, carves competing decks at `1850 Hz` (`-4.5 dB` default Mid vocal pocket) and `< 145 Hz` (`-4.0 dB` default sub-bass shelf) with `10 ms` attack and `150 ms` release.
 
 ### 2.5 Four-Deck Layout (`2D | 4D`), Instant Doubles, and Live WAV Recording
 
@@ -114,13 +118,14 @@ Press <kbd>F4</kbd> or click the live LUFS readout in the top-right rail to open
 3. **Lissajous Vectorscope and Phase Correlation:** Displays `128` recent `[L, R]` pairs rotated onto `+45 deg` Left, `-45 deg` Right, `+M` (Mid), and `S` (Side) axes alongside a live Pearson phase correlation bar (`+1.0` pure mono, `0.0` wide stereo, `-1.0` phase inversion). Keep sub-bass blends positive (`> +0.3`) to prevent bass cancellation on club mono subwoofers.
 4. **LR4 `24 dB/octave` Crossover Tuning:** Adjust **Low/Mid** (default `250 Hz`, range `60 Hz` to `800 Hz`) and **Mid/High** (default `2500 Hz`) in real time. Both splits use cascaded Butterworth filters with a 2nd-order all-pass phase compensator on the Low branch to keep unity sum within `+-0.005 dB`.
 
-### 3.2 Crafting and Exporting Offline Transitions in Arrange (`F3`)
+### 3.2 Multi-Track AI Set Architect and Offline Exports in Arrange (`F3`)
 
-Press <kbd>F3</kbd> to switch to **Arrange**, a bar-snapped timeline editor (`8`, `16`, or `32` bars overlap) for designing exact transitions between an outgoing track (`OUT A`) and incoming track (`IN B`):
+Press <kbd>F3</kbd> to switch to **Arrange**, a bar-snapped timeline editor (`8`, `16`, or `32` bars overlap) for designing single transitions or full multi-track sets between an outgoing track (`OUT A`) and incoming track (`IN B`):
 
-1. Select a preset curve (**Bass Swap**, **Equal Power**, **Dub Wash Out**, or **Smooth Blend**) or drag breakpoints directly on the fader and `Low EQ` automation lanes.
-2. Press <kbd>Space</kbd> to audition the transition live and watch the **Dry-Run Summed Peak** readout (`-0.57 dBTP` clip-safe indicator) and **Summed Mixdown** preview polygon.
-3. Click **Stage to Perform Ghost (F2)** to send the curve to the live **Perform** booth as a beat-quantized Ghost preview, or click **Export Mix (.wav)** to render an offline `16-bit PCM` stereo WAV transition file.
+1. Click **AI Architect Crate Mix** to order `2` to `12` library tracks for harmonic compatibility and minimum vocal collision, inspect transitions in the **AI Set Queue** strip, and load synthesized multi-lane Stem, EQ, and Dub Echo transitions automatically.
+2. Or select a preset curve (**Bass Swap**, **Equal Power**, **Dub Wash Out**, or **Smooth Blend**) and drag breakpoints directly on the fader and `Low EQ` automation lanes.
+3. Press <kbd>Space</kbd> to audition the transition live and watch the **Dry-Run Summed Peak** readout (`-0.57 dBTP` clip-safe indicator) and **Summed Mixdown** preview polygon.
+4. Click **Stage to Perform Ghost (F2)** to send the curve to the live **Perform** booth, **Export Mix (.wav)** to render an offline `16-bit PCM` stereo WAV transition file, or **Export .CUE** (when an AI Set plan is active) to save a `.cue` chapter tracklist alongside your mix.
 
 ---
 
@@ -143,7 +148,7 @@ Single-key deck bindings automatically suspend whenever any text input, search f
 | <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>F</kbd> | Focus Crate search input |
 | <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>O</kbd> | Import audio files dialog |
 | <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>R</kbd> | Start or stop live `16-bit PCM` WAV recording |
-| <kbd>\\</kbd> or <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>K</kbd> | Open **AI Command Spotlight** |
+| <kbd>\\</kbd> or <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>K</kbd> | Open **AI Co-Pilot Palette** |
 | <kbd>Shift</kbd>+<kbd>Q</kbd> | Toggle Global Beat **Quantize** (`Q`) |
 | <kbd>=</kbd> / <kbd>-</kbd> | Focal-anchored waveform zoom in / out |
 | <kbd>Enter</kbd> | Approve currently `STAGED` Ghost-Fader transition |

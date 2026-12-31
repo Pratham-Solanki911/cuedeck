@@ -103,7 +103,7 @@ pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
 pub enum ActiveAudioStream {
     WasapiExclusive {
         stop_flag: Arc<AtomicBool>,
-        join_handle: Option<JoinHandle<Option<RtEngineCore>>>,
+        join_handle: Option<JoinHandle<Option<Box<RtEngineCore>>>>,
         actual_sample_rate: u32,
         actual_buffer_frames: u32,
     },
@@ -116,7 +116,7 @@ pub enum ActiveAudioStream {
     },
     NullClock {
         stop_flag: Arc<AtomicBool>,
-        join_handle: Option<JoinHandle<Option<RtEngineCore>>>,
+        join_handle: Option<JoinHandle<Option<Box<RtEngineCore>>>>,
         sample_rate: u32,
         buffer_frames: u32,
     },
@@ -126,7 +126,7 @@ pub enum ActiveAudioStream {
 unsafe impl Send for ActiveAudioStream {}
 
 impl ActiveAudioStream {
-    pub fn into_rt_core(mut self) -> Option<RtEngineCore> {
+    pub fn into_rt_core(mut self) -> Option<Box<RtEngineCore>> {
         match &mut self {
             Self::WasapiExclusive {
                 stop_flag,
@@ -154,7 +154,7 @@ impl ActiveAudioStream {
                 if raw.is_null() {
                     None
                 } else {
-                    Some(unsafe { *Box::from_raw(raw) })
+                    Some(unsafe { Box::from_raw(raw) })
                 }
             }
         }
@@ -239,7 +239,7 @@ impl Drop for ActiveAudioStream {
 /// 2. Falls back automatically to **`cpal` WASAPI Shared / CoreAudio / PipeWire** (`AudioBackendMode::WasapiShared`).
 /// 3. Falls back deterministically to **`NullClock`** (`AudioBackendMode::NullClock`) if headless / CI / locked.
 pub fn launch_audio_backend(
-    mut rt_core: RtEngineCore,
+    mut rt_core: Box<RtEngineCore>,
     requested_sample_rate: u32,
     requested_frames: u32,
     prefer_hardware: bool,
@@ -272,7 +272,7 @@ pub fn launch_audio_backend(
 /// Switches to an explicit backend mode (`WasapiExclusive`, `WasapiShared`, or `NullClock`),
 /// falling back cleanly if the requested hardware mode is unavailable on this host.
 pub fn launch_audio_backend_mode(
-    mut rt_core: RtEngineCore,
+    mut rt_core: Box<RtEngineCore>,
     requested_sample_rate: u32,
     requested_frames: u32,
     target_mode: AudioBackendMode,
@@ -305,15 +305,15 @@ pub fn launch_audio_backend_mode(
 
 #[cfg(target_os = "windows")]
 fn try_launch_wasapi_exclusive(
-    mut rt_core: RtEngineCore,
+    mut rt_core: Box<RtEngineCore>,
     requested_sr: u32,
     requested_frames: u32,
-) -> Result<ActiveAudioStream, RtEngineCore> {
+) -> Result<ActiveAudioStream, Box<RtEngineCore>> {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop_flag);
 
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(u32, u32), ()>>(1);
-    let (core_tx, core_rx) = mpsc::sync_channel::<RtEngineCore>(1);
+    let (core_tx, core_rx) = mpsc::sync_channel::<Box<RtEngineCore>>(1);
 
     let handle = match thread::Builder::new()
         .name("opendj-rt-wasapi-excl-t1".to_string())
@@ -362,8 +362,8 @@ fn windows_wasapi_exclusive_thread(
     requested_frames: u32,
     stop_flag: Arc<AtomicBool>,
     init_tx: mpsc::SyncSender<Result<(u32, u32), ()>>,
-    core_rx: mpsc::Receiver<RtEngineCore>,
-) -> Option<RtEngineCore> {
+    core_rx: mpsc::Receiver<Box<RtEngineCore>>,
+) -> Option<Box<RtEngineCore>> {
     use windows::core::GUID;
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows::Win32::Media::Audio::{
@@ -681,10 +681,10 @@ fn windows_wasapi_exclusive_thread(
 }
 
 fn try_launch_cpal_shared(
-    mut rt_core: RtEngineCore,
+    mut rt_core: Box<RtEngineCore>,
     requested_sr: u32,
     requested_frames: u32,
-) -> Result<ActiveAudioStream, RtEngineCore> {
+) -> Result<ActiveAudioStream, Box<RtEngineCore>> {
     let host = cpal::default_host();
     let Some(device) = host.default_output_device() else {
         return Err(rt_core);
@@ -765,13 +765,13 @@ fn try_launch_cpal_shared(
     rt_core.sample_rate = sr;
     rt_core.buffer_frames = requested_frames;
 
-    let boxed_ptr = Box::into_raw(Box::new(rt_core));
+    let boxed_ptr = Box::into_raw(rt_core);
     rt_ptr.store(boxed_ptr, Ordering::Release);
 
     if stream.play().is_err() {
         drop(stream);
         let reclaimed_ptr = rt_ptr.swap(std::ptr::null_mut(), Ordering::AcqRel);
-        let recovered = unsafe { *Box::from_raw(reclaimed_ptr) };
+        let recovered = unsafe { Box::from_raw(reclaimed_ptr) };
         return Err(recovered);
     }
 
@@ -823,7 +823,7 @@ fn pick_best_device_config(
 }
 
 fn spawn_null_clock_stream(
-    mut rt_core: RtEngineCore,
+    mut rt_core: Box<RtEngineCore>,
     sample_rate: u32,
     buffer_frames: u32,
 ) -> ActiveAudioStream {

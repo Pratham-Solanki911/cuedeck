@@ -183,6 +183,33 @@ export const App: React.FC = () => {
           durationBeats: Number(req.durationBeats ?? 64),
           headline: typeof req.headline === 'string' ? req.headline : undefined,
         });
+      } else if (action === 'stage_custom_choreography') {
+        const req = (cmd.req ?? {}) as Record<string, unknown>;
+        const src = (req.anchorDeck as DeckId) ?? 'A';
+        const tgt: DeckId = src === 'A' ? 'B' : 'A';
+        store.stageCustomChoreography({
+          sourceDeck: src,
+          targetDeck: tgt,
+          durationBeats: Number(req.durationBars ?? 16) * 4,
+          headline: typeof req.headline === 'string' ? req.headline : undefined,
+          points: Array.isArray(req.points) ? (req.points as never) : undefined,
+          choreographyLanes: Array.isArray(req.lanes) ? (req.lanes as never) : undefined,
+          vocalClashScore: typeof req.vocalClashScore === 'number' ? req.vocalClashScore : undefined,
+          autoCarveRecommended: Boolean(req.recommendAutoCarve),
+        });
+      } else if (action === 'set_auto_carve') {
+        store.setAutoCarve(
+          Boolean(cmd.enabled),
+          typeof cmd.vocalDuckDb === 'number' ? cmd.vocalDuckDb : undefined,
+          typeof cmd.bassDuckDb === 'number' ? cmd.bassDuckDb : undefined,
+        );
+      } else if (action === 'seek_deck_to_bar') {
+        store.seekDeckToBar((cmd.deck as DeckId) ?? 'B', Number(cmd.bar ?? 1), false);
+      } else if (action === 'set_deck_key_shift') {
+        const dk = (cmd.deck as DeckId) ?? 'B';
+        const target = Math.max(-12, Math.min(12, Math.round(Number(cmd.semitones ?? 0))));
+        const cur = store.getState().decks[dk].keyShiftSemitones;
+        store.stepKeyShift(dk, target - cur);
       } else if (action === 'approve_ghost') {
         store.approveGhostTransition();
       } else if (action === 'abort_ghost') {
@@ -375,6 +402,7 @@ export const App: React.FC = () => {
         crossfader: cur.crossfader,
         masterLufsIntegrated: cur.masterLufsIntegrated,
         masterDbtp: cur.masterDbtp,
+        autoCarve: cur.autoCarve,
         ghostStatus: cur.ghostTransition.status,
         mcpCapabilities: cur.mcpCapabilities,
         decks: {

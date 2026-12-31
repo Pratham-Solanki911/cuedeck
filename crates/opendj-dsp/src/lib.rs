@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub mod automation;
+pub mod clash_carve;
 pub mod crossfader;
 pub mod declick;
 pub mod dub_echo;
@@ -424,5 +425,139 @@ mod tests {
         }
         assert!(first_echo_l > 0.1, "Expected 3/16 left echo around 18,000 samples, got {first_echo_l}");
         assert!(second_echo_r > 0.04, "Expected ping-pong right echo around 36,000 samples, got {second_echo_r}");
+    }
+
+    #[test]
+    fn test_cross_deck_auto_carver_ducks_clash_and_preserves_solo_deck() {
+        use crate::clash_carve::CrossDeckAutoCarver;
+
+        let sr = 48_000.0_f32;
+        let mut carver = CrossDeckAutoCarver::new(sr);
+        carver.set_params(true, -5.0, -4.5);
+
+        let mut b0 = vec![[0.0_f32; 2]; 128];
+        let mut b1 = vec![[0.0_f32; 2]; 128];
+        let mut b2 = vec![[0.0_f32; 2]; 128];
+        let mut b3 = vec![[0.0_f32; 2]; 128];
+
+        // 1. Single solo deck (Deck A only) -> exact 0.0 dB untouched pass-through!
+        let mut max_solo_err = 0.0_f32;
+        for blk in 0..8 {
+            for i in 0..128 {
+                let t = ((blk * 128 + i) as f32) / sr;
+                let s = 0.5 * (2.0 * PI * 1850.0 * t).sin();
+                b0[i] = [s, s];
+                b1[i] = [0.0, 0.0];
+            }
+            let status = carver.process_block(
+                [&mut b0, &mut b1, &mut b2, &mut b3],
+                128,
+                [1.0, 0.0, 0.0, 0.0],
+                Some(0),
+            );
+            assert_eq!(status.active_vocal_duck_db, 0.0);
+            for i in 0..128 {
+                let t = ((blk * 128 + i) as f32) / sr;
+                let expected = 0.5 * (2.0 * PI * 1850.0 * t).sin();
+                max_solo_err = max_solo_err
+                    .max((b0[i][0] - expected).abs())
+                    .max((b0[i][1] - expected).abs());
+            }
+        }
+        assert!(
+            max_solo_err < 1e-4,
+            "Solo deck must pass untouched (0.0 dB), got err {max_solo_err}"
+        );
+
+        // 2. Two colliding 1850 Hz vocal decks (Deck A dominant, Deck B competing) -> Deck B ducked >= 2.5 dB!
+        let mut raw_b_sq = 0.0_f64;
+        let mut carved_b_sq = 0.0_f64;
+        let mut last_status = Default::default();
+        for blk in 0..40 {
+            for i in 0..128 {
+                let t = ((blk * 128 + i) as f32) / sr;
+                let va = 0.65 * (2.0 * PI * 1850.0 * t).sin();
+                let vb = 0.50 * (2.0 * PI * 1850.0 * t).sin();
+                b0[i] = [va, va];
+                b1[i] = [vb, vb];
+                if blk >= 25 {
+                    raw_b_sq += (vb as f64) * (vb as f64);
+                }
+            }
+            last_status = carver.process_block(
+                [&mut b0, &mut b1, &mut b2, &mut b3],
+                128,
+                [1.0, 1.0, 0.0, 0.0],
+                Some(0),
+            );
+            if blk >= 25 {
+                for i in 0..128 {
+                    let y = b1[i][0] as f64;
+                    carved_b_sq += y * y;
+                }
+            }
+        }
+        let atten_db = 20.0 * ((carved_b_sq / raw_b_sq).sqrt().max(1e-9)).log10();
+        assert!(
+            atten_db <= -2.5,
+            "Competing 1850 Hz Mid energy must duck by >= 2.5 dB, got {atten_db:.2} dB (status: {:?})",
+            last_status
+        );
+    }
+
+    #[test]
+    fn test_auto_carver_positive_duck_db_and_minus_14_lufs_levels() {
+        use crate::clash_carve::CrossDeckAutoCarver;
+
+        let sr = 48_000.0_f32;
+        let mut carver = CrossDeckAutoCarver::new(sr);
+        // Pass POSITIVE duck amounts (+3.5 dB vocal, +4.0 dB bass) like UI/LLM callers often send
+        carver.set_params(true, 3.5, 4.0);
+        assert!((carver.vocal_duck_db + 3.5).abs() < 1e-5);
+        assert!((carver.bass_duck_db + 4.0).abs() < 1e-5);
+
+        let mut b0 = vec![[0.0_f32; 2]; 128];
+        let mut b1 = vec![[0.0_f32; 2]; 128];
+        let mut b2 = vec![[0.0_f32; 2]; 128];
+        let mut b3 = vec![[0.0_f32; 2]; 128];
+
+        // Realistic -14 LUFS post-fader track levels (full-band RMS ~ 0.14): 70 Hz sub + 1.5 kHz Mid vocal
+        let mut last_status = Default::default();
+        let mut raw_b_sq = 0.0_f64;
+        let mut carved_b_sq = 0.0_f64;
+        for blk in 0..45 {
+            for i in 0..128 {
+                let t = ((blk * 128 + i) as f32) / sr;
+                let va = 0.11 * (2.0 * PI * 70.0 * t).sin() + 0.10 * (2.0 * PI * 1500.0 * t).sin();
+                let vb = 0.09 * (2.0 * PI * 72.0 * t).sin() + 0.08 * (2.0 * PI * 1600.0 * t).sin();
+                b0[i] = [va, va];
+                b1[i] = [vb, vb];
+                if blk >= 30 {
+                    raw_b_sq += (vb as f64) * (vb as f64);
+                }
+            }
+            last_status = carver.process_block(
+                [&mut b0, &mut b1, &mut b2, &mut b3],
+                128,
+                [1.0, 1.0, 0.0, 0.0],
+                Some(0),
+            );
+            if blk >= 30 {
+                for i in 0..128 {
+                    let y = b1[i][0] as f64;
+                    carved_b_sq += y * y;
+                }
+            }
+        }
+        let atten_db = 20.0 * ((carved_b_sq / raw_b_sq).sqrt().max(1e-9)).log10();
+        assert!(
+            last_status.active_vocal_duck_db <= -1.5 && last_status.active_bass_duck_db <= -1.5,
+            "Expected live vocal & bass carving at -14 LUFS levels with positive inputs, got {:?}",
+            last_status
+        );
+        assert!(
+            atten_db <= -1.5,
+            "Expected >= 1.5 dB attenuation on competing -14 LUFS deck, got {atten_db:.2} dB"
+        );
     }
 }
