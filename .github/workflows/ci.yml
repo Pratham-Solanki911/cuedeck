@@ -52,6 +52,34 @@ jobs:
       - name: Run TypeScript typecheck
         run: npm --prefix apps/desktop run typecheck
 
+      - name: Ensure CI synthetic WAV fixtures for desktop suite
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const dir = path.resolve('..', 'tracks');
+            if (!fs.existsSync(path.join(dir, 'track1.wav')) || !fs.existsSync(path.join(dir, 'track2.wav'))) {
+              fs.mkdirSync(dir, { recursive: true });
+              const writeWav = (name, bpm, hz) => {
+                const sr = 48000, frames = sr * 12, bytes = frames * 4;
+                const b = Buffer.alloc(44 + bytes);
+                b.write('RIFF', 0); b.writeUInt32LE(36 + bytes, 4); b.write('WAVEfmt ', 8);
+                b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(2, 22);
+                b.writeUInt32LE(sr, 24); b.writeUInt32LE(sr * 4, 28); b.writeUInt16LE(4, 32); b.writeUInt16LE(16, 34);
+                b.write('data', 36); b.writeUInt32LE(bytes, 40);
+                const fpb = Math.round((60 * sr) / bpm);
+                for (let n = 0; n < frames; n++) {
+                  const s = Math.max(-1, Math.min(1, 0.65 * Math.exp(-((n % fpb) / sr) * 26) * Math.sin(2 * Math.PI * 62 * ((n % fpb) / sr)) + 0.25 * Math.sin(2 * Math.PI * hz * (n / sr))));
+                  const i16 = Math.round(s * 32767);
+                  b.writeInt16LE(i16, 44 + n * 4); b.writeInt16LE(i16, 44 + n * 4 + 2);
+                }
+                fs.writeFileSync(path.join(dir, name), b);
+              };
+              writeWav('track1.wav', 128, 220);
+              writeWav('track2.wav', 126, 330);
+            }
+          "
+
       - name: Run Vitest suite
         run: npm --prefix apps/desktop test
 

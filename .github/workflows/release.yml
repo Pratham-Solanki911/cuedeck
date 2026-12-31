@@ -65,7 +65,7 @@ jobs:
       - name: Package Linux release (AppImage + DEB)
         if: runner.os == 'Linux'
         working-directory: apps/desktop
-        run: npx --no-install electron-builder --linux AppImage deb --publish never
+        run: npx --no-install electron-builder --linux AppImage deb -c.linux.executableName=cuedeck --publish never
 
       - name: Upload release artifacts
         uses: softprops/action-gh-release@v2

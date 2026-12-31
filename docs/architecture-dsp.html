@@ -47,7 +47,7 @@
           </svg>
           <div>
             <div class="brand-title">CueDeck</div>
-            <div class="brand-version">v0.1.0 Documentation</div>
+            <div class="brand-version">v0.2.0 Documentation</div>
           </div>
         </a>
 
@@ -63,6 +63,7 @@
             <a class="nav-sub-link" href="#stem-isolator">4-Stem Matrix</a>
             <a class="nav-sub-link" href="#lr4-stretch-echo">LR4, Stretch, Dub Echo</a>
             <a class="nav-sub-link" href="#bpm-limiter-fft">BPM, Limiter, and FFT</a>
+            <a class="nav-sub-link" href="#acoustic-dna-carve">Acoustic DNA and Auto-Carve</a>
           </div>
           <a class="nav-link" href="./contributing.html">Contributing</a>
         </nav>
@@ -79,7 +80,8 @@
           <h1>Systems and DSP Architecture</h1>
           <p class="lead">
             Internal engineering reference for the 4-thread wait-free audio runtime, telemetry memory
-            layout, WebGPU mipmap pipeline, and DSP equations in CueDeck v0.1.0.
+            layout, WebGPU mipmap pipeline, bar-by-bar Acoustic DNA, Cross-Deck Auto-Carve, and
+            10-lane choreography DSP in CueDeck v0.2.0.
           </p>
 
           <h2 id="four-thread-model">4-Thread Real-Time Architecture</h2>
@@ -241,6 +243,71 @@
               (<code>20 Hz</code> to <code>20 kHz</code>), and computes sliding Pearson correlation.
             </li>
           </ul>
+
+          <h2 id="acoustic-dna-carve">Acoustic DNA, Cross-Deck Auto-Carve, and 10-Lane Choreography</h2>
+
+          <h3>Bar-by-Bar Acoustic DNA (<code>BarAcousticPoint</code>)</h3>
+          <p>
+            <code>analyze_acoustic_bars</code> in <code>crates/opendj-waveform/src/lib.rs</code>
+            segments each track along beatgrid bar boundaries while keeping filter states warm from
+            sample <code>0</code>, recording per-bar telemetry and transition anchors:
+          </p>
+          <ul>
+            <li>
+              <strong><code>rms_db</code>:</strong> Full-band stereo RMS loudness clamped to
+              <code>[-90.0, 0.0] dB</code>.
+            </li>
+            <li>
+              <strong><code>sub_bass_energy</code>:</strong> Energy below <code>180 Hz</code>
+              extracted via cascaded 2nd-order Butterworth low-pass filters on the Mid signal.
+            </li>
+            <li>
+              <strong><code>vocal_presence</code>:</strong> <code>280 Hz</code> to
+              <code>4.2 kHz</code> Mid-band RMS weighted by center-channel dominance and sustained
+              envelope ratio (<code>2.0 ms</code> fast vs <code>45.0 ms</code> slow followers) so
+              sustained vocals score high while percussive hits score low.
+            </li>
+            <li>
+              <strong><code>percussive_energy</code> &amp; Anchors:</strong> Full-band onset ratio
+              (<code>1.5 ms</code> vs <code>35.0 ms</code>) plus <code>optimal_mix_in_bar</code> and
+              <code>optimal_mix_out_bar</code> scoring.
+            </li>
+          </ul>
+
+          <h3>Cross-Deck Dynamic Auto-Carver (<code>CrossDeckAutoCarver</code>)</h3>
+          <p>
+            Implemented in <code>crates/opendj-dsp/src/clash_carve.rs</code> with zero heap
+            allocations on Thread 1:
+          </p>
+          <ul>
+            <li>
+              <strong>Solo Bypass Guarantee:</strong> When disabled or when fewer than <code>2</code>
+              decks carry active audio (<code>&gt; 1e-4</code>), buffers pass untouched
+              (<code>0.0 dB</code> within <code>1e-4</code>).
+            </li>
+            <li>
+              <strong>Dual-Band Collision Carving:</strong> Monitors per-deck
+              <code>300 Hz</code> to <code>3.8 kHz</code> Mid vocal and <code>&lt; 150 Hz</code>
+              sub-bass envelopes (<code>10 ms</code> attack, <code>150 ms</code> release) with
+              <code>1.08x</code> dominance hysteresis and a <code>1.06x</code> Master bonus.
+              Competing decks receive an RBJ Mid peaking cut at <code>1850 Hz</code>
+              (<code>Q = 0.85</code>, up to <code>-4.5 dB</code> default, clamped
+              <code>[-9.0, 0.0] dB</code>) and a <code>&lt; 145 Hz</code> RBJ low-shelf cut (up to
+              <code>-4.0 dB</code> default, clamped <code>[-9.0, 0.0] dB</code>).
+            </li>
+          </ul>
+
+          <h3>10-Lane Piecewise <code>AutomationBlock</code> Choreography</h3>
+          <p>
+            <code>crates/opendj-dsp/src/automation.rs</code> (<code>MAX_COMPILED_SEGMENTS = 64</code>)
+            compiles multi-lane <code>ScheduledTransaction</code> payloads into fixed-size
+            <code>Copy</code> <code>AutomationBlock</code> records across <code>10</code> per-deck
+            lanes (<code>fader</code>, <code>eq_low_db</code>, <code>eq_mid_db</code>,
+            <code>eq_high_db</code>, <code>filter</code>, <code>stem_drums</code>,
+            <code>stem_bass</code>, <code>stem_vocals</code>, <code>stem_other</code>,
+            <code>dub_echo_send</code>) plus <code>crossfader</code>, evaluating intra-buffer
+            sample offsets with <code>0-sample</code> jitter on Thread 1.
+          </p>
 
           <nav class="doc-pager" aria-label="Page Navigation">
             <a class="pager-link" href="./ai-mcp.html">

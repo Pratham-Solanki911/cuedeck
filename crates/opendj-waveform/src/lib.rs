@@ -47,6 +47,17 @@ pub struct PhraseSegment {
     pub end_sample: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BarAcousticPoint {
+    pub bar_index: u32,
+    pub start_sample: usize,
+    pub end_sample: usize,
+    pub rms_db: f32,
+    pub sub_bass_energy: f32,
+    pub vocal_presence: f32,
+    pub percussive_energy: f32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WaveformPyramid {
     pub sample_rate: u32,
@@ -54,6 +65,9 @@ pub struct WaveformPyramid {
     pub levels: [WaveformMipmapLevel; 4],
     pub beatgrid: BeatgridEstimate,
     pub phrases: Vec<PhraseSegment>,
+    pub acoustic_bars: Vec<BarAcousticPoint>,
+    pub optimal_mix_in_bar: u32,
+    pub optimal_mix_out_bar: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -688,6 +702,8 @@ pub fn generate_waveform_pyramid(stereo_frames: &[[f32; 2]], sample_rate: u32) -
     let beatgrid = estimate_beatgrid_from_level0(&l0_accums, sample_rate);
     let total_frames = stereo_frames.len() as u64;
     let phrases = analyze_phrases_from_accums(&l0_accums, &beatgrid, sample_rate, total_frames);
+    let (acoustic_bars, optimal_mix_in_bar, optimal_mix_out_bar) =
+        analyze_acoustic_bars(stereo_frames, &beatgrid, sample_rate);
 
     let level0 = build_level_from_accums(0, MIPMAP_SAMPLES_PER_TEXEL[0], &l0_accums);
     let level1 = build_level_from_accums(1, MIPMAP_SAMPLES_PER_TEXEL[1], &l1_accums);
@@ -700,7 +716,166 @@ pub fn generate_waveform_pyramid(stereo_frames: &[[f32; 2]], sample_rate: u32) -
         levels: [level0, level1, level2, level3],
         beatgrid,
         phrases,
+        acoustic_bars,
+        optimal_mix_in_bar,
+        optimal_mix_out_bar,
     }
+}
+
+/// Computes bar-by-bar acoustic DNA (`rms_db`, `< 180 Hz` `sub_bass_energy`, center-band
+/// sustained `vocal_presence`, and `percussive_energy`) plus `optimal_mix_in_bar` / `optimal_mix_out_bar`.
+pub fn analyze_acoustic_bars(
+    stereo_frames: &[[f32; 2]],
+    beatgrid: &BeatgridEstimate,
+    sample_rate: u32,
+) -> (Vec<BarAcousticPoint>, u32, u32) {
+    if stereo_frames.is_empty() {
+        return (Vec::new(), 0, 0);
+    }
+
+    let sr = sample_rate.max(8000) as f64;
+    let bpm = (beatgrid.bpm as f64).clamp(60.0, 200.0);
+    let bar_samples = ((4.0 * 60.0 * sr) / bpm).round().max(1024.0) as usize;
+
+    let mut sub_lp_1 = MonoBiquad::butterworth_lp(180.0, sr);
+    let mut sub_lp_2 = MonoBiquad::butterworth_lp(180.0, sr);
+
+    let mut voc_mid_hp = MonoBiquad::butterworth_hp(280.0, sr);
+    let mut voc_mid_lp = MonoBiquad::butterworth_lp(4200.0, sr);
+    let mut voc_side_hp = MonoBiquad::butterworth_hp(280.0, sr);
+    let mut voc_side_lp = MonoBiquad::butterworth_lp(4200.0, sr);
+
+    let alpha_fast_voc = 1.0 - (-1.0 / (0.0020 * sr)).exp();
+    let alpha_slow_voc = 1.0 - (-1.0 / (0.0450 * sr)).exp();
+    let alpha_fast_full = 1.0 - (-1.0 / (0.0015 * sr)).exp();
+    let alpha_slow_full = 1.0 - (-1.0 / (0.0350 * sr)).exp();
+
+    let mut fast_voc = 0.0_f64;
+    let mut slow_voc = 0.0_f64;
+    let mut fast_full = 0.0_f64;
+    let mut slow_full = 0.0_f64;
+
+    let anchor = (beatgrid.first_beat_sample as usize).min(stereo_frames.len());
+    let mut bars = Vec::with_capacity(stereo_frames.len().div_ceil(bar_samples) + 1);
+    let mut start = if anchor > bar_samples / 2 { 0 } else { 0 };
+    // Run filters from sample 0 so filter states are warm across bar boundaries
+    let mut bar_idx = 0_u32;
+
+    while start < stereo_frames.len() {
+        let end = if bar_idx == 0 && anchor > bar_samples / 2 {
+            anchor.min(stereo_frames.len())
+        } else {
+            (start + bar_samples).min(stereo_frames.len())
+        };
+        let chunk = &stereo_frames[start..end];
+        let n = chunk.len().max(1) as f64;
+
+        let mut total_sq = 0.0_f64;
+        let mut sub_sq = 0.0_f64;
+        let mut voc_mid_sq = 0.0_f64;
+        let mut voc_side_sq = 0.0_f64;
+        let mut trans_accum = 0.0_f64;
+        let mut voc_sust_accum = 0.0_f64;
+
+        for f in chunk {
+            let l = f[0] as f64;
+            let r = f[1] as f64;
+            let mid = 0.5 * (l + r);
+            let side = 0.5 * (l - r);
+            total_sq += 0.5 * (l * l + r * r);
+
+            let sub = sub_lp_2.process(sub_lp_1.process(mid));
+            sub_sq += sub * sub;
+
+            let vm = voc_mid_lp.process(voc_mid_hp.process(mid));
+            let vs = voc_side_lp.process(voc_side_hp.process(side));
+            voc_mid_sq += vm * vm;
+            voc_side_sq += vs * vs;
+
+            let av = vm.abs();
+            fast_voc += alpha_fast_voc * (av - fast_voc);
+            slow_voc += alpha_slow_voc * (av - slow_voc);
+            let voc_spike = ((fast_voc / (slow_voc + 1e-6)) - 1.35).clamp(0.0, 2.0) / 2.0;
+            voc_sust_accum += 1.0 - 0.85 * voc_spike;
+
+            let af = 0.5 * (l.abs() + r.abs());
+            fast_full += alpha_fast_full * (af - fast_full);
+            slow_full += alpha_slow_full * (af - slow_full);
+            let onset = ((fast_full - slow_full).max(0.0)) / (slow_full + 0.015);
+            trans_accum += onset.min(2.5);
+        }
+
+        let total_rms = (total_sq / n).sqrt();
+        let rms_db = (20.0 * total_rms.max(1e-5).log10()).clamp(-90.0, 0.0) as f32;
+        let sub_rms = (sub_sq / n).sqrt();
+        let sub_bass_energy = (sub_rms * 2.6).clamp(0.0, 1.0) as f32;
+
+        let voc_mid_rms = (voc_mid_sq / n).sqrt();
+        let voc_side_rms = (voc_side_sq / n).sqrt();
+        let mid_band_ratio = (voc_mid_rms / (total_rms + 1e-6)).clamp(0.0, 1.0);
+        let center_dom = (voc_mid_rms / (voc_mid_rms + 1.4 * voc_side_rms + 1e-6)).clamp(0.0, 1.0);
+        let sust_ratio = (voc_sust_accum / n).clamp(0.0, 1.0);
+        let audibility = if total_rms < 0.005 { 0.0 } else { 1.0 };
+        let vocal_presence = (audibility * mid_band_ratio * center_dom * sust_ratio * 0.92)
+            .clamp(0.0, 1.0) as f32;
+
+        let percussive_energy = ((trans_accum / n) * 2.2).clamp(0.0, 1.0) as f32;
+
+        bars.push(BarAcousticPoint {
+            bar_index: bar_idx,
+            start_sample: start,
+            end_sample: end,
+            rms_db,
+            sub_bass_energy,
+            vocal_presence,
+            percussive_energy,
+        });
+
+        start = end;
+        bar_idx += 1;
+    }
+
+    let n_bars = bars.len();
+    // Optimal Mix-In Bar: cleanest early 4..16 bar groove entry with low vocal_presence and beat pulse
+    let early_limit = (n_bars / 2).max(1).min(n_bars);
+    let mut best_in = 0_u32;
+    let mut best_in_score = f32::NEG_INFINITY;
+    for i in 0..early_limit {
+        let win_end = (i + 4).min(n_bars);
+        let win = &bars[i..win_end];
+        let avg_voc = win.iter().map(|b| b.vocal_presence).sum::<f32>() / (win.len() as f32);
+        let avg_perc = win.iter().map(|b| b.percussive_energy).sum::<f32>() / (win.len() as f32);
+        let avg_rms = win.iter().map(|b| b.rms_db).sum::<f32>() / (win.len() as f32);
+        if avg_rms < -55.0 {
+            continue;
+        }
+        let phrase_bonus = if i % 4 == 0 { 0.12 } else { 0.0 };
+        let score = (1.0 - avg_voc) * 0.65 + avg_perc * 0.35 + phrase_bonus;
+        if score > best_in_score {
+            best_in_score = score;
+            best_in = i as u32;
+        }
+    }
+
+    // Optimal Mix-Out Bar: cleanest late phrase boundary where vocals drop out or breakdown/outro begins
+    let late_start = (n_bars / 2).min(n_bars.saturating_sub(1));
+    let mut best_out = late_start as u32;
+    let mut best_out_score = f32::NEG_INFINITY;
+    for i in late_start..n_bars {
+        let win_end = (i + 4).min(n_bars);
+        let win = &bars[i..win_end];
+        let avg_voc = win.iter().map(|b| b.vocal_presence).sum::<f32>() / (win.len() as f32);
+        let avg_rms = win.iter().map(|b| b.rms_db).sum::<f32>() / (win.len() as f32);
+        let audible = if avg_rms > -50.0 { 0.25 } else { -0.4 };
+        let phrase_bonus = if i % 4 == 0 { 0.15 } else { 0.0 };
+        let score = (1.0 - avg_voc) * 0.70 + audible + phrase_bonus;
+        if score > best_out_score {
+            best_out_score = score;
+            best_out = i as u32;
+        }
+    }
+
+    (bars, best_in, best_out)
 }
 
 #[cfg(test)]
@@ -808,5 +983,58 @@ mod tests {
         assert!(labels.contains(&"Drop"), "Expected Drop phrase in {labels:?}");
         assert!(labels.contains(&"Breakdown"), "Expected Breakdown phrase in {labels:?}");
         assert!(labels.contains(&"Outro"), "Expected Outro phrase in {labels:?}");
+    }
+
+    #[test]
+    fn test_bar_acoustic_vocal_presence_vs_kick_intro() {
+        let sr = 48_000_u32;
+        let bpm = 120.0_f32; // exact 2.0 s per 4-beat bar -> 96,000 samples/bar
+        let bar_samples = (sr as usize) * 2;
+        let frames_per_beat = (sr as usize) / 2;
+        let total_frames = bar_samples * 8; // 8 bars (16 s)
+
+        let mut pcm = vec![[0.0_f32; 2]; total_frames];
+        for (i, slot) in pcm.iter_mut().enumerate() {
+            let t = (i as f32) / (sr as f32);
+            let bar = i / bar_samples;
+            if bar < 4 {
+                // Bars 0..3: Kick-only drum intro (65 Hz decaying kick)
+                let tb = ((i % frames_per_beat) as f32) / (sr as f32);
+                let kick = 0.75 * (-tb * 28.0).exp() * (2.0 * std::f32::consts::PI * 65.0 * tb).sin();
+                *slot = [kick, kick];
+            } else {
+                // Bars 4..7: Center 1.2 kHz vocal vibrato
+                let vib = 0.75 + 0.25 * (2.0 * std::f32::consts::PI * 5.2 * t).sin();
+                let voc = 0.55 * vib * (2.0 * std::f32::consts::PI * 1200.0 * t).sin();
+                *slot = [voc, voc];
+            }
+        }
+
+        let bg = BeatgridEstimate {
+            bpm,
+            first_beat_sample: 0,
+            confidence: 1.0,
+        };
+        let (bars, mix_in, mix_out) = analyze_acoustic_bars(&pcm, &bg, sr);
+        assert_eq!(bars.len(), 8);
+
+        let kick_voc = bars[1].vocal_presence;
+        let center_voc = bars[5].vocal_presence;
+        assert!(
+            kick_voc < 0.20,
+            "Kick-only drum intro bar must score vocal_presence < 0.20, got {kick_voc}"
+        );
+        assert!(
+            center_voc > 0.45,
+            "1.2 kHz center vocal vibrato bar must score vocal_presence > 0.45, got {center_voc}"
+        );
+        assert!(
+            bars[1].sub_bass_energy > bars[5].sub_bass_energy,
+            "Kick bar sub_bass_energy ({}) should exceed vocal bar ({})",
+            bars[1].sub_bass_energy,
+            bars[5].sub_bass_energy
+        );
+        assert!(mix_in < 4, "Optimal mix-in should prefer low-vocal kick intro, got bar {mix_in}");
+        assert!(mix_out >= 4);
     }
 }

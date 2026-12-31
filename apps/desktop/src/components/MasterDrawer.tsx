@@ -390,6 +390,8 @@ export const MasterDrawer: React.FC<MasterDrawerProps> = ({ state, store, pyrami
   const phaseCorrWidthPct = Math.abs(phaseCorr) * 50;
   const phaseNeedlePct = 50 + phaseCorr * 50;
   const lraLu = computeLoudnessRangeLu(state);
+  const vocalDuckAbs = Math.abs(state.autoCarve.activeVocalDuckDb);
+  const bassDuckAbs = Math.abs(state.autoCarve.activeBassDuckDb);
 
   return (
     <>
@@ -438,7 +440,52 @@ export const MasterDrawer: React.FC<MasterDrawerProps> = ({ state, store, pyrami
           </dl>
         </section>
 
-        {/* 2. FabFilter-Style 64-Band FFT Spectrum */}
+        {/* 2. Dynamic Cross-Deck AI Auto-Carve Pocket DSP (Above the Fold) */}
+        <section className="well-block" aria-label="Cross-Deck AI Auto-Carve Pocket DSP">
+          <div className="knob-row-compact">
+            <span className="rotary-label">Cross-Deck AI Auto-Carve</span>
+            <button
+              type="button"
+              className={`hw-btn ${state.autoCarve.enabled ? 'is-ghost-active' : ''}`}
+              aria-pressed={state.autoCarve.enabled}
+              onClick={() => store.setAutoCarve(!state.autoCarve.enabled)}
+            >
+              {state.autoCarve.enabled ? 'AUTO-CARVE ON' : 'AUTO-CARVE OFF'}
+            </button>
+          </div>
+          <div className="carve-meter-stack">
+            <div className="carve-meter-row">
+              <span className="rotary-val">Vocal Pocket</span>
+              <div className="carve-meter-bar">
+                <div
+                  className="carve-meter-fill is-vocal"
+                  style={{
+                    width: `${Math.min(100, Math.round((vocalDuckAbs / 9) * 100))}%`,
+                  }}
+                />
+              </div>
+              <span className="telemetry-num rotary-val">
+                -{vocalDuckAbs.toFixed(1)} dB
+              </span>
+            </div>
+            <div className="carve-meter-row">
+              <span className="rotary-val">Sub-Bass Duck</span>
+              <div className="carve-meter-bar">
+                <div
+                  className="carve-meter-fill is-bass"
+                  style={{
+                    width: `${Math.min(100, Math.round((bassDuckAbs / 9) * 100))}%`,
+                  }}
+                />
+              </div>
+              <span className="telemetry-num rotary-val">
+                -{bassDuckAbs.toFixed(1)} dB
+              </span>
+            </div>
+          </div>
+        </section>
+
+        {/* 3. FabFilter-Style 64-Band FFT Spectrum */}
         <section className="well-block">
           <div className="knob-row-compact" style={{ flexWrap: 'wrap', gap: '4px' }}>
             <span className="rotary-label">64-Band FFT Spectrum</span>
@@ -660,7 +707,7 @@ export const MasterDrawer: React.FC<MasterDrawerProps> = ({ state, store, pyrami
           </div>
         </section>
 
-        {/* 5. Honest Plugin Host State */}
+        {/* 6. Honest Plugin Host State */}
         <section className="well-block">
           <span className="rotary-label">External CLAP / VST3 Host</span>
           <span className="rotary-val">

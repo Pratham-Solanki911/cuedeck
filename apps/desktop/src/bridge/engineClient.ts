@@ -1,8 +1,13 @@
 import {
+  AiAgentRunRequest,
+  AiAgentRunResponse,
+  AiAgentStep,
+  AiProviderId,
   ArrangeExportRequest,
   DeckId,
   DeckLoadResult,
   EngineHealthSnapshot,
+  ExternalMcpClientStatus,
   GhostStageRequest,
   GhostStageResponse,
   LiveEngineTelemetryPacket,
@@ -12,10 +17,14 @@ import {
   PersistedPreferences,
   PhraseSegment,
   RecordingResult,
+  SetArchitectPlan,
+  StemCacheInfo,
   TrackMetadata,
   TrackMipmapPyramid,
+  TransitionAnalysisResult,
 } from './types';
 import { allocateSharedOrArrayBuffer, SharedTelemetryView } from './sharedMemory';
+import { analyzeTransitionCompatibility, architectFullSetMix } from '../engine/acousticSolver';
 
 function createPhrases(totalSamples: number): PhraseSegment[] {
   return [
@@ -404,6 +413,195 @@ export class EngineBridgeClient {
       return window.opendjBridge.exportArrangeMix(req);
     }
     return { ok: false, error: 'WAV mixdown requires Electron desktop runtime' };
+  }
+
+  public async exportCueSheet(plan: SetArchitectPlan): Promise<RecordingResult> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.exportCueSheet === 'function'
+    ) {
+      return window.opendjBridge.exportCueSheet(plan);
+    }
+    return { ok: false, error: 'CUE export requires Electron desktop runtime' };
+  }
+
+  public async runAiAgent(req: AiAgentRunRequest): Promise<AiAgentRunResponse> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.runAiAgent === 'function'
+    ) {
+      return window.opendjBridge.runAiAgent(req);
+    }
+    return {
+      ok: true,
+      providerUsed: 'acoustic_solver',
+      assistantText: 'Acoustic solver ready (Electron IPC offline in unit mode).',
+      steps: [],
+    };
+  }
+
+  public onAiStep(listener: (step: AiAgentStep) => void): () => void {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.onAiStep === 'function'
+    ) {
+      return window.opendjBridge.onAiStep(listener);
+    }
+    return () => {};
+  }
+
+  public async analyzeTransition(
+    fromDeck: DeckId,
+    toDeck: DeckId,
+    trackA: TrackMetadata | null,
+    trackB: TrackMetadata | null,
+    overlapBars = 16,
+  ): Promise<TransitionAnalysisResult | null> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.analyzeTransition === 'function'
+    ) {
+      return window.opendjBridge.analyzeTransition(fromDeck, toDeck, overlapBars);
+    }
+    if (trackA && trackB) {
+      return analyzeTransitionCompatibility(
+        trackA,
+        trackB,
+        this.pyramidCache.get(trackA.id),
+        this.pyramidCache.get(trackB.id),
+        overlapBars,
+        fromDeck,
+        toDeck,
+      );
+    }
+    return null;
+  }
+
+  public async architectSet(
+    tracks: TrackMetadata[],
+    overlapBars = 16,
+  ): Promise<SetArchitectPlan> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.architectSet === 'function'
+    ) {
+      return window.opendjBridge.architectSet(
+        tracks.map((t) => t.id),
+        overlapBars,
+      );
+    }
+    const pyrMap: Record<string, TrackMipmapPyramid | undefined> = {};
+    for (const t of tracks) {
+      pyrMap[t.id] = this.pyramidCache.get(t.id);
+    }
+    return architectFullSetMix(tracks, pyrMap, overlapBars);
+  }
+
+  public async saveAiApiKey(
+    provider: AiProviderId,
+    apiKey: string,
+  ): Promise<{ ok: boolean; keyStored: boolean; masked?: string; error?: string }> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.saveAiApiKey === 'function'
+    ) {
+      return window.opendjBridge.saveAiApiKey(provider, apiKey);
+    }
+    return { ok: false, keyStored: false, error: 'Keychain requires Electron runtime.' };
+  }
+
+  public async clearAiApiKey(provider: AiProviderId): Promise<{ ok: boolean }> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.clearAiApiKey === 'function'
+    ) {
+      return window.opendjBridge.clearAiApiKey(provider);
+    }
+    return { ok: false };
+  }
+
+  public async testAiConnection(
+    provider: AiProviderId,
+    endpointUrl: string,
+    modelName: string,
+  ): Promise<{ ok: boolean; message: string }> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.testAiConnection === 'function'
+    ) {
+      return window.opendjBridge.testAiConnection(provider, endpointUrl, modelName);
+    }
+    return { ok: provider === 'acoustic_solver', message: 'Offline mode' };
+  }
+
+  public async listMcpClients(): Promise<ExternalMcpClientStatus[]> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.listMcpClients === 'function'
+    ) {
+      return window.opendjBridge.listMcpClients();
+    }
+    return [];
+  }
+
+  public async installMcpClient(
+    clientId: ExternalMcpClientStatus['id'],
+  ): Promise<{ ok: boolean; backupPath?: string; message: string }> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.installMcpClient === 'function'
+    ) {
+      return window.opendjBridge.installMcpClient(clientId);
+    }
+    return { ok: false, message: 'Electron runtime required.' };
+  }
+
+  public async inspectStemRuntime(): Promise<StemCacheInfo> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.inspectStemRuntime === 'function'
+    ) {
+      return window.opendjBridge.inspectStemRuntime();
+    }
+    return {
+      activeEngineLabel: 'Real-Time Zero-Latency DSP Isolator (Discrete Demucs Cache Optional)',
+      demucsAvailable: false,
+      cacheDir: '',
+      cachedTrackIds: [],
+    };
+  }
+
+  public async importDiscreteStems(trackId: string): Promise<{ ok: boolean; message: string }> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.importDiscreteStems === 'function'
+    ) {
+      return window.opendjBridge.importDiscreteStems(trackId);
+    }
+    return { ok: false, message: 'Electron runtime required.' };
+  }
+
+  public async runDemucsStems(trackId: string): Promise<{ ok: boolean; message: string }> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.runDemucsStems === 'function'
+    ) {
+      return window.opendjBridge.runDemucsStems(trackId);
+    }
+    return { ok: false, message: 'Electron runtime required.' };
   }
 
   public async getPreferences(): Promise<PersistedPreferences | null> {

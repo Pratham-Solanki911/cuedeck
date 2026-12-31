@@ -16,7 +16,7 @@
   <a href="./CONTRIBUTING.md">Contributing</a>
 </p>
 
-**CueDeck** (`v0.1.0`, licensed under `MIT OR Apache-2.0`) is a cross-platform desktop DJ workstation pairing a zero-allocation Rust audio engine with an Electron and Dawn WebGPU interface for Windows, macOS, and Linux. It delivers real-time 4-stem isolation, ITU-R BS.1770-4 broadcast metering, offline transition timeline bouncing, and a beat-quantized Model Context Protocol (MCP) server on loopback HTTP and stdio.
+**CueDeck** (`v0.2.0`, licensed under `MIT OR Apache-2.0`) is a cross-platform desktop DJ workstation pairing a zero-allocation Rust audio engine with an Electron and Dawn WebGPU interface for Windows, macOS, and Linux. It combines real-time 4-stem isolation, Cross-Deck Auto-Carve DSP, bar-by-bar Acoustic DNA analysis, a built-in multi-provider tool-calling DJ agent, a 14-tool Model Context Protocol (MCP) server, and an AI Set Architect timeline.
 
 ---
 
@@ -48,24 +48,24 @@ Loopback JSON-RPC 2.0 MCP server at `http://127.0.0.1:49200/mcp` and stdio bridg
 
 ---
 
-## Verified Capabilities (`v0.1.0`)
+## Verified Capabilities (`v0.2.0`)
 
 | Subsystem | Implementation in Shipped Codebase | Key Parameters and Bounds |
 |---|---|---|
 | **Hard Real-Time Audio Core** | Rust `RtEngineCore` over `cpal` / WASAPI Exclusive and Shared / CoreAudio / PipeWire-ALSA / `NullClock`, elevated with Windows MMCSS `Pro Audio` | `0` heap allocations and `0` deallocations verified across `100,000` callbacks (`cargo test --test rt_zero_alloc`), `2.67 ms` nominal buffer at `128 frames / 48 kHz` |
-| **Real-Time 4-Stem Isolator** | `RtStemIsolator` (`crates/opendj-dsp/src/stems_rt.rs`) with `LR4 200 Hz` crossover, `1.5 ms` vs `35 ms` transient mask, and `250 Hz` to `4.5 kHz` center vocal bandpass | `S_bass + S_drums + S_vocals + S_other = AP2(200 Hz, [L, R])` within `1e-5`; bit-exact `0.0 dB` bypass when all 4 stem gains equal `1.0` |
+| **Real-Time 4-Stem Isolator & Discrete Cache** | `RtStemIsolator` (`crates/opendj-dsp/src/stems_rt.rs`) with `LR4 200 Hz` crossover, `1.5 ms` vs `35 ms` transient mask, and optional discrete `Demucs` `.wav` stem loading | `S_bass + S_drums + S_vocals + S_other = AP2(200 Hz, [L, R])` within `1e-5`; bit-exact `0.0 dB` bypass when all 4 stem gains equal `1.0` |
+| **Cross-Deck Auto-Carve & Acoustic DNA** | `CrossDeckAutoCarver` (`crates/opendj-dsp/src/clash_carve.rs`) and `BarAcousticPoint` bar profiler (`crates/opendj-waveform/src/lib.rs`) | `1850 Hz` Mid peaking pocket (up to `-4.5 dB` default) and `< 145 Hz` sub-bass ducking (up to `-4.0 dB` default) with `10 ms` attack / `150 ms` release; `0.0 dB` solo bypass |
 | **LR4 Isolator EQ** | `Lr4IsolatorEq` (`crates/opendj-dsp/src/eq_lr4.rs`) using double-precision Direct Form II Transposed Butterworth biquads + 2nd-order all-pass alignment | `24 dB/octave` slopes, default crossovers at `250 Hz` and `2500 Hz`, `+6.0 dB` boost to full kill (`-inf` at `<= -90 dB`), unity sum within `+-0.005 dB` |
-| **Time-Stretch and Scrub** | C++17 FFI wrapper over MIT-licensed `Signalsmith Stretch` (`crates/opendj-dsp/cpp/stretch_bridge.cpp`) paired with 4-point cubic Hermite interpolation | Key-lock tempo scaling, semitone pitch shift with optional formant preservation, `[-8.0x, +8.0x]` vinyl scrub, `180 ms` platter inertia, `-1.0x` Censor reverse |
+| **Time-Stretch and Scrub** | C++17 FFI wrapper over MIT-licensed `Signalsmith Stretch` (`crates/opendj-dsp/cpp/stretch_bridge.cpp`) paired with 4-point cubic Hermite interpolation | Key-lock tempo scaling, `-12` to `+12` semitone shift with formant preservation, `[-8.0x, +8.0x]` vinyl scrub, `180 ms` platter inertia, `-1.0x` Censor reverse |
 | **3/16 Dotted Dub Echo** | `DubEchoDelay` (`crates/opendj-dsp/src/dub_echo.rs`) pre-allocated stereo ping-pong delay (`192,000` frames max capacity, `2.0 s` at `96 kHz`) | Delay locked to `0.75 * 60 / BPM` seconds, feedback conditioned with `260 Hz` HPF, `4.2 kHz` LPF, and `tanh` soft saturation at `0.58` feedback |
 | **Broadcast Metering and Limiter** | `RealtimeLoudnessMeter` + `MasterVisualAnalyzer` + `TruePeakLimiter` on a `64-bit f64` summing bus | `ITU-R BS.1770-4` loudness (`-14.0 LUFS` auto-gain target, `+9.0 dB` max boost), `2048-point` Hann radix-2 FFT, `4x` windowed-sinc True-Peak limiter (`-1.0 dBTP` default ceiling, `3.0 ms` lookahead) |
-| **Beatgrid, Phrases, and Recorder** | `opendj-waveform` (`symphonia` + `rubato` decode off Thread 1) and `RecorderHandle` | Sub-harmonic-immune 4/4 comb BPM estimator (`75 BPM` to `175 BPM`), 5-label phrase detection, `16-bit PCM` stereo WAV recording |
-| **Beat-Quantized AI and MCP** | `TransactionManager` + `HumanOverrideBitmask` + `McpJsonRpcRouter` (`http://127.0.0.1:49200/mcp`) + `scripts/mcp-bridge.mjs` | Up to `8` concurrent staged/armed transactions, `0-sample` intra-buffer scheduling, `5 ms` yield crossfade on human touch, `Shift + Esc` panic override |
+| **AI Set Architect, Tool-Calling Co-Pilot & 14-Tool MCP** | `electron/aiAgent.ts` (up to `6` tool turns, `safeStorage` keychain), `mcpInstaller.ts` (1-click `.bak` client setup), `McpJsonRpcRouter` (14 tools), and `Arrange` `.wav`/`.cue` export | Supports Acoustic Solver (0-key offline), Claude, OpenAI, Gemini, OpenRouter, and Ollama; `10-lane` piecewise choreography (`64` compiled segments); `Shift + Esc` panic override |
 
 ---
 
 ## Build From Source
 
-CueDeck (`v0.1.0`) distributes Windows (`CueDeck-Setup-0.1.0-x64.exe` NSIS installer and `CueDeck-0.1.0-win-x64.zip` portable archive), macOS (DMG and ZIP), and Linux (AppImage and DEB) packages via [GitHub Releases](https://github.com/Pratham-Solanki911/cuedeck/releases/latest), and builds natively from source across all three platforms.
+CueDeck (`v0.2.0`) distributes Windows (`CueDeck-Setup-0.2.0-x64.exe` NSIS installer and `CueDeck-0.2.0-win-x64.zip` portable archive), macOS (`.dmg` and `.zip`), and Linux (`.AppImage` and `.deb`) packages via [GitHub Releases](https://github.com/Pratham-Solanki911/cuedeck/releases/latest), and builds natively from source across all three platforms.
 
 ### Prerequisites
 

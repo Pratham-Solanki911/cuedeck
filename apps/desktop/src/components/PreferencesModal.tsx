@@ -1,7 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { BoothEngineState, BoothStore, PreferencesTabId } from '../engine/boothStore';
 import { engineBridge } from '../bridge/engineClient';
-import { PersistedPreferences } from '../bridge/types';
+import {
+  AiProviderId,
+  ExternalMcpClientStatus,
+  PersistedPreferences,
+  StemCacheInfo,
+} from '../bridge/types';
 import { CloseGlyph } from './Icons';
 import { StudioSelect } from './StudioSelect';
 
@@ -87,6 +92,19 @@ function buildClientConfigSnippets(
   };
 }
 
+const AUDIT_STATUS_MAP: Record<string, { label: string; cls: string }> = {
+  OK: { label: 'OK', cls: 'is-play-active' },
+  STAGE_ONLY: { label: 'STAGED', cls: 'is-play-active' },
+  REJECTED_ON_AIR: { label: 'ON-AIR LOCK', cls: 'is-clip-active' },
+  DENIED_CAPABILITY: { label: 'DENIED', cls: 'is-clip-active' },
+  CLAMPED_GAIN: { label: 'CLAMPED', cls: 'is-cue-active' },
+};
+
+function formatAuditTime(raw: string): string {
+  const m = /\b(\d{2}:\d{2}:\d{2})\b/.exec(raw);
+  return m ? m[1] : raw.slice(0, 8);
+}
+
 const TABS: Array<{ id: PreferencesTabId; label: string }> = [
   { id: 'audio', label: 'Audio & Routing' },
   { id: 'controllers', label: 'Controllers & Shortcuts' },
@@ -106,6 +124,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
     autoGainTargetLufs: -14.0,
     watchedFolders: [],
     recordingsDir: '',
+    aiProvider: 'acoustic_solver',
     aiEndpointUrl: 'http://127.0.0.1:11434/v1',
     aiModelName: 'qwen2.5:7b',
     aiApiKey: '',
@@ -113,6 +132,12 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   const [selectedClient, setSelectedClient] = useState<McpClientProfileId>('Claude Desktop');
   const [copiedClient, setCopiedClient] = useState<McpClientProfileId | null>(null);
   const [mcpBridgePath, setMcpBridgePath] = useState<string>('scripts/mcp-bridge.mjs');
+  const [apiKeyDraft, setApiKeyDraft] = useState<string>('');
+  const [keyStatusMsg, setKeyStatusMsg] = useState<string | null>(null);
+  const [mcpClients, setMcpClients] = useState<ExternalMcpClientStatus[]>([]);
+  const [mcpInstallNotice, setMcpInstallNotice] = useState<string | null>(null);
+  const [stemRuntime, setStemRuntime] = useState<StemCacheInfo | null>(null);
+  const [stemNotice, setStemNotice] = useState<string | null>(null);
   const clientSnippets = buildClientConfigSnippets(mcpBridgePath);
 
   const [midiSupported, setMidiSupported] = useState<boolean>(
@@ -137,7 +162,13 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
         setMcpBridgePath(st.mcpBridgePath);
       }
     });
-  }, [state.preferencesOpen, store]);
+    if (state.preferencesTab === 'ai') {
+      void engineBridge.listMcpClients().then(setMcpClients);
+    }
+    if (state.preferencesTab === 'library') {
+      void engineBridge.inspectStemRuntime().then(setStemRuntime);
+    }
+  }, [state.preferencesOpen, state.preferencesTab, store]);
 
   const scanMidiDevices = async () => {
     if (typeof navigator === 'undefined' || typeof navigator.requestMIDIAccess !== 'function') {
@@ -531,34 +562,201 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                   </span>
                 </label>
 
-                <span className="rotary-label">Optional Local Ollama / OpenAI-Compatible Endpoint</span>
+                <span className="rotary-label">In-App AI Brain Provider &amp; Encrypted Keychain</span>
                 <div className="prefs-row">
-                  <span className="prefs-field-label">Base URL</span>
-                  <input
-                    type="text"
-                    data-focus-trap="true"
-                    className="studio-input"
-                    value={prefs.aiEndpointUrl}
-                    onChange={(e) => updatePref('aiEndpointUrl', e.target.value)}
-                    placeholder="http://127.0.0.1:11434/v1"
+                  <span className="prefs-field-label">AI Provider</span>
+                  <StudioSelect<AiProviderId>
+                    ariaLabel="In-App AI Brain Provider"
+                    value={prefs.aiProvider ?? 'acoustic_solver'}
+                    options={[
+                      { value: 'acoustic_solver', label: 'Built-in Acoustic Solver (No Key)' },
+                      { value: 'anthropic', label: 'Anthropic Claude' },
+                      { value: 'openai', label: 'OpenAI / ChatGPT' },
+                      { value: 'gemini', label: 'Google Gemini' },
+                      { value: 'openrouter', label: 'OpenRouter' },
+                      { value: 'ollama', label: 'Local Ollama / LM Studio' },
+                    ]}
+                    onChange={(prov) => {
+                      const modelDefaults: Record<AiProviderId, string> = {
+                        acoustic_solver: 'cuedeck-acoustic-v2',
+                        anthropic: 'claude-sonnet-4-20250514',
+                        openai: 'gpt-4.1-mini',
+                        gemini: 'gemini-2.5-flash',
+                        openrouter: 'anthropic/claude-sonnet-4',
+                        ollama: 'qwen2.5:7b',
+                      };
+                      updatePref('aiProvider', prov);
+                      updatePref('aiModelName', modelDefaults[prov]);
+                    }}
                   />
                 </div>
-                <div className="prefs-row">
-                  <span className="prefs-field-label">Model</span>
-                  <input
-                    type="text"
-                    data-focus-trap="true"
-                    className="studio-input"
-                    value={prefs.aiModelName}
-                    onChange={(e) => updatePref('aiModelName', e.target.value)}
-                    placeholder="qwen2.5:7b"
-                  />
+                {(prefs.aiProvider ?? 'acoustic_solver') === 'acoustic_solver' ? (
+                  <div className="empty-state-box">
+                    <span>Active locally via Rust Bar-by-Bar Acoustic &amp; Harmonic Solver</span>
+                    <span className="rotary-val">
+                      Zero API key or external model required — analyzes vocal clashes, Camelot distance &amp; Stem choreography offline.
+                    </span>
+                  </div>
+                ) : (
+                  <div className="prefs-row">
+                    <label htmlFor="pref-ai-model" className="prefs-field-label">
+                      Model Name
+                    </label>
+                    <input
+                      id="pref-ai-model"
+                      aria-label="AI Brain Model Name"
+                      type="text"
+                      data-focus-trap="true"
+                      className="studio-input"
+                      value={prefs.aiModelName}
+                      onChange={(e) => updatePref('aiModelName', e.target.value)}
+                      placeholder="claude-sonnet-4-20250514"
+                    />
+                  </div>
+                )}
+                {(prefs.aiProvider === 'ollama' || prefs.aiProvider === 'openrouter') && (
+                  <div className="prefs-row">
+                    <label htmlFor="pref-ai-url" className="prefs-field-label">
+                      Endpoint URL
+                    </label>
+                    <input
+                      id="pref-ai-url"
+                      aria-label="AI Provider Endpoint URL"
+                      type="text"
+                      data-focus-trap="true"
+                      className="studio-input"
+                      value={prefs.aiEndpointUrl}
+                      onChange={(e) => updatePref('aiEndpointUrl', e.target.value)}
+                      placeholder="http://127.0.0.1:11434/v1"
+                    />
+                  </div>
+                )}
+                {prefs.aiProvider && prefs.aiProvider !== 'acoustic_solver' && prefs.aiProvider !== 'ollama' && (
+                  <div className="prefs-row">
+                    <label htmlFor="pref-ai-key" className="prefs-field-label">
+                      API Key (Encrypted via OS Keychain / DPAPI){prefs.aiKeyStored ? ` · Stored (${prefs.aiKeyMasked ?? '••••'})` : ''}
+                    </label>
+                    <div className="knob-row-compact">
+                      <input
+                        id="pref-ai-key"
+                        aria-label="AI Provider API Key"
+                        type="password"
+                        data-focus-trap="true"
+                        className="studio-input"
+                        value={apiKeyDraft}
+                        onChange={(e) => setApiKeyDraft(e.target.value)}
+                        placeholder={prefs.aiKeyStored ? '•••••••• (stored safely)' : 'Paste API key...'}
+                      />
+                      <button
+                        type="button"
+                        className="hw-btn is-play-active"
+                        onClick={async () => {
+                          const res = await engineBridge.saveAiApiKey(
+                            prefs.aiProvider ?? 'anthropic',
+                            apiKeyDraft,
+                          );
+                          if (res.ok) {
+                            setApiKeyDraft('');
+                            setPrefs((p) => ({ ...p, aiKeyStored: true, aiKeyMasked: res.masked }));
+                            setKeyStatusMsg(`Encrypted & saved to OS Keychain (${res.masked}).`);
+                          } else {
+                            setKeyStatusMsg(res.error ?? 'Failed to save key.');
+                          }
+                        }}
+                      >
+                        Save Key
+                      </button>
+                      <button
+                        type="button"
+                        className="hw-btn"
+                        onClick={async () => {
+                          await engineBridge.clearAiApiKey(prefs.aiProvider ?? 'anthropic');
+                          setPrefs((p) => ({ ...p, aiKeyStored: false, aiKeyMasked: undefined }));
+                          setKeyStatusMsg('Cleared stored API key.');
+                        }}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                )}
+                <div className="popover-btn-row">
+                  <button
+                    type="button"
+                    className="hw-btn is-ghost-active"
+                    onClick={async () => {
+                      const res = await engineBridge.testAiConnection(
+                        prefs.aiProvider ?? 'acoustic_solver',
+                        prefs.aiEndpointUrl,
+                        prefs.aiModelName,
+                      );
+                      setKeyStatusMsg(res.message);
+                    }}
+                  >
+                    Test AI Connection
+                  </button>
                 </div>
+                {keyStatusMsg && (
+                  <span className="rotary-val telemetry-num">{keyStatusMsg}</span>
+                )}
               </section>
 
               <section className="well-block">
                 <div className="knob-row-compact">
-                  <span className="rotary-label">1-Click MCP Client Config</span>
+                  <span className="rotary-label">1-Click Auto-Connect Installed AI Clients</span>
+                  <button
+                    type="button"
+                    className="hw-btn"
+                    onClick={() => void engineBridge.listMcpClients().then(setMcpClients)}
+                  >
+                    Refresh
+                  </button>
+                </div>
+
+                <div className="mcp-clients-list">
+                  {mcpClients.map((c) => (
+                    <div key={c.id} className="mcp-client-row">
+                      <div className="mcp-client-meta">
+                        <span className="rotary-label">{c.name}</span>
+                        <span
+                          className={`hw-pill telemetry-num ${
+                            c.connected ? 'is-play-active' : c.detected ? 'is-cue-active' : ''
+                          }`}
+                        >
+                          {c.connected ? 'Connected ✓' : c.detected ? 'Detected' : 'Not Found'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className={`hw-btn ${
+                          c.connected
+                            ? 'is-play-active'
+                            : c.detected
+                              ? 'is-ghost-active'
+                              : 'mcp-btn-secondary'
+                        }`}
+                        onClick={async () => {
+                          const res = await engineBridge.installMcpClient(c.id);
+                          setMcpInstallNotice(res.message);
+                          const updated = await engineBridge.listMcpClients();
+                          setMcpClients(updated);
+                        }}
+                      >
+                        {c.connected
+                          ? 'Reinstall MCP'
+                          : c.detected
+                            ? 'Install MCP'
+                            : 'Write Config'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                {mcpInstallNotice && (
+                  <span className="rotary-val telemetry-num">{mcpInstallNotice}</span>
+                )}
+
+                <div className="knob-row-compact">
+                  <span className="rotary-label">Manual MCP Client Config</span>
                   <button
                     type="button"
                     className={`hw-btn ${copiedClient === selectedClient ? 'is-play-active' : ''}`}
@@ -601,10 +799,10 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                   <div className="audit-table-wrap">
                     <table className="crate-table audit-log-table">
                       <colgroup>
-                        <col style={{ width: '18%' }} />
-                        <col style={{ width: '40%' }} />
-                        <col style={{ width: '28%' }} />
-                        <col style={{ width: '14%' }} />
+                        <col style={{ width: '74px' }} />
+                        <col />
+                        <col style={{ width: '90px' }} />
+                        <col style={{ width: '48px' }} />
                       </colgroup>
                       <thead>
                         <tr>
@@ -616,31 +814,21 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                       </thead>
                       <tbody>
                         {state.mcpAuditLog.map((entry) => {
-                          const compactStatus =
-                            entry.status === 'REJECTED_ON_AIR'
-                              ? 'ON-AIR LOCK'
-                              : entry.status === 'DENIED_CAPABILITY'
-                                ? 'DENIED'
-                                : entry.status === 'CLAMPED_GAIN'
-                                  ? 'CLAMPED'
-                                  : entry.status === 'STAGE_ONLY'
-                                    ? 'STAGED'
-                                    : entry.status;
-                          const pillClass =
-                            entry.status === 'OK' || entry.status === 'STAGE_ONLY'
-                              ? 'is-play-active'
-                              : entry.status === 'REJECTED_ON_AIR' || entry.status === 'DENIED_CAPABILITY'
-                                ? 'is-clip-active'
-                                : 'is-cue-active';
+                          const mapped = AUDIT_STATUS_MAP[entry.status] ?? {
+                            label: entry.status,
+                            cls: 'is-cue-active',
+                          };
                           return (
                             <tr key={entry.id}>
-                              <td className="telemetry-num">{entry.timestampIso}</td>
-                              <td className="telemetry-num" title={entry.paramsSummary}>
+                              <td className="telemetry-num audit-time-cell" title={entry.timestampIso}>
+                                {formatAuditTime(entry.timestampIso)}
+                              </td>
+                              <td className="telemetry-num audit-tool-cell" title={entry.paramsSummary || entry.tool}>
                                 {entry.tool}
                               </td>
                               <td title={entry.status}>
-                                <span className={`audit-status-chip telemetry-num ${pillClass}`}>
-                                  {compactStatus}
+                                <span className={`audit-status-chip telemetry-num ${mapped.cls}`}>
+                                  {mapped.label}
                                 </span>
                               </td>
                               <td className="num-col telemetry-num">{entry.durationMs.toFixed(1)}</td>
@@ -664,8 +852,9 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                     ? prefs.watchedFolders
                     : ['Demo & User Library Folders']
                   ).map((dir) => (
-                    <div key={dir} className="hw-pill telemetry-num" title={dir}>
-                      {dir}
+                    <div key={dir} className="folder-row-pill telemetry-num" title={dir}>
+                      <span className="folder-tag">DIR</span>
+                      <span className="folder-path-text">{dir}</span>
                     </div>
                   ))}
                 </div>
@@ -698,8 +887,12 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
               <section className="well-block">
                 <span className="rotary-label">Live Recording Output</span>
                 <div className="prefs-row">
-                  <span className="prefs-field-label">Recordings Folder</span>
+                  <label htmlFor="pref-recordings-dir" className="prefs-field-label">
+                    Recordings Folder
+                  </label>
                   <input
+                    id="pref-recordings-dir"
+                    aria-label="Recordings Folder"
                     type="text"
                     data-focus-trap="true"
                     className="studio-input telemetry-num"
@@ -720,6 +913,46 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                   <dt>Supported Formats</dt>
                   <dd className="telemetry-num">.wav, .mp3, .flac, .ogg, .m4a</dd>
                 </dl>
+
+                <div className="prefs-section-divider">
+                  <span className="rotary-label">Local Neural Stems (Demucs / Discrete Cache)</span>
+                  <span className="rotary-val">
+                    {stemRuntime?.activeEngineLabel ??
+                      'Active Engine: Real-Time Zero-Latency DSP Isolator (Discrete Demucs Cache Optional)'}
+                  </span>
+                  <div className="popover-btn-row">
+                    <button
+                      type="button"
+                      className="hw-btn"
+                      onClick={async () => {
+                        const targetId = state.decks.A.track?.id ?? 'track1';
+                        const res = await engineBridge.importDiscreteStems(targetId);
+                        setStemNotice(res.message);
+                      }}
+                    >
+                      + Import 4 Discrete Stems
+                    </button>
+                    {stemRuntime?.demucsAvailable ? (
+                      <button
+                        type="button"
+                        className="hw-btn is-ghost-active"
+                        onClick={async () => {
+                          const targetId = state.decks.A.track?.id ?? 'track1';
+                          setStemNotice('Running Demucs separation...');
+                          const res = await engineBridge.runDemucsStems(targetId);
+                          setStemNotice(res.message);
+                        }}
+                      >
+                        Separate Deck A (Demucs)
+                      </button>
+                    ) : (
+                      <span className="stem-status-pill telemetry-num">
+                        Demucs: Not Found (DSP Isolator Active)
+                      </span>
+                    )}
+                  </div>
+                  {stemNotice && <span className="rotary-val telemetry-num">{stemNotice}</span>}
+                </div>
               </section>
             </div>
           )}

@@ -1,6 +1,6 @@
 # CueDeck Systems and DSP Architecture
 
-This document details the four-thread real-time architecture, lock-free telemetry layout, WebGPU waveform pipeline, and exact signal-processing equations implemented across `crates/opendj-dsp`, `crates/opendj-waveform`, `crates/opendj-engine`, `crates/opendj-napi`, and `apps/desktop`.
+This document details the four-thread real-time architecture, lock-free telemetry layout, WebGPU waveform pipeline, bar-by-bar Acoustic DNA extraction, Cross-Deck Auto-Carve DSP, 10-lane piecewise choreography, and exact signal-processing equations implemented across `crates/opendj-dsp`, `crates/opendj-waveform`, `crates/opendj-engine`, `crates/opendj-napi`, and `apps/desktop`.
 
 ---
 
@@ -128,4 +128,28 @@ Implemented in `crates/opendj-waveform/src/lib.rs`:
 
 - **ITU-R BS.1770-4 (`crates/opendj-dsp/src/lufs.rs`):** Two-stage K-weighting (`1681.97 Hz` `+4.0 dB` high shelf followed by `38.14 Hz` RLB high-pass) over `400 ms` gated blocks (`-70 LKFS` absolute gate, `-10 LU` relative gate). Offline auto-gain normalizes to `-14.0 LUFS` with a `+9.0 dB` maximum boost cap.
 - **4x True-Peak Limiter (`crates/opendj-dsp/src/limiter.rs`):** Sums all active decks in `64-bit f64`, measures inter-sample peaks with a 3-phase `0.25 / 0.50 / 0.75` 8-tap Hann-Blackman windowed-sinc FIR interpolator, and applies lookahead gain reduction (`3.0 ms` lookahead, `-1.0 dBTP` default ceiling, `100 ms` exponential release) inside a pre-allocated `512`-frame ring.
-- **Master Visual Analyzer (`crates/opendj-engine/src/analyzer.rs`):** Packs `L` into real and `R` into imaginary inputs of a single `2048-point` Hann-windowed radix-2 Cooley-Tukey FFT, separates `X_L` and `X_R` power spectra using conjugate symmetry (`X_L = 0.5*(Z[k] + conj(Z[N-k]))`), maps bins to `64` log-spaced bands (`20 Hz..20 kHz`), computes sliding Pearson stereo correlation `[-1.0, +1.0]`, and extracts `128` `[L, R]` pairs for the Lissajous scope.
+- **Master Visual Analyzer (`crates/opendj-engine/src/analyzer.rs`):** Packs `L` into real and `R` into imaginary inputs of a single `2048-point` Hann-windowed radix-2 Cooley-Tukey FFT, separates `X_L` and `X_R` power spectra using conjugate symmetry (`X_L = 0.5*(Z[k] + conj(Z[N-k]))`), maps bins to `64` log-spaced bands (`20 Hz` to `20 kHz`), computes sliding Pearson stereo correlation `[-1.0, +1.0]`, and extracts `128` `[L, R]` pairs for the Lissajous scope.
+
+### 4.7 Bar-by-Bar Acoustic DNA (`BarAcousticPoint`)
+
+Implemented in `analyze_acoustic_bars` inside `crates/opendj-waveform/src/lib.rs`:
+
+1. Segments the stereo buffer along beatgrid bar boundaries (`4 * 60 * sample_rate / BPM` frames per bar after the first downbeat anchor) while keeping biquad filter states warm from sample `0`.
+2. Extracts four normalized acoustic features per bar (`BarAcousticPoint`):
+   - `rms_db`: Full-band stereo RMS loudness clamped to `[-90.0, 0.0] dB`.
+   - `sub_bass_energy`: `< 180 Hz` energy extracted via cascaded 2nd-order Butterworth low-pass filters on the Mid signal (`0.5 * (L + R)`).
+   - `vocal_presence`: `280 Hz to 4.2 kHz` Mid-band RMS weighted by center-channel dominance (`mid_rms / (mid_rms + 1.4 * side_rms)`) and sustained-vs-transient envelope ratio (`2.0 ms` vs `45.0 ms` time constants) so sustained center vocals score high while isolated percussive hits score low.
+   - `percussive_energy`: Full-band transient onset ratio (`1.5 ms` vs `35.0 ms` envelope followers).
+3. Computes `optimal_mix_in_bar` (early groove entry minimizing `vocal_presence` while preserving beat pulse) and `optimal_mix_out_bar` (late phrase anchor where vocals clear or breakdown/outro energy drops).
+
+### 4.8 Cross-Deck Dynamic Auto-Carver (`CrossDeckAutoCarver`)
+
+Implemented in `crates/opendj-dsp/src/clash_carve.rs` for zero-allocation execution inside `RtEngineCore`:
+
+- **Solo Bypass Guarantee:** When disabled or when fewer than `2` decks carry active audio (`> 1e-4`), `CrossDeckAutoCarver::process_block` passes buffers untouched (`0.0 dB` within `1e-4`).
+- **Dual-Band Collision Detection:** Tracks per-deck `300 Hz to 3.8 kHz` Mid vocal and `< 150 Hz` sub-bass envelopes (`10 ms` attack, `150 ms` release) and selects the dominant deck per band with `1.08x` hysteresis plus a `1.06x` Master-deck priority bonus.
+- **Dynamic Mid & Sub-Bass Carving:** Applies an RBJ peaking pocket at `1850 Hz` (`Q = 0.85`, default `-4.5 dB` max depth, clamped `[-9.0, 0.0] dB`) on the Mid channel (`0.5 * (L + R)`) and a `< 145 Hz` RBJ low-shelf (default `-4.0 dB` max depth, clamped `[-9.0, 0.0] dB`) on competing non-dominant decks, updating biquad coefficients smoothly every `16` frames.
+
+### 4.9 10-Lane Piecewise `AutomationBlock` Choreography
+
+`crates/opendj-dsp/src/automation.rs` (`MAX_COMPILED_SEGMENTS = 64`) compiles multi-lane `ScheduledTransaction` curves into fixed-size `Copy` `AutomationBlock` payloads across `10` per-deck choreography lanes (`fader`, `eq_low_db`, `eq_mid_db`, `eq_high_db`, `filter`, `stem_drums`, `stem_bass`, `stem_vocals`, `stem_other`, `dub_echo_send`) plus `crossfader`, evaluating intra-buffer sample offsets with `0-sample` jitter on Thread 1.

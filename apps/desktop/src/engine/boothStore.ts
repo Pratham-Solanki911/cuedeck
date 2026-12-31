@@ -1,4 +1,6 @@
 import {
+  AutoCarveState,
+  ChoreographyLane,
   CrossfaderCurve,
   DeckId,
   DeckQuantizeMode,
@@ -230,6 +232,7 @@ export interface BoothEngineState {
   selectedCrateTrackId: string | null;
   ghostTransition: GhostTransitionState;
   manualOverrideActive: boolean;
+  autoCarve: AutoCarveState;
   mcpCapabilities: McpCapabilityConfig;
   mcpAuditLog: McpAuditEntry[];
   decks: Record<DeckId, DeckState>;
@@ -495,6 +498,13 @@ export function createInitialBoothState(initialTracks: TrackMetadata[] = []): Bo
       humanOverrideMask: 0,
     },
     manualOverrideActive: false,
+    autoCarve: {
+      enabled: false,
+      vocalDuckDb: 3.5,
+      bassDuckDb: 4.0,
+      activeVocalDuckDb: 0,
+      activeBassDuckDb: 0,
+    },
     mcpCapabilities: {
       read_library_and_analysis: true,
       read_live_telemetry: true,
@@ -556,6 +566,7 @@ export class BoothStore {
   };
   private activeNativeGhostTxId: string | null = null;
   private lastGhostActionMs = 0;
+  private lastAutoCarveCmdMs = 0;
   private idleTelemetryCounter = 0;
 
   constructor(initialTracks: TrackMetadata[] = []) {
@@ -2281,6 +2292,91 @@ export class BoothStore {
     this.commit({ ...this.state, audioDriverMode: mode });
   }
 
+  public setAutoCarve(
+    enabled: boolean,
+    vocalDuckDb = this.state.autoCarve.vocalDuckDb,
+    bassDuckDb = this.state.autoCarve.bassDuckDb,
+  ): void {
+    const vMag = Math.max(0, Math.min(9, Math.abs(Number(vocalDuckDb))));
+    const bMag = Math.max(0, Math.min(9, Math.abs(Number(bassDuckDb))));
+    this.lastAutoCarveCmdMs = performance.now();
+    this.commit({
+      ...this.state,
+      autoCarve: {
+        ...this.state.autoCarve,
+        enabled,
+        vocalDuckDb: vMag,
+        bassDuckDb: bMag,
+        activeVocalDuckDb: enabled ? Math.abs(this.state.autoCarve.activeVocalDuckDb) : 0,
+        activeBassDuckDb: enabled ? Math.abs(this.state.autoCarve.activeBassDuckDb) : 0,
+      },
+    });
+    engineBridge.dispatchRtCommand({
+      type: 'set_auto_carve',
+      enabled,
+      vocal_duck_db: -vMag,
+      bass_duck_db: -bMag,
+    });
+  }
+
+  public seekDeckToBar(deckId: DeckId, bar: number, shiftOverride = false): boolean {
+    const deck = this.state.decks[deckId];
+    if (!deck.track) return false;
+    const samplesPerBar = (deck.track.sampleRate * 60 * 4) / Math.max(60, deck.track.bpm || 126);
+    const targetSample = Math.max(0, Math.round((Math.max(1, bar) - 1) * samplesPerBar));
+    return this.seekOverviewNeedleDrop(deckId, targetSample, shiftOverride);
+  }
+
+  public stageCustomChoreography(opts: {
+    sourceDeck?: DeckId;
+    targetDeck?: DeckId;
+    durationBeats?: number;
+    headline?: string;
+    points?: GhostCurvePoint[];
+    choreographyLanes?: ChoreographyLane[];
+    vocalClashScore?: number;
+    autoCarveRecommended?: boolean;
+  }): void {
+    const src = opts.sourceDeck ?? 'A';
+    const tgt = opts.targetDeck ?? 'B';
+    const durationBeats = opts.durationBeats ?? 64;
+    const headline =
+      opts.headline ?? `${Math.round(durationBeats / 4)}-bar AI Stem Choreography (${src} -> ${tgt})`;
+    const deckSrc = this.state.decks[src];
+    this.lastGhostActionMs = performance.now();
+    const nextGhost: GhostTransitionState = {
+      ...this.state.ghostTransition,
+      sourceDeck: src,
+      targetDeck: tgt,
+      durationBeats,
+      headline,
+      status: 'STAGED',
+      startSampleDeckA: deckSrc.playheadSample,
+      progress: 0,
+      points:
+        opts.points && opts.points.length >= 2
+          ? opts.points
+          : this.state.ghostTransition.points,
+      choreographyLanes: opts.choreographyLanes,
+      vocalClashScore: opts.vocalClashScore,
+      autoCarveRecommended: opts.autoCarveRecommended,
+      humanOverrideMask: 0,
+    };
+    this.commit({
+      ...this.state,
+      manualOverrideActive: false,
+      ghostTransition: nextGhost,
+    });
+    engineBridge.dispatchRtCommand({ type: 'clear_manual_override' });
+    void engineBridge.stageTransaction({
+      sourceDeck: src,
+      targetDeck: tgt,
+      durationBeats,
+      headline,
+      points: nextGhost.points,
+    });
+  }
+
   /**
    * Beat-Quantized AI Ghost-Fader Lifecycle: Stage -> Arm (Enter) -> Abort (Esc) -> Panic (Shift+Esc)
    */
@@ -2614,6 +2710,17 @@ export class BoothStore {
           ? pkt.vectorscopePairs
           : this.state.vectorscopePairs,
         xrunCount: pkt.xruns,
+        autoCarve: pkt.autoCarve
+          ? {
+              ...this.state.autoCarve,
+              enabled:
+                performance.now() - this.lastAutoCarveCmdMs < 120
+                  ? this.state.autoCarve.enabled
+                  : pkt.autoCarve.enabled,
+              activeVocalDuckDb: Math.abs(pkt.autoCarve.activeVocalDuckDb),
+              activeBassDuckDb: Math.abs(pkt.autoCarve.activeBassDuckDb),
+            }
+          : this.state.autoCarve,
         recordingActive:
           typeof pkt.isRecording === 'boolean' ? pkt.isRecording : this.state.recordingActive,
         recordingElapsedSec:

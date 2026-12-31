@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use opendj_dsp::automation::{DeckIndex, ParamLane, TxStatus};
+use opendj_dsp::clash_carve::AutoCarveStatus;
 use opendj_dsp::crossfader::{CrossfaderCurve, CrossfaderSide, CrossfaderState};
 use serde::{Deserialize, Serialize};
 
@@ -318,6 +319,13 @@ pub enum RtCommand {
         deck: DeckIndex,
         send: f32,
     },
+    SetAutoCarve {
+        enabled: bool,
+        #[serde(default = "default_vocal_duck_db", alias = "vocalDuckDb")]
+        vocal_duck_db: f32,
+        #[serde(default = "default_bass_duck_db", alias = "bassDuckDb")]
+        bass_duck_db: f32,
+    },
     SetCrossfaderPosition {
         position: f32,
         #[serde(default)]
@@ -369,6 +377,12 @@ const fn default_one() -> f32 {
 }
 const fn default_ceiling_dbtp() -> f32 {
     -1.0
+}
+const fn default_vocal_duck_db() -> f32 {
+    -4.5
+}
+const fn default_bass_duck_db() -> f32 {
+    -4.0
 }
 
 /// Discrete event emitted wait-free from Thread 1 -> Thread 3/4.
@@ -526,6 +540,7 @@ pub struct TelemetryFrame {
     pub manual_override_active: bool,
     pub human_override_mask: u64,
     pub active_rt_transactions: u8,
+    pub auto_carve: AutoCarveStatus,
     pub decks: [DeckTelemetry; 4],
 }
 
@@ -555,6 +570,7 @@ impl TelemetryFrame {
             manual_override_active: false,
             human_override_mask: 0,
             active_rt_transactions: 0,
+            auto_carve: AutoCarveStatus::default(),
             decks: [
                 DeckTelemetry::empty(DeckIndex::DeckA),
                 DeckTelemetry::empty(DeckIndex::DeckB),

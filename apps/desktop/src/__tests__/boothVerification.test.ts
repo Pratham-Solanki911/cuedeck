@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import React from 'react';
 import { flushSync } from 'react-dom';
@@ -34,8 +35,10 @@ import {
   svgYToCurveNorm,
 } from '../components/TimelineView';
 import { BoothKeyboardController } from '../input/keyboardController';
+import { architectFullSetMix } from '../engine/acousticSolver';
 import { GhostOverrideTracker } from '../../electron/ghostOverrideTracker';
-import { McpJsonRpcRouter } from '../../electron/mcpServer';
+import { installMcpClientConfig, listExternalMcpClients } from '../../electron/mcpInstaller';
+import { MCP_TOOLS_LIST, McpJsonRpcRouter } from '../../electron/mcpServer';
 import { renderArrangeTransitionWav } from '../../electron/mixdownWav';
 import { WavFallbackEngine } from '../../electron/wavFallbackEngine';
 
@@ -1285,5 +1288,246 @@ describe('CueDeck Desktop Booth Physics, Safety Interlocks & Bridge Suite', () =
       });
       document.body.removeChild(host);
     }
+  });
+
+  it('(u) v0.2.0 Expanded 14-Tool MCP AI DJ Suite: acoustic DNA, transition analysis, custom choreography, Auto-Carve, Set Architect, bar seek & key-shift', async () => {
+    expect(MCP_TOOLS_LIST.length).toBe(14);
+    let carveEnabled = false;
+    let keyShifted = 0;
+
+    const router = new McpJsonRpcRouter({
+      getLiveState: () => ({ masterBpm: 126.0 }),
+      listLibraryTracks: () => STANDALONE_FIXTURE_TRACKS,
+      getDeckTrack: (dk) => STANDALONE_FIXTURE_TRACKS[dk === 'B' ? 1 : 0],
+      getCapabilities: () => ({
+        read_library_and_analysis: true,
+        read_live_telemetry: true,
+        stage_ghost_curves_and_crates: true,
+        control_live_transport_and_mixer: false,
+      }),
+      isDeckOnAirLocked: (dk) => dk === 'A',
+      loadTrackToDeck: async () => ({ ok: true }),
+      setAutoCarve: (enabled) => {
+        carveEnabled = enabled;
+        return { ok: true };
+      },
+      setDeckKeyShift: (_dk, st) => {
+        keyShifted = st;
+        return { ok: true };
+      },
+      setMixerParams: (p) => ({ ok: true, applied: p }),
+      stageGhostTransition: async () => ({ txId: 'tx_1', status: 'staged', anchorBar: 17 }),
+      approveStagedTransition: async () => ({ ok: true }),
+      abortTransition: async () => ({ ok: true }),
+    });
+
+    const listResp = await router.handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    const toolNames = ((listResp?.result as { tools: Array<{ name: string }> }).tools).map((t) => t.name);
+    for (const expected of [
+      'get_track_acoustic_dna',
+      'analyze_transition_compatibility',
+      'stage_custom_ghost_choreography',
+      'set_ai_auto_carve',
+      'architect_full_set_mix',
+      'seek_deck_to_bar',
+      'set_deck_key_shift',
+    ]) {
+      expect(toolNames).toContain(expected);
+    }
+
+    const dnaResp = await router.handleRpc({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'get_track_acoustic_dna', arguments: { deck: 'A' } },
+    });
+    const dnaParsed = JSON.parse(
+      (dnaResp?.result as { content: Array<{ text: string }> }).content[0].text,
+    ) as { acousticBars: unknown[]; optimalMixInBar: number };
+    expect(dnaParsed.acousticBars.length).toBeGreaterThanOrEqual(8);
+    expect(dnaParsed.optimalMixInBar).toBeGreaterThanOrEqual(1);
+
+    const compatResp = await router.handleRpc({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'analyze_transition_compatibility', arguments: { fromDeck: 'A', toDeck: 'B', overlapBars: 16 } },
+    });
+    const compatParsed = JSON.parse(
+      (compatResp?.result as { content: Array<{ text: string }> }).content[0].text,
+    ) as { recommendedOutBar: number; choreographyLanes: unknown[] };
+    expect(compatParsed.recommendedOutBar).toBeGreaterThanOrEqual(1);
+    expect(compatParsed.choreographyLanes.length).toBeGreaterThanOrEqual(4);
+
+    await router.handleRpc({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'set_ai_auto_carve', arguments: { enabled: true, vocalDuckDb: 4, bassDuckDb: 4.5 } },
+    });
+    expect(carveEnabled).toBe(true);
+
+    // On-Air Lock blocks seeking Deck A
+    const seekBlocked = await router.handleRpc({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'seek_deck_to_bar', arguments: { deck: 'A', bar: 17 } },
+    });
+    expect((seekBlocked?.result as { isError?: boolean }).isError).toBe(true);
+
+    // Seeking non-on-air Deck B succeeds
+    const seekOk = await router.handleRpc({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: { name: 'seek_deck_to_bar', arguments: { deck: 'B', bar: 1 } },
+    });
+    expect((seekOk?.result as { isError?: boolean }).isError).toBe(false);
+
+    // Key-shift clamps safely to [-12, +12]
+    await router.handleRpc({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: { name: 'set_deck_key_shift', arguments: { deck: 'B', semitones: 25 } },
+    });
+    expect(keyShifted).toBe(12);
+  });
+
+  it('(v) v0.2.0 1-Click MCP Auto-Installer preserves existing JSON/TOML entries & writes .bak backups', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cuedeck-mcp-install-'));
+    try {
+      const claudeCfg = path.join(tmpDir, 'claude_desktop_config.json');
+      const codexCfg = path.join(tmpDir, 'config.toml');
+      const origClaude = JSON.stringify({ mcpServers: { filesystem: { command: 'npx', args: ['fs'] } } }, null, 2);
+      const origCodex = '[mcp_servers.existing]\ncommand = "echo"\n';
+      fs.writeFileSync(claudeCfg, origClaude, 'utf8');
+      fs.writeFileSync(codexCfg, origCodex, 'utf8');
+
+      const overrides = { 'claude-desktop': claudeCfg, 'codex-cli': codexCfg };
+      const bridgePath = 'C:\\CueDeck\\resources\\scripts\\mcp-bridge.mjs';
+
+      const res1 = installMcpClientConfig('claude-desktop', bridgePath, overrides);
+      expect(res1.ok).toBe(true);
+      expect(fs.existsSync(`${claudeCfg}.bak`)).toBe(true);
+      expect(fs.readFileSync(`${claudeCfg}.bak`, 'utf8')).toBe(origClaude);
+
+      const mergedClaude = JSON.parse(fs.readFileSync(claudeCfg, 'utf8')) as {
+        mcpServers: Record<string, unknown>;
+      };
+      expect(mergedClaude.mcpServers.filesystem).toBeDefined();
+      expect(mergedClaude.mcpServers.cuedeck).toBeDefined();
+
+      const res2 = installMcpClientConfig('codex-cli', bridgePath, overrides);
+      expect(res2.ok).toBe(true);
+      expect(fs.existsSync(`${codexCfg}.bak`)).toBe(true);
+      const mergedCodex = fs.readFileSync(codexCfg, 'utf8');
+      expect(mergedCodex).toContain('[mcp_servers.existing]');
+      expect(mergedCodex).toContain('[mcp_servers.cuedeck]');
+
+      const statuses = listExternalMcpClients(overrides);
+      expect(statuses.find((s) => s.id === 'claude-desktop')?.connected).toBe(true);
+      expect(statuses.find((s) => s.id === 'codex-cli')?.connected).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('(w) v0.2.0 Multi-Track AI Set Architect solves harmonic sequence & transition curves', () => {
+    const plan = architectFullSetMix(STANDALONE_FIXTURE_TRACKS, {}, 16);
+    expect(plan.orderedTrackIds.length).toBe(STANDALONE_FIXTURE_TRACKS.length);
+    expect(plan.transitions.length).toBe(STANDALONE_FIXTURE_TRACKS.length - 1);
+    expect(plan.averageHarmonicScore).toBeGreaterThanOrEqual(70);
+    for (const tr of plan.transitions) {
+      expect(tr.points.length).toBeGreaterThanOrEqual(3);
+      expect(tr.choreographyLanes.length).toBeGreaterThanOrEqual(4);
+      expect(tr.recommendedOutBar).toBeGreaterThanOrEqual(1);
+    }
+  });
+
+  it('(x) v0.2.0 UAT & Visual Polish: negative Auto-Carve DSP dB sign, Recordings Folder aria-label, Drawer Ghost clearance & Audit fixes', () => {
+    const dispatched: Array<Record<string, unknown>> = [];
+    const prevBridge = window.opendjBridge;
+    window.opendjBridge = {
+      getEngineStatus: () => Promise.reject(new Error('unused')),
+      listTracks: () => Promise.resolve(STANDALONE_FIXTURE_TRACKS),
+      loadTrackMipmaps: () => Promise.reject(new Error('unused')),
+      getTelemetrySnapshot: () => new Float64Array(64),
+      onTelemetrySync: () => () => {},
+      dispatchCommand: (cmd) => {
+        dispatched.push(cmd);
+        return Promise.resolve();
+      },
+    };
+    try {
+      const store = new BoothStore(STANDALONE_FIXTURE_TRACKS);
+      store.setAutoCarve(true, 3.5, 4.0);
+      const carveCmd = dispatched.find((c) => c.type === 'set_auto_carve');
+      expect(carveCmd).toBeDefined();
+      expect(carveCmd?.vocal_duck_db).toBe(-3.5);
+      expect(carveCmd?.bass_duck_db).toBe(-4.0);
+      expect('vocalDuckDb' in (carveCmd ?? {})).toBe(false);
+      expect('bassDuckDb' in (carveCmd ?? {})).toBe(false);
+      expect(store.getState().autoCarve.vocalDuckDb).toBe(3.5);
+      expect(store.getState().autoCarve.bassDuckDb).toBe(4.0);
+
+      const mainSrc = fs.readFileSync(
+        path.resolve(__dirname, '../../electron/main.ts'),
+        'utf8',
+      );
+      const autoCarveBlocks = mainSrc.match(/type:\s*'set_auto_carve'[\s\S]{0,160}\}/g) ?? [];
+      expect(autoCarveBlocks.length).toBeGreaterThanOrEqual(2);
+      for (const blk of autoCarveBlocks) {
+        expect(blk).toContain('vocal_duck_db');
+        expect(blk).toContain('bass_duck_db');
+        expect(blk).not.toContain('vocalDuckDb:');
+        expect(blk).not.toContain('bassDuckDb:');
+      }
+
+      // Simulate negative telemetry ducking from Rust -> stored as positive magnitude
+      store.ingestNativeTelemetry({
+        nativeAddonLoaded: true,
+        backendMode: 'wasapi_shared',
+        sampleClock: 48000,
+        sampleRateHz: 48000,
+        bufferFrames: 128,
+        callbacksExecuted: 200,
+        xruns: 0,
+        p50Us: 10,
+        p99Us: 50,
+        maxUs: 80,
+        masterBpm: 126,
+        masterDeck: 'A',
+        masterPeakDbfs: -10,
+        masterRmsDbfs: -14,
+        masterMomentaryLufs: -14,
+        masterShortTermLufs: -14,
+        masterTruePeakDbtp: -1,
+        crossfaderPosition: 0,
+        manualOverrideActive: false,
+        uiOverrideMask: 0,
+        ghostStatus: 'NONE',
+        ghostTxId: null,
+        ghostProgress: 0,
+        onAirRejectedDecks: [],
+        autoCarve: { enabled: true, activeVocalDuckDb: -3.2, activeBassDuckDb: -2.8 },
+        decks: {} as never,
+      });
+      expect(store.getState().autoCarve.activeVocalDuckDb).toBe(3.2);
+      expect(store.getState().autoCarve.activeBassDuckDb).toBe(2.8);
+    } finally {
+      window.opendjBridge = prevBridge;
+    }
+
+    const prefsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../components/PreferencesModal.tsx'),
+      'utf8',
+    );
+    expect(prefsSrc).toContain('aria-label="Recordings Folder"');
+
+    const appCss = fs.readFileSync(path.resolve(__dirname, '../styles/app.css'), 'utf8');
+    expect(appCss).toContain('.ghost-seam-bar.is-drawer-open');
+    expect(appCss).toContain('.arrange-set-queue-scroll');
   });
 });

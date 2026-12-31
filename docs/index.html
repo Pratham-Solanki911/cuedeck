@@ -6,7 +6,7 @@
     <title>CueDeck Documentation: Real-Time Rust DJ Engine and MCP Studio</title>
     <meta
       name="description"
-      content="Official documentation for CueDeck v0.1.0: zero-allocation Rust audio engine, 4-stem isolation, BS.1770-4 metering, and beat-quantized MCP control."
+      content="Official documentation for CueDeck v0.2.0: zero-allocation Rust audio engine, 4-stem isolation, Cross-Deck Auto-Carve, tool-calling AI Co-Pilot, and 14-tool MCP studio."
     />
     <link rel="stylesheet" href="./styles.css" />
     <script defer src="./app.js"></script>
@@ -47,7 +47,7 @@
           </svg>
           <div>
             <div class="brand-title">CueDeck</div>
-            <div class="brand-version">v0.1.0 Documentation</div>
+            <div class="brand-version">v0.2.0 Documentation</div>
           </div>
         </a>
 
@@ -77,8 +77,9 @@
         <article class="doc-article is-wide">
           <h1>CueDeck Documentation</h1>
           <p class="lead">
-            Real-time Rust audio mixing, 4-stem isolation, broadcast loudness metering, and a
-            beat-quantized Model Context Protocol (MCP) server for Windows, macOS, and Linux.
+            Real-time Rust audio mixing, 4-stem isolation, Cross-Deck Auto-Carve DSP, a built-in
+            multi-provider tool-calling DJ Co-Pilot, and a 14-tool Model Context Protocol (MCP)
+            server for Windows, macOS, and Linux.
           </p>
 
           <div class="hero-banner">
@@ -124,9 +125,10 @@
           <p>
             Download the native installer for your operating system from
             <a href="https://github.com/Pratham-Solanki911/cuedeck/releases/latest">GitHub Releases</a>
-            (Windows <code>CueDeck-Setup-0.1.0-x64.exe</code> NSIS installer or
-            <code>CueDeck-0.1.0-win-x64.zip</code> portable archive, macOS DMG or ZIP, Linux
-            AppImage or DEB), or build directly from source below.
+            (Windows <code>CueDeck-Setup-0.2.0-x64.exe</code> NSIS installer or
+            <code>CueDeck-0.2.0-win-x64.zip</code> portable archive, macOS <code>.dmg</code> or
+            <code>.zip</code>, Linux <code>.AppImage</code> or <code>.deb</code>), or build directly
+            from source below.
           </p>
 
           <div class="table-wrap" tabindex="0" role="region" aria-label="Operating System Audio Backends">
@@ -192,8 +194,9 @@
             <a class="route-card" href="./ai-mcp.html">
               <h3 class="route-card-title">AI Workflow Users</h3>
               <p class="route-card-desc">
-                Connect Claude Desktop, Claude Code, OpenAI Codex CLI, Cursor, or local Ollama to
-                stage beat-quantized Ghost transitions with Human Override and On-Air Lock safety.
+                Run the built-in multi-provider DJ Co-Pilot (Acoustic Solver, Claude, OpenAI,
+                Gemini, OpenRouter, or Ollama) or 1-click install the 14-tool MCP server into
+                Claude Desktop, Cursor, Claude Code, and Codex CLI.
               </p>
               <span class="route-card-meta">Open AI and MCP Reference</span>
             </a>
@@ -201,8 +204,9 @@
             <a class="route-card" href="./architecture-dsp.html">
               <h3 class="route-card-title">Systems and DSP Engineers</h3>
               <p class="route-card-desc">
-                Inspect the 4-thread wait-free ring topology, 64-slot telemetry memory map, WGSL
-                mipmap shaders, LR4 phase alignment, 4-stem matrix, and 4x True-Peak limiter math.
+                Inspect the 4-thread wait-free ring topology, 64-slot telemetry memory map, WebGPU
+                mipmap shaders, bar-by-bar Acoustic DNA, Cross-Deck Auto-Carve, and 10-lane
+                choreography math.
               </p>
               <span class="route-card-meta">Open Architecture and DSP</span>
             </a>

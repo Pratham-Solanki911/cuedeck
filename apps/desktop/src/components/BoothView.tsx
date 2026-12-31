@@ -683,13 +683,28 @@ const BoothViewInner: React.FC<BoothViewProps> = ({
           />
         )}
 
-        {/* Seam-Docked Ghost Mix Review Bar (Centered on Waveform Seam, Hidden Behind Modals) */}
+        {/* Seam-Docked Ghost Mix Review Bar (Centered on Waveform Seam, Reflows Clear of Open Drawer) */}
         {showGhostSeam && (
-          <div className="ghost-seam-bar" role="status" aria-live="polite">
+          <div
+            className={`ghost-seam-bar ${state.masterDrawerOpen ? 'is-drawer-open' : ''}`}
+            role="status"
+            aria-live="polite"
+          >
             <span className="ghost-toast-badge telemetry-num">
               {ghostStatus === 'ARMED'
                 ? `Ghost Armed · ${Math.round(state.ghostTransition.progress * 100)}%`
-                : `Ghost Staged · ${ghostBars}-Bar Bass Swap`}
+                : `Ghost Staged · ${ghostBars}-Bar AI Stem Mix`}
+            </span>
+            <span
+              className={`ghost-clash-pill telemetry-num ${
+                state.autoCarve.enabled || state.ghostTransition.autoCarveRecommended
+                  ? 'is-carve-armed'
+                  : 'is-clash-free'
+              }`}
+            >
+              {state.autoCarve.enabled
+                ? `Vocal Clash Guard: Auto-Carve -${state.autoCarve.vocalDuckDb.toFixed(1)} dB`
+                : 'Clash-Free Phrase ✓'}
             </span>
             <span className="ghost-legend-chip telemetry-num">
               <svg width="16" height="8" viewBox="0 0 16 8" aria-hidden="true">
@@ -703,6 +718,19 @@ const BoothViewInner: React.FC<BoothViewProps> = ({
                 />
               </svg>
               <span>VOL</span>
+            </span>
+            <span className="ghost-legend-chip telemetry-num">
+              <svg width="16" height="8" viewBox="0 0 16 8" aria-hidden="true">
+                <line
+                  x1="0"
+                  y1="4"
+                  x2="16"
+                  y2="4"
+                  stroke="var(--stem-vocals)"
+                  strokeWidth="2"
+                />
+              </svg>
+              <span>STEMS</span>
             </span>
             <span className="ghost-legend-chip telemetry-num">
               <svg width="16" height="8" viewBox="0 0 16 8" aria-hidden="true">

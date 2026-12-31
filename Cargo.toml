@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["CueDeck Contributors"]
@@ -51,9 +51,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
 ] }
 
-opendj-dsp = { version = "0.1.0", path = "crates/opendj-dsp" }
-opendj-waveform = { version = "0.1.0", path = "crates/opendj-waveform" }
-opendj-engine = { version = "0.1.0", path = "crates/opendj-engine" }
+opendj-dsp = { version = "0.2.0", path = "crates/opendj-dsp" }
+opendj-waveform = { version = "0.2.0", path = "crates/opendj-waveform" }
+opendj-engine = { version = "0.2.0", path = "crates/opendj-engine" }
 
 [profile.release]
 opt-level = 3

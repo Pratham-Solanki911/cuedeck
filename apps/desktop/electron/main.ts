@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, session } from 'electron';
+import { execFile, spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -9,12 +10,30 @@ if (process.platform === 'win32') {
 import { buildPhrases, WavFallbackEngine } from './wavFallbackEngine';
 import { GhostOverrideTracker, parseRustDeckId } from './ghostOverrideTracker';
 import { FallbackSessionWavRecorder, renderArrangeTransitionWav } from './mixdownWav';
-import { startMcpHttpServer } from './mcpServer';
+import { McpJsonRpcRouter, McpRuntimeContext, startMcpHttpServer } from './mcpServer';
 import {
+  clearEncryptedApiKey,
+  getApiKeyStatus,
+  runMultiTurnAiAgent,
+  saveEncryptedApiKey,
+  testAiProviderConnection,
+} from './aiAgent';
+import { installMcpClientConfig, listExternalMcpClients } from './mcpInstaller';
+import {
+  analyzeTransitionCompatibility,
+  architectFullSetMix,
+} from '../src/engine/acousticSolver';
+import {
+  AcousticBarFeature,
+  AiAgentRunRequest,
+  AiAgentRunResponse,
+  AiProviderId,
   ArrangeExportRequest,
+  ChoreographyLane,
   DeckId,
   DeckLoadResult,
   EngineHealthSnapshot,
+  ExternalMcpClientStatus,
   GhostStageRequest,
   GhostStageResponse,
   LiveDeckTelemetry,
@@ -25,8 +44,11 @@ import {
   NativeBackendMode,
   PersistedPreferences,
   RecordingResult,
+  SetArchitectPlan,
+  StemCacheInfo,
   TrackMetadata,
   TrackMipmapPyramid,
+  TransitionAnalysisResult,
   TransportState,
 } from '../src/bridge/types';
 import {
@@ -112,17 +134,54 @@ interface JsLoadedTrack {
   firstBeatSample: number;
   beatgridConfidence: number;
   phrases?: Array<{ label: string; startSample: number; endSample: number }>;
+  acousticBars?: AcousticBarFeature[];
+  optimalMixInBar?: number;
+  optimalMixOutBar?: number;
+}
+
+interface JsCustomKeyframe {
+  beatOffset: number;
+  value: number;
+  curve?: string;
+}
+
+interface JsCustomLaneEnvelope {
+  deck: string;
+  target: string;
+  keyframes: JsCustomKeyframe[];
 }
 
 interface NativeOpenDjEngine {
   listAudioDevices(): JsAudioDeviceInfo[];
   loadTrack(deckId: string, filePath: string, shiftOverride?: boolean): Promise<JsLoadedTrack>;
+  loadTrackDiscreteStems?: (
+    deckId: string,
+    drumsPath: string,
+    bassPath: string,
+    vocalsPath: string,
+    otherPath: string,
+    shiftOverride?: boolean,
+  ) => Promise<JsLoadedTrack>;
   dispatchCommand(cmd: Record<string, unknown> | string): void;
   stageTransaction(tx: Record<string, unknown> | string): Record<string, unknown>;
   approveTransaction(txId: string): void;
   abortTransaction(txId: string): void;
   setRequireExplicitApprove(requireApprove: boolean): void;
   setAudioBackendMode?: (mode: string) => string;
+  analyzeDeckTransition?: (
+    fromDeck: string,
+    toDeck: string,
+    overlapBars: number,
+    camelotFrom?: string,
+    camelotTo?: string,
+  ) => Record<string, unknown>;
+  stageCustomChoreography?: (
+    anchorDeck: string,
+    anchorBar: number,
+    durationBars: number,
+    summary: string,
+    lanes: JsCustomLaneEnvelope[],
+  ) => string;
   pollVisualAnalysis?: () => {
     phaseCorrelation: number;
     spectrumDb: Float32Array;
@@ -462,6 +521,7 @@ function detectInitialDriverMode(): PersistedPreferences['audioDriverMode'] {
 
 const nativeTrackMetaCache = new Map<string, TrackMetadata>();
 const nativeMipmapCache = new Map<string, TrackMipmapPyramid>();
+const loadedDeckTracks: Partial<Record<DeckId, TrackMetadata>> = {};
 
 const ghostOverrideTracker = new GhostOverrideTracker();
 let activeGhostRefDeck: DeckId = 'A';
@@ -838,6 +898,12 @@ function pollNativeTelemetry(): {
   const recordedSeconds = Number(
     nativeEngine.recordedSeconds ?? snapRec.recorded_seconds ?? 0,
   );
+  const snapCarve = (snapObj.auto_carve ?? {}) as Record<string, unknown>;
+  const autoCarve = {
+    enabled: Boolean(snapCarve.enabled ?? false),
+    activeVocalDuckDb: Number(snapCarve.active_vocal_duck_db ?? 0),
+    activeBassDuckDb: Number(snapCarve.active_bass_duck_db ?? 0),
+  };
 
   flat64[GLOBAL_MASTER_BPM] = masterBpm;
   flat64[GLOBAL_LUFS_INTEGRATED] = effectiveLufs;
@@ -884,6 +950,7 @@ function pollNativeTelemetry(): {
     vectorscopePairs,
     isRecording,
     recordedSeconds,
+    autoCarve,
     crossfaderPosition,
     manualOverrideActive,
     uiOverrideMask,
@@ -951,10 +1018,24 @@ function stopTelemetryPump(): void {
 function normalizeIncomingCommand(
   raw: Record<string, unknown>,
 ): Record<string, unknown> {
-  if (raw.payload && typeof raw.payload === 'object' && !('deck' in raw)) {
-    return { type: raw.type, ...(raw.payload as Record<string, unknown>) };
+  const cmd: Record<string, unknown> =
+    raw.payload && typeof raw.payload === 'object' && !('deck' in raw)
+      ? { type: raw.type, ...(raw.payload as Record<string, unknown>) }
+      : { ...raw };
+
+  if (cmd.type === 'set_auto_carve') {
+    const vRaw = cmd.vocalDuckDb ?? cmd.vocal_duck_db ?? 3.5;
+    const bRaw = cmd.bassDuckDb ?? cmd.bass_duck_db ?? 4.0;
+    const vCut = -Math.min(9, Math.abs(Number(vRaw) || 0));
+    const bCut = -Math.min(9, Math.abs(Number(bRaw) || 0));
+    return {
+      type: 'set_auto_carve',
+      enabled: Boolean(cmd.enabled),
+      vocal_duck_db: vCut,
+      bass_duck_db: bCut,
+    };
   }
-  return raw;
+  return cmd;
 }
 
 function registerIpcHandlers(): void {
@@ -1061,7 +1142,15 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('opendj:get-preferences', (): PersistedPreferences => {
-    return persistedPreferences;
+    const prov: AiProviderId = persistedPreferences.aiProvider ?? 'acoustic_solver';
+    const keyStatus = getApiKeyStatus(prov);
+    return {
+      ...persistedPreferences,
+      aiProvider: prov,
+      aiApiKey: '',
+      aiKeyStored: keyStatus.keyStored,
+      aiKeyMasked: keyStatus.masked,
+    };
   });
 
   ipcMain.handle(
@@ -1223,10 +1312,16 @@ function registerIpcHandlers(): void {
         gridOffsetMs: Number(((loaded.firstBeatSample / sr) * 1000).toFixed(2)),
         phrases: nativePhrases,
         microWaveform: extractMicroWaveformFromNative(loaded.mipmaps, 40),
+        acousticBars: Array.isArray(loaded.acousticBars) ? loaded.acousticBars : undefined,
+        optimalMixInBar:
+          typeof loaded.optimalMixInBar === 'number' ? loaded.optimalMixInBar : undefined,
+        optimalMixOutBar:
+          typeof loaded.optimalMixOutBar === 'number' ? loaded.optimalMixOutBar : undefined,
       };
       const pyramid = buildNativePyramid(trackId, loaded);
       nativeTrackMetaCache.set(trackId, enrichedTrack);
       nativeMipmapCache.set(trackId, pyramid);
+      loadedDeckTracks[deckId] = enrichedTrack;
       return {
         deckId,
         track: enrichedTrack,
@@ -1236,6 +1331,7 @@ function registerIpcHandlers(): void {
     }
 
     const pyramid = ensureIpcClonablePyramid(fallbackEngine.loadTrackMipmaps(trackId), 'ipc-wav');
+    loadedDeckTracks[deckId] = baseTrack;
     return {
       deckId,
       track: baseTrack,
@@ -1462,7 +1558,129 @@ function registerIpcHandlers(): void {
     }
   };
 
-  mcpServerHandle = startMcpHttpServer({
+  function resolveDeckTrack(deckId: DeckId): TrackMetadata | null {
+    if (loadedDeckTracks[deckId]) return loadedDeckTracks[deckId]!;
+    const list = listMergedTracks();
+    const idx = DECK_INDEX[deckId];
+    return list[idx] ?? list[0] ?? null;
+  }
+
+  function normalizeNativeLanes(
+    rawLanes: unknown,
+    durationBeats: number,
+  ): ChoreographyLane[] {
+    if (!Array.isArray(rawLanes)) return [];
+    const span = Math.max(1, durationBeats);
+    return rawLanes.map((item) => {
+      const l = (item ?? {}) as Record<string, unknown>;
+      const deck = fromRustDeck(l.deck) ?? 'A';
+      const parameter = String(l.target ?? l.parameter ?? 'fader') as ChoreographyLane['parameter'];
+      const rawKfs = Array.isArray(l.keyframes) ? (l.keyframes as Array<Record<string, unknown>>) : [];
+      const keyframes = rawKfs.map((k) => {
+        const beatOffset =
+          typeof k.beatOffset === 'number'
+            ? k.beatOffset
+            : typeof k.offsetBeats === 'number'
+              ? k.offsetBeats
+              : Number(k.t ?? 0) * span;
+        return {
+          t: Math.max(0, Math.min(1, Number((beatOffset / span).toFixed(4)))),
+          value: Number(k.value ?? 0),
+        };
+      });
+      return { deck, parameter, keyframes };
+    });
+  }
+
+  function toNativeLaneEnvelopes(
+    lanes: ChoreographyLane[],
+    durationBars: number,
+  ): JsCustomLaneEnvelope[] {
+    const totalBeats = Math.max(4, durationBars * 4);
+    return lanes.map((lane) => {
+      const rawLane = lane as unknown as Record<string, unknown>;
+      const target = String(rawLane.target ?? rawLane.param ?? lane.parameter ?? 'fader');
+      const keyframes: JsCustomKeyframe[] = (lane.keyframes ?? []).map((kf) => {
+        const rawKf = kf as unknown as Record<string, unknown>;
+        const beatOffset =
+          typeof rawKf.beatOffset === 'number'
+            ? rawKf.beatOffset
+            : typeof rawKf.offsetBeats === 'number'
+              ? rawKf.offsetBeats
+              : Number(((kf.t ?? 0) * totalBeats).toFixed(3));
+        return {
+          beatOffset,
+          value: Number(kf.value ?? 0),
+          curve: typeof rawKf.curve === 'string' ? rawKf.curve : 's_curve',
+        };
+      });
+      return {
+        deck: toRustDeck(lane.deck),
+        target,
+        keyframes,
+      };
+    });
+  }
+
+  function analyzeTransitionInternal(
+    fromDeck: DeckId,
+    toDeck: DeckId,
+    overlapBars = 16,
+  ): TransitionAnalysisResult | null {
+    const tA = resolveDeckTrack(fromDeck);
+    const tB = resolveDeckTrack(toDeck);
+    if (!tA || !tB) return null;
+    const pA = nativeMipmapCache.get(tA.id);
+    const pB = nativeMipmapCache.get(tB.id);
+    const fallback = analyzeTransitionCompatibility(tA, tB, pA, pB, overlapBars, fromDeck, toDeck);
+
+    if (nativeEngine && typeof nativeEngine.analyzeDeckTransition === 'function') {
+      try {
+        const nat = nativeEngine.analyzeDeckTransition(
+          toRustDeck(fromDeck),
+          toRustDeck(toDeck),
+          overlapBars,
+          tA.camelotKey,
+          tB.camelotKey,
+        );
+        const vocalClashScore = Number(nat.vocalClashScore ?? fallback.vocalClashScore);
+        const recommendAutoCarve = Boolean(nat.recommendAutoCarve ?? fallback.recommendAutoCarve);
+        const resolvedVocalClashScore =
+          typeof nat.resolvedVocalClashScore === 'number'
+            ? nat.resolvedVocalClashScore
+            : recommendAutoCarve
+              ? Number((vocalClashScore * 0.22).toFixed(2))
+              : vocalClashScore;
+        const normalizedLanes = normalizeNativeLanes(nat.choreographyLanes, overlapBars * 4);
+        return {
+          ...fallback,
+          overlapBars,
+          recommendedOutBar: Number(nat.recommendedOutBar ?? fallback.recommendedOutBar),
+          recommendedInBar: Number(nat.recommendedInBar ?? fallback.recommendedInBar),
+          recommendedKeyShiftSemitones: Number(
+            nat.recommendedKeyShiftSemitones ?? fallback.recommendedKeyShiftSemitones,
+          ),
+          vocalClashScore,
+          resolvedVocalClashScore,
+          vocalClashBars: Array.isArray(nat.vocalClashBars)
+            ? (nat.vocalClashBars as number[])
+            : fallback.vocalClashBars,
+          bassClashScore: Number(nat.bassClashScore ?? fallback.bassClashScore),
+          tempoDeltaBpm: Number(nat.tempoDeltaBpm ?? fallback.tempoDeltaBpm),
+          recommendAutoCarve,
+          rationale:
+            typeof nat.rationale === 'string' && nat.rationale ? nat.rationale : fallback.rationale,
+          choreographyLanes:
+            normalizedLanes.length > 0 ? normalizedLanes : fallback.choreographyLanes,
+        };
+      } catch {
+        // Fallback to mipmap acoustic solver
+      }
+    }
+    return fallback;
+  }
+
+  const mcpRuntimeCtx: McpRuntimeContext = {
     getLiveState: () => {
       if (nativeEngine) {
         const polled = pollNativeTelemetry();
@@ -1473,6 +1691,7 @@ function registerIpcHandlers(): void {
       return latestRendererSnapshot;
     },
     listLibraryTracks: () => listMergedTracks(),
+    getDeckTrack: (deckId) => resolveDeckTrack(deckId),
     getCapabilities: () => currentMcpCapabilities,
     isDeckOnAirLocked: (deckId) => {
       if (nativeEngine) {
@@ -1494,6 +1713,96 @@ function registerIpcHandlers(): void {
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
+    },
+    seekDeckToBar: async (deckId, bar) => {
+      const trk = resolveDeckTrack(deckId);
+      if (!trk) return { ok: false, error: `No track loaded on Deck ${deckId}` };
+      const samplesPerBar = (trk.sampleRate * 60 * 4) / Math.max(60, trk.bpm || 126);
+      const sample = Math.max(0, Math.round((Math.max(1, bar) - 1) * samplesPerBar));
+      if (nativeEngine) {
+        nativeEngine.dispatchCommand({
+          type: 'seek_sample',
+          deck: toRustDeck(deckId),
+          sample,
+          shift_override: false,
+        });
+        broadcastTelemetryNow();
+      }
+      sendUiCmd({ action: 'seek_deck_to_bar', deck: deckId, bar });
+      return { ok: true };
+    },
+    setDeckKeyShift: (deckId, semitones) => {
+      const st = Math.max(-12, Math.min(12, Math.round(semitones)));
+      if (nativeEngine) {
+        nativeEngine.dispatchCommand({
+          type: 'set_semitone_shift',
+          deck: toRustDeck(deckId),
+          semitones: st,
+        });
+        broadcastTelemetryNow();
+      }
+      sendUiCmd({ action: 'set_deck_key_shift', deck: deckId, semitones: st });
+      return { ok: true };
+    },
+    setAutoCarve: (enabled, vocalDuckDb, bassDuckDb) => {
+      const vMag = Math.min(9, Math.abs(Number(vocalDuckDb ?? 3.5)));
+      const bMag = Math.min(9, Math.abs(Number(bassDuckDb ?? 4.0)));
+      if (nativeEngine) {
+        nativeEngine.dispatchCommand({
+          type: 'set_auto_carve',
+          enabled,
+          vocal_duck_db: -vMag,
+          bass_duck_db: -bMag,
+        });
+        broadcastTelemetryNow();
+      }
+      sendUiCmd({ action: 'set_auto_carve', enabled, vocalDuckDb: vMag, bassDuckDb: bMag });
+      return { ok: true };
+    },
+    analyzeTransition: (fromDeck, toDeck, overlapBars) =>
+      analyzeTransitionInternal(fromDeck, toDeck, overlapBars),
+    stageCustomChoreography: async (req) => {
+      let txId = '';
+      if (nativeEngine && typeof nativeEngine.stageCustomChoreography === 'function') {
+        try {
+          const nativeLanes = toNativeLaneEnvelopes(req.lanes, req.durationBars);
+          txId = nativeEngine.stageCustomChoreography(
+            toRustDeck(req.anchorDeck),
+            req.anchorBar,
+            req.durationBars,
+            req.headline,
+            nativeLanes,
+          );
+          ghostOverrideTracker.onStage(txId);
+          activeGhostRefDeck = req.anchorDeck;
+          activeGhostDurationBeats = req.durationBars * 4;
+          broadcastTelemetryNow();
+        } catch {
+          txId = '';
+        }
+      }
+      if (!txId) {
+        const res = stageTransactionInternal({
+          sourceDeck: req.anchorDeck,
+          targetDeck: req.anchorDeck === 'A' ? 'B' : 'A',
+          durationBeats: req.durationBars * 4,
+          headline: req.headline,
+          points: req.points ?? [],
+        });
+        txId = res.txId;
+      }
+      sendUiCmd({ action: 'stage_custom_choreography', req, txId });
+      return { txId, status: 'staged', anchorBar: req.anchorBar };
+    },
+    architectSet: (trackIds, overlapBars = 16) => {
+      const all = listMergedTracks();
+      const targetTracks =
+        trackIds && trackIds.length > 0 ? all.filter((t) => trackIds.includes(t.id)) : all;
+      const pyrMap: Record<string, TrackMipmapPyramid | undefined> = {};
+      for (const [k, v] of nativeMipmapCache.entries()) {
+        pyrMap[k] = v;
+      }
+      return architectFullSetMix(targetTracks.length > 0 ? targetTracks : all, pyrMap, overlapBars);
     },
     setMixerParams: (params) => {
       const deck = (params.deck as DeckId | undefined) ?? 'A';
@@ -1542,6 +1851,13 @@ function registerIpcHandlers(): void {
             from_hardware: false,
           });
         }
+        if (typeof params.dubEchoSend === 'number') {
+          nativeEngine.dispatchCommand({
+            type: 'set_dub_echo_send',
+            deck: rustDeck,
+            send: params.dubEchoSend,
+          });
+        }
         if (typeof params.crossfader === 'number') {
           nativeEngine.dispatchCommand({
             type: 'set_crossfader_position',
@@ -1574,6 +1890,160 @@ function registerIpcHandlers(): void {
         activeWindow.webContents.send('opendj:mcp-audit', entry);
       }
     },
+  };
+
+  const agentRouter = new McpJsonRpcRouter(mcpRuntimeCtx);
+  mcpServerHandle = startMcpHttpServer(mcpRuntimeCtx);
+
+  ipcMain.handle(
+    'opendj:run-ai-agent',
+    async (_event, req: AiAgentRunRequest): Promise<AiAgentRunResponse> => {
+      return runMultiTurnAiAgent(req, agentRouter, (step) => {
+        if (activeWindow && !activeWindow.isDestroyed() && !activeWindow.webContents.isDestroyed()) {
+          activeWindow.webContents.send('opendj:ai-step', step);
+        }
+      });
+    },
+  );
+
+  ipcMain.handle(
+    'opendj:analyze-transition',
+    (_event, fromDeck: DeckId, toDeck: DeckId, overlapBars = 16): TransitionAnalysisResult | null => {
+      return analyzeTransitionInternal(fromDeck, toDeck, overlapBars);
+    },
+  );
+
+  ipcMain.handle(
+    'opendj:architect-set',
+    (_event, trackIds?: string[], overlapBars = 16): SetArchitectPlan => {
+      return mcpRuntimeCtx.architectSet!(trackIds, overlapBars);
+    },
+  );
+
+  ipcMain.handle('opendj:save-ai-key', (_event, provider: AiProviderId, apiKey: string) => {
+    return saveEncryptedApiKey(provider, apiKey);
+  });
+
+  ipcMain.handle('opendj:clear-ai-key', (_event, provider: AiProviderId) => {
+    return clearEncryptedApiKey(provider);
+  });
+
+  ipcMain.handle(
+    'opendj:test-ai-connection',
+    (_event, provider: AiProviderId, endpointUrl: string, modelName: string) => {
+      return testAiProviderConnection(provider, endpointUrl, modelName);
+    },
+  );
+
+  ipcMain.handle('opendj:list-mcp-clients', (): ExternalMcpClientStatus[] => {
+    return listExternalMcpClients();
+  });
+
+  ipcMain.handle('opendj:install-mcp-client', (_event, clientId: ExternalMcpClientStatus['id']) => {
+    return installMcpClientConfig(clientId, resolveMcpBridgePath());
+  });
+
+  ipcMain.handle('opendj:export-cue-sheet', async (_event, plan: SetArchitectPlan): Promise<RecordingResult> => {
+    try {
+      const win = activeWindow ?? BrowserWindow.getFocusedWindow() ?? undefined;
+      const recDir = persistedPreferences.recordingsDir || getDefaultRecordingsDir();
+      fs.mkdirSync(recDir, { recursive: true });
+      const saveRes = await dialog.showSaveDialog(win as BrowserWindow, {
+        title: 'Export AI Set Tracklist (.cue)',
+        defaultPath: path.join(recDir, 'cuedeck-ai-set.cue'),
+        filters: [{ name: 'CUE Sheet', extensions: ['cue'] }],
+      });
+      if (saveRes.canceled || !saveRes.filePath) {
+        return { ok: false, error: 'CUE export cancelled' };
+      }
+      const allTracks = listMergedTracks();
+      const byId = new Map(allTracks.map((t) => [t.id, t]));
+      const lines = ['REM COMMENT "Generated by CueDeck AI Set Architect"', 'TITLE "CueDeck AI Set"', 'FILE "cuedeck-mix.wav" WAVE'];
+      let accSec = 0;
+      plan.orderedTrackIds.forEach((tid, idx) => {
+        const trk = byId.get(tid);
+        const mm = Math.floor(accSec / 60);
+        const ss = Math.floor(accSec % 60);
+        const ff = Math.floor((accSec % 1) * 75);
+        lines.push(`  TRACK ${String(idx + 1).padStart(2, '0')} AUDIO`);
+        lines.push(`    TITLE "${trk?.title ?? tid}"`);
+        lines.push(`    PERFORMER "${trk?.artist ?? 'CueDeck'}"`);
+        lines.push(`    INDEX 01 ${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}:${String(ff).padStart(2, '0')}`);
+        accSec += Math.max(30, trk?.durationSeconds ?? 180) - 24;
+      });
+      fs.writeFileSync(saveRes.filePath, `${lines.join('\n')}\n`, 'utf8');
+      return { ok: true, filePath: saveRes.filePath };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle('opendj:inspect-stem-runtime', async (): Promise<StemCacheInfo> => {
+    const cacheDir = path.join(app.getPath('userData'), 'stem-cache');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const cachedTrackIds = fs
+      .readdirSync(cacheDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name);
+
+    const demucsCheck = await new Promise<{ ok: boolean; version?: string }>((resolve) => {
+      execFile('demucs', ['--version'], { timeout: 1500 }, (err, stdout) => {
+        if (err) {
+          resolve({ ok: false });
+        } else {
+          resolve({ ok: true, version: stdout.trim() || 'installed' });
+        }
+      });
+    });
+
+    return {
+      activeEngineLabel: 'Real-Time Zero-Latency DSP Isolator (Discrete Demucs Cache Optional)',
+      demucsAvailable: demucsCheck.ok,
+      demucsVersion: demucsCheck.version,
+      cacheDir,
+      cachedTrackIds,
+    };
+  });
+
+  ipcMain.handle('opendj:import-discrete-stems', async (_event, trackId: string) => {
+    const win = activeWindow ?? BrowserWindow.getFocusedWindow() ?? undefined;
+    const res = await dialog.showOpenDialog(win as BrowserWindow, {
+      title: 'Select 4 Discrete Stem WAVs (drums, bass, vocals, other)',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'WAV Stems', extensions: ['wav'] }],
+    });
+    if (res.canceled || res.filePaths.length < 4) {
+      return { ok: false, message: 'Select 4 stem files containing drums, bass, vocals, and other in filenames.' };
+    }
+    const findStem = (kw: string) => res.filePaths.find((p) => path.basename(p).toLowerCase().includes(kw));
+    const drums = findStem('drum') ?? res.filePaths[0];
+    const bass = findStem('bass') ?? res.filePaths[1];
+    const vocals = findStem('vocal') ?? res.filePaths[2];
+    const other = findStem('other') ?? res.filePaths[3];
+    if (nativeEngine && typeof nativeEngine.loadTrackDiscreteStems === 'function') {
+      await nativeEngine.loadTrackDiscreteStems('deck_a', drums, bass, vocals, other, false);
+    }
+    return { ok: true, message: `Loaded discrete 4-stem WAV cache for ${trackId}.` };
+  });
+
+  ipcMain.handle('opendj:run-demucs-stems', async (_event, trackId: string) => {
+    const trk = fallbackEngine.getTrackById(trackId);
+    if (!trk) return { ok: false, message: 'Track not found.' };
+    const cacheDir = path.join(app.getPath('userData'), 'stem-cache', trackId);
+    fs.mkdirSync(cacheDir, { recursive: true });
+    return new Promise<{ ok: boolean; message: string }>((resolve) => {
+      const child = spawn('demucs', ['-o', cacheDir, trk.filePath], { stdio: 'ignore' });
+      child.on('error', () => {
+        resolve({ ok: false, message: 'demucs CLI not found on PATH; DSP isolator remains active.' });
+      });
+      child.on('exit', (code) => {
+        resolve(
+          code === 0
+            ? { ok: true, message: `Demucs stems cached for ${trk.title}.` }
+            : { ok: false, message: `Demucs exited with code ${code}.` },
+        );
+      });
+    });
   });
 }
 
@@ -1653,7 +2123,7 @@ function buildNativeApplicationMenu(): void {
             void dialog.showMessageBox(win as BrowserWindow, {
               type: 'info',
               title: 'About CueDeck',
-              message: 'CueDeck v0.1.0',
+              message: 'CueDeck v0.2.0',
               detail:
                 'Real-Time Rust Audio Mixing, 4-Stem Isolation & Beat-Quantized AI MCP Workstation\n\nLicense: MIT OR Apache-2.0\nhttps://github.com/Pratham-Solanki911/cuedeck',
               icon: iconImg && !iconImg.isEmpty() ? iconImg : undefined,

@@ -9,6 +9,7 @@ use opendj_dsp::automation::{
     DeckIndex, DiscreteTransportOp, HumanOverrideBitmask, ParamLane, TxStatus,
     MAX_STAGED_TRANSACTIONS,
 };
+use opendj_dsp::clash_carve::{AutoCarveStatus, CrossDeckAutoCarver};
 use opendj_dsp::crossfader::{CrossfaderState, CrossfaderSide};
 use opendj_dsp::declick::ms_to_frames;
 use opendj_dsp::limiter::MasterSummingBus;
@@ -38,7 +39,7 @@ pub struct SharedAtomicTelemetry {
     pub master_peak_dbfs_bits: AtomicU32,
     pub master_dbtp_bits: AtomicU32,
     pub manual_override_active: AtomicBool,
-    pub timing_ring_us: [AtomicU32; TIMING_RING_LEN],
+    pub timing_ring_us: Box<[AtomicU32]>,
     pub timing_write_idx: AtomicU64,
 }
 
@@ -63,7 +64,10 @@ impl SharedAtomicTelemetry {
             master_peak_dbfs_bits: AtomicU32::new((-120.0_f32).to_bits()),
             master_dbtp_bits: AtomicU32::new((-120.0_f32).to_bits()),
             manual_override_active: AtomicBool::new(false),
-            timing_ring_us: std::array::from_fn(|_| AtomicU32::new(0)),
+            timing_ring_us: (0..TIMING_RING_LEN)
+                .map(|_| AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             timing_write_idx: AtomicU64::new(0),
         }
     }
@@ -107,8 +111,9 @@ impl SharedAtomicTelemetry {
 }
 
 struct RtMixScratch {
-    deck_post: [[[f32; 2]; MAX_RT_BLOCK_FRAMES]; 4],
-    deck_pfl: [[[f32; 2]; MAX_RT_BLOCK_FRAMES]; 4],
+    deck_post: [Box<[[f32; 2]]>; 4],
+    deck_pfl: [Box<[[f32; 2]]>; 4],
+    deck_weighted: [Box<[[f32; 2]]>; 4],
 }
 
 /// Thread 1: Hard-Real-Time Audio Engine Callback Processor.
@@ -120,7 +125,7 @@ pub struct RtEngineCore {
     pub sample_clock: u64,
     pub callbacks_executed: u64,
 
-    pub decks: [RtDeck; 4],
+    pub decks: Box<[RtDeck]>,
     pub master_deck: Option<DeckIndex>,
     master_quiet_frames: usize,
 
@@ -130,11 +135,13 @@ pub struct RtEngineCore {
     pub crossfader: CrossfaderState,
     pub crossfader_takeover: SoftTakeoverTracker,
     pub split_cue: SplitCueMatrix,
+    pub auto_carver: CrossDeckAutoCarver,
+    pub last_auto_carve_status: AutoCarveStatus,
     pub master_bus: MasterSummingBus,
     pub master_lufs_meter: RealtimeLoudnessMeter,
 
     // Pre-allocated fixed pool of Armed/Executing AutomationBlocks
-    pub active_automations: [Option<AutomationBlock>; MAX_STAGED_TRANSACTIONS],
+    pub active_automations: Box<[Option<AutomationBlock>]>,
     pub human_override: Arc<HumanOverrideBitmask>,
     pub manual_override_active: bool,
 
@@ -161,7 +168,7 @@ pub struct RtEngineCore {
     pub shared_atomics: Arc<SharedAtomicTelemetry>,
     telemetry_accum_samples: usize,
     telemetry_period_samples: usize,
-    scratch: Box<RtMixScratch>,
+    scratch: RtMixScratch,
     last_master_peak_dbfs: f32,
     last_master_rms_dbfs: f32,
 }
@@ -184,22 +191,21 @@ impl RtEngineCore {
         visual_tap_tx: rtrb::Producer<[f32; 2]>,
         rec_tx: rtrb::Producer<[f32; 2]>,
         recording_active: Arc<AtomicBool>,
-    ) -> Self {
+    ) -> Box<Self> {
         let sr = sample_rate.max(8000) as f32;
         let telemetry_period = ((sample_rate / 120) as usize).max(128); // ~120 Hz telemetry emission
 
-        Self {
+        Box::new(Self {
             sample_rate,
             buffer_frames,
             backend_mode,
             sample_clock: 0,
             callbacks_executed: 0,
-            decks: [
-                RtDeck::new(DeckIndex::DeckA, sr),
-                RtDeck::new(DeckIndex::DeckB, sr),
-                RtDeck::new(DeckIndex::DeckC, sr),
-                RtDeck::new(DeckIndex::DeckD, sr),
-            ],
+            decks: DeckIndex::ALL
+                .into_iter()
+                .map(|d| RtDeck::new(d, sr))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             master_deck: Some(DeckIndex::DeckA),
             master_quiet_frames: 0,
             global_quantize: true,
@@ -207,9 +213,11 @@ impl RtEngineCore {
             crossfader: CrossfaderState::default(),
             crossfader_takeover: SoftTakeoverTracker::new(0.0),
             split_cue: SplitCueMatrix::default(),
+            auto_carver: CrossDeckAutoCarver::new(sr),
+            last_auto_carve_status: AutoCarveStatus::default(),
             master_bus: MasterSummingBus::new(sr),
             master_lufs_meter: RealtimeLoudnessMeter::new(sr),
-            active_automations: [None; MAX_STAGED_TRANSACTIONS],
+            active_automations: vec![None; MAX_STAGED_TRANSACTIONS].into_boxed_slice(),
             human_override,
             manual_override_active: false,
             human_fader_targets: [1.0; 4],
@@ -231,13 +239,20 @@ impl RtEngineCore {
             shared_atomics,
             telemetry_accum_samples: 0,
             telemetry_period_samples: telemetry_period,
-            scratch: Box::new(RtMixScratch {
-                deck_post: [[[0.0; 2]; MAX_RT_BLOCK_FRAMES]; 4],
-                deck_pfl: [[[0.0; 2]; MAX_RT_BLOCK_FRAMES]; 4],
-            }),
+            scratch: RtMixScratch {
+                deck_post: std::array::from_fn(|_| {
+                    vec![[0.0; 2]; MAX_RT_BLOCK_FRAMES].into_boxed_slice()
+                }),
+                deck_pfl: std::array::from_fn(|_| {
+                    vec![[0.0; 2]; MAX_RT_BLOCK_FRAMES].into_boxed_slice()
+                }),
+                deck_weighted: std::array::from_fn(|_| {
+                    vec![[0.0; 2]; MAX_RT_BLOCK_FRAMES].into_boxed_slice()
+                }),
+            },
             last_master_peak_dbfs: -120.0,
             last_master_rms_dbfs: -120.0,
-        }
+        })
     }
 
     /// Processes a callback buffer with `Instant` timing telemetry for OS audio streams (`cpal` / WASAPI).
@@ -694,6 +709,14 @@ impl RtEngineCore {
                     .touch_lane(Some(deck), ParamLane::FxDubEchoSend);
                 self.decks[d].fx_dub_echo_send.set_target(clamped, ramp_5ms);
             }
+            RtCommand::SetAutoCarve {
+                enabled,
+                vocal_duck_db,
+                bass_duck_db,
+            } => {
+                self.auto_carver
+                    .set_params(enabled, vocal_duck_db, bass_duck_db);
+            }
             RtCommand::SetCrossfaderPosition {
                 position,
                 from_hardware,
@@ -748,7 +771,9 @@ impl RtEngineCore {
             }
             RtCommand::PanicOverride => {
                 // Shift + Esc Emergency Hardware Panic!
-                self.active_automations = [None; MAX_STAGED_TRANSACTIONS];
+                for slot in self.active_automations.iter_mut() {
+                    *slot = None;
+                }
                 self.human_override.trigger_panic_all();
                 self.manual_override_active = true;
                 self.shared_atomics
@@ -1112,6 +1137,32 @@ impl RtEngineCore {
             CrossfaderSide::SideB => xf_b,
             CrossfaderSide::Thru => 1.0,
         });
+        let audible_weights: [f32; 4] =
+            std::array::from_fn(|d| self.decks[d].audible_weight(side_weights[d]));
+
+        for d in 0..4 {
+            let sw = side_weights[d];
+            for i in 0..frames {
+                let post = self.scratch.deck_post[d][i];
+                self.scratch.deck_weighted[d][i] = [post[0] * sw, post[1] * sw];
+            }
+        }
+
+        // Real-Time Cross-Deck Dynamic Vocal & Sub-Bass Auto-Carve (0 heap allocs!)
+        {
+            let [ref mut d0, ref mut d1, ref mut d2, ref mut d3] = self.scratch.deck_weighted;
+            self.last_auto_carve_status = self.auto_carver.process_block(
+                [
+                    &mut d0[..frames],
+                    &mut d1[..frames],
+                    &mut d2[..frames],
+                    &mut d3[..frames],
+                ],
+                frames,
+                audible_weights,
+                self.master_deck.map(|m| m.as_usize()),
+            );
+        }
 
         let mut peak = 0.0_f64;
         let mut sq_sum = 0.0_f64;
@@ -1121,9 +1172,7 @@ impl RtEngineCore {
             let mut pfl_sum = [0.0_f64; 2];
 
             for d in 0..4 {
-                let sw = side_weights[d];
-                let post = self.scratch.deck_post[d][i];
-                weighted_decks[d] = [post[0] * sw, post[1] * sw];
+                weighted_decks[d] = self.scratch.deck_weighted[d][i];
 
                 let pfl = self.scratch.deck_pfl[d][i];
                 pfl_sum[0] += pfl[0] as f64;
@@ -1273,13 +1322,14 @@ impl RtEngineCore {
             manual_override_active: self.manual_override_active,
             human_override_mask: self.human_override.load(),
             active_rt_transactions: active_rt_tx,
+            auto_carve: self.last_auto_carve_status,
             decks,
         }
     }
 }
 
 fn apply_automated_param_static(
-    decks: &mut [RtDeck; 4],
+    decks: &mut [RtDeck],
     crossfader: &mut CrossfaderState,
     crossfader_takeover: &mut SoftTakeoverTracker,
     deck: Option<DeckIndex>,

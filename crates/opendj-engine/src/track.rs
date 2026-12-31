@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use opendj_dsp::automation::DeckIndex;
 use opendj_dsp::lufs::{analyze_integrated_lufs, DEFAULT_TARGET_LUFS, MAX_AUTOGAIN_BOOST_DB};
-use opendj_waveform::{generate_waveform_pyramid, WaveformPyramid};
+use opendj_waveform::{generate_waveform_pyramid, BarAcousticPoint, WaveformPyramid};
 use rubato::{FftFixedInOut, Resampler};
 use serde::{Deserialize, Serialize};
 use symphonia::core::audio::SampleBuffer;
@@ -67,11 +67,22 @@ pub struct DecodedTrack {
     pub track_id: u64,
     pub sample_rate: u32,
     pub frames: Vec<[f32; 2]>,
+    pub discrete_stems: Option<[Vec<[f32; 2]>; 4]>,
     pub original_bpm: f32,
     pub first_beat_sample: u64,
     pub integrated_lufs: f32,
     pub autogain_trim_db: f32,
     pub autogain_linear: f32,
+}
+
+/// Lightweight bar-level acoustic summary forwarded from Thread 2 to Thread 3/4 for transition solving.
+#[derive(Clone, Debug)]
+pub struct LoadedDeckAnalysis {
+    pub deck: DeckIndex,
+    pub original_bpm: f32,
+    pub acoustic_bars: Vec<BarAcousticPoint>,
+    pub optimal_mix_in_bar: u32,
+    pub optimal_mix_out_bar: u32,
 }
 
 impl DecodedTrack {
@@ -105,6 +116,7 @@ impl DecodedTrack {
             track_id: NEXT_TRACK_ID.fetch_add(1, Ordering::Relaxed),
             sample_rate,
             frames,
+            discrete_stems: None,
             original_bpm: bpm,
             first_beat_sample: 0,
             integrated_lufs: lufs.integrated_lufs,
@@ -342,6 +354,277 @@ pub fn decode_and_analyze_file(
         track_id,
         sample_rate: target_sample_rate,
         frames: final_frames,
+        discrete_stems: None,
+        original_bpm: bpm,
+        first_beat_sample,
+        integrated_lufs: lufs.integrated_lufs,
+        autogain_trim_db: lufs.autogain_trim_db,
+        autogain_linear: lufs.autogain_linear,
+    });
+
+    Ok((decoded, TrackLoadOutput { metadata, waveform }))
+}
+
+struct DecodedRawStem {
+    frames: Vec<[f32; 2]>,
+    src_sample_rate: u32,
+    tag_title: Option<String>,
+    tag_artist: Option<String>,
+    tag_bpm: Option<f32>,
+}
+
+fn decode_file_to_target_sr(path: &Path, target_sample_rate: u32) -> Result<DecodedRawStem, TrackDecodeError> {
+    let path_str = path.display().to_string();
+    let file = File::open(path).map_err(|source| TrackDecodeError::Io {
+        path: path_str.clone(),
+        source,
+    })?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let mut probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| TrackDecodeError::Decode {
+            path: path_str.clone(),
+            reason: e.to_string(),
+        })?;
+
+    let mut tag_title: Option<String> = None;
+    let mut tag_artist: Option<String> = None;
+    let mut tag_bpm: Option<f32> = None;
+    let mut extract_meta = |rev: &symphonia::core::meta::MetadataRevision| {
+        for tag in rev.tags() {
+            match tag.std_key {
+                Some(StandardTagKey::TrackTitle) if tag_title.is_none() => {
+                    tag_title = Some(tag.value.to_string());
+                }
+                Some(StandardTagKey::Artist) if tag_artist.is_none() => {
+                    tag_artist = Some(tag.value.to_string());
+                }
+                Some(StandardTagKey::Bpm) if tag_bpm.is_none() => {
+                    if let Ok(v) = tag.value.to_string().trim().parse::<f32>() {
+                        if (40.0..=240.0).contains(&v) {
+                            tag_bpm = Some(v);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    if let Some(mut pre_meta) = probed.metadata.get() {
+        while let Some(rev) = pre_meta.pop() {
+            extract_meta(&rev);
+        }
+    }
+    if let Some(rev) = probed.format.metadata().current() {
+        extract_meta(rev);
+    }
+
+    let track_entry = probed
+        .format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| TrackDecodeError::Decode {
+            path: path_str.clone(),
+            reason: "no supported audio track found".to_string(),
+        })?;
+
+    let track_num_id = track_entry.id;
+    let src_sample_rate = track_entry
+        .codec_params
+        .sample_rate
+        .unwrap_or(target_sample_rate);
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track_entry.codec_params, &DecoderOptions::default())
+        .map_err(|e| TrackDecodeError::Decode {
+            path: path_str.clone(),
+            reason: e.to_string(),
+        })?;
+
+    let mut raw_stereo: Vec<[f32; 2]> = Vec::with_capacity(src_sample_rate as usize * 180);
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+
+    loop {
+        let packet = match probed.format.next_packet() {
+            Ok(pkt) => pkt,
+            Err(SymphoniaError::IoError(ref io_err))
+                if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(e) => {
+                return Err(TrackDecodeError::Decode {
+                    path: path_str.clone(),
+                    reason: e.to_string(),
+                });
+            }
+        };
+        if packet.track_id() != track_num_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(audio_ref) => {
+                let spec = *audio_ref.spec();
+                let capacity = audio_ref.capacity() as u64;
+                let channels = spec.channels.count().max(1);
+                let sbuf = sample_buf.get_or_insert_with(|| SampleBuffer::<f32>::new(capacity, spec));
+                if sbuf.capacity() < audio_ref.frames() * channels {
+                    *sbuf = SampleBuffer::<f32>::new(capacity.max(audio_ref.frames() as u64), spec);
+                }
+                sbuf.copy_interleaved_ref(audio_ref);
+                let samples = sbuf.samples();
+                let frames = samples.len() / channels;
+                raw_stereo.reserve(frames);
+                if channels == 1 {
+                    for &m in &samples[..frames] {
+                        raw_stereo.push([m, m]);
+                    }
+                } else {
+                    for chunk in samples.chunks_exact(channels) {
+                        raw_stereo.push([chunk[0], chunk[1]]);
+                    }
+                }
+            }
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::IoError(ref io_err))
+                if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(e) => {
+                return Err(TrackDecodeError::Decode {
+                    path: path_str.clone(),
+                    reason: e.to_string(),
+                });
+            }
+        }
+    }
+
+    if raw_stereo.is_empty() {
+        return Err(TrackDecodeError::Decode {
+            path: path_str,
+            reason: "decoded 0 audio frames".to_string(),
+        });
+    }
+
+    let frames = if src_sample_rate != target_sample_rate {
+        resample_stereo_rubato(&raw_stereo, src_sample_rate, target_sample_rate)?
+    } else {
+        raw_stereo
+    };
+
+    Ok(DecodedRawStem {
+        frames,
+        src_sample_rate,
+        tag_title,
+        tag_artist,
+        tag_bpm,
+    })
+}
+
+/// Decodes 4 discrete neural stem files (`drums`, `bass`, `vocals`, `other`), sums them for
+/// waveform/LUFS/acoustic analysis, and stores the aligned 4 buffers on `DecodedTrack::discrete_stems`.
+pub fn decode_discrete_stems_and_analyze(
+    drums_path: &Path,
+    bass_path: &Path,
+    vocals_path: &Path,
+    other_path: &Path,
+    target_sample_rate: u32,
+) -> Result<(Arc<DecodedTrack>, TrackLoadOutput), TrackDecodeError> {
+    let mut s_drums = decode_file_to_target_sr(drums_path, target_sample_rate)?;
+    let mut s_bass = decode_file_to_target_sr(bass_path, target_sample_rate)?;
+    let mut s_vocals = decode_file_to_target_sr(vocals_path, target_sample_rate)?;
+    let mut s_other = decode_file_to_target_sr(other_path, target_sample_rate)?;
+
+    let max_len = s_drums
+        .frames
+        .len()
+        .max(s_bass.frames.len())
+        .max(s_vocals.frames.len())
+        .max(s_other.frames.len());
+    s_drums.frames.resize(max_len, [0.0, 0.0]);
+    s_bass.frames.resize(max_len, [0.0, 0.0]);
+    s_vocals.frames.resize(max_len, [0.0, 0.0]);
+    s_other.frames.resize(max_len, [0.0, 0.0]);
+
+    let mut composite = Vec::with_capacity(max_len);
+    for i in 0..max_len {
+        let l = (s_drums.frames[i][0]
+            + s_bass.frames[i][0]
+            + s_vocals.frames[i][0]
+            + s_other.frames[i][0])
+            .clamp(-1.0, 1.0);
+        let r = (s_drums.frames[i][1]
+            + s_bass.frames[i][1]
+            + s_vocals.frames[i][1]
+            + s_other.frames[i][1])
+            .clamp(-1.0, 1.0);
+        composite.push([l, r]);
+    }
+
+    let lufs = analyze_integrated_lufs(
+        &composite,
+        target_sample_rate,
+        DEFAULT_TARGET_LUFS,
+        MAX_AUTOGAIN_BOOST_DB,
+    );
+    let waveform = generate_waveform_pyramid(&composite, target_sample_rate);
+    let bpm = s_drums.tag_bpm.unwrap_or(waveform.beatgrid.bpm);
+    let first_beat_sample = waveform.beatgrid.first_beat_sample;
+
+    let fallback_title = drums_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("Discrete 4-Stem Track")
+        .to_string();
+    let title = s_drums
+        .tag_title
+        .or(s_vocals.tag_title)
+        .unwrap_or(fallback_title);
+    let artist = s_drums
+        .tag_artist
+        .or(s_vocals.tag_artist)
+        .unwrap_or_else(|| "Neural Stems".to_string());
+
+    let track_id = NEXT_TRACK_ID.fetch_add(1, Ordering::Relaxed);
+    let total_frames = composite.len() as u64;
+    let duration_sec = (total_frames as f64) / (target_sample_rate as f64);
+
+    let metadata = TrackMetadata {
+        track_id,
+        file_path: drums_path.display().to_string(),
+        title,
+        artist,
+        sample_rate: target_sample_rate,
+        original_sample_rate: s_drums.src_sample_rate,
+        total_frames,
+        duration_sec,
+        original_bpm: bpm,
+        first_beat_sample,
+        integrated_lufs: lufs.integrated_lufs,
+        autogain_trim_db: lufs.autogain_trim_db,
+        sample_peak_dbfs: lufs.sample_peak_dbfs,
+    };
+
+    let decoded = Arc::new(DecodedTrack {
+        track_id,
+        sample_rate: target_sample_rate,
+        frames: composite,
+        discrete_stems: Some([s_drums.frames, s_bass.frames, s_vocals.frames, s_other.frames]),
         original_bpm: bpm,
         first_beat_sample,
         integrated_lufs: lufs.integrated_lufs,
@@ -412,6 +695,15 @@ enum DiskJob {
         shift_override: bool,
         reply: mpsc::Sender<Result<TrackLoadOutput, TrackDecodeError>>,
     },
+    LoadDiscreteStems {
+        deck: DeckIndex,
+        drums_path: std::path::PathBuf,
+        bass_path: std::path::PathBuf,
+        vocals_path: std::path::PathBuf,
+        other_path: std::path::PathBuf,
+        shift_override: bool,
+        reply: mpsc::Sender<Result<TrackLoadOutput, TrackDecodeError>>,
+    },
     Shutdown,
 }
 
@@ -429,6 +721,7 @@ impl DiskWorkerHandle {
         mut track_handoff_tx: rtrb::Producer<LoadedDeckAsset>,
         mut deck_stream_producers: [rtrb::Producer<[f32; 2]>; 4],
         mut retire_rx: rtrb::Consumer<RetiredAsset>,
+        analysis_tx: mpsc::Sender<LoadedDeckAnalysis>,
     ) -> Self {
         let (job_tx, job_rx) = mpsc::channel::<DiskJob>();
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -454,7 +747,13 @@ impl DiskWorkerHandle {
                             let res = decode_and_analyze_file(&path, engine_sample_rate);
                             match res {
                                 Ok((track_arc, output)) => {
-                                    // Pre-fill the 262,144-frame per-deck rtrb streaming ring window
+                                    let _ = analysis_tx.send(LoadedDeckAnalysis {
+                                        deck,
+                                        original_bpm: output.metadata.original_bpm,
+                                        acoustic_bars: output.waveform.acoustic_bars.clone(),
+                                        optimal_mix_in_bar: output.waveform.optimal_mix_in_bar,
+                                        optimal_mix_out_bar: output.waveform.optimal_mix_out_bar,
+                                    });
                                     let stream_tx = &mut deck_stream_producers[deck.as_usize()];
                                     let prefill_count =
                                         track_arc.frames.len().min(DECK_STREAM_RING_FRAMES);
@@ -464,7 +763,53 @@ impl DiskWorkerHandle {
                                         }
                                     }
 
-                                    // Push exclusive Arc<DecodedTrack> handoff to Thread 1
+                                    let asset = LoadedDeckAsset {
+                                        deck,
+                                        track: track_arc,
+                                        shift_override,
+                                    };
+                                    let _ = track_handoff_tx.push(asset);
+                                    let _ = reply.send(Ok(output));
+                                }
+                                Err(err) => {
+                                    let _ = reply.send(Err(err));
+                                }
+                            }
+                        }
+                        Ok(DiskJob::LoadDiscreteStems {
+                            deck,
+                            drums_path,
+                            bass_path,
+                            vocals_path,
+                            other_path,
+                            shift_override,
+                            reply,
+                        }) => {
+                            let res = decode_discrete_stems_and_analyze(
+                                &drums_path,
+                                &bass_path,
+                                &vocals_path,
+                                &other_path,
+                                engine_sample_rate,
+                            );
+                            match res {
+                                Ok((track_arc, output)) => {
+                                    let _ = analysis_tx.send(LoadedDeckAnalysis {
+                                        deck,
+                                        original_bpm: output.metadata.original_bpm,
+                                        acoustic_bars: output.waveform.acoustic_bars.clone(),
+                                        optimal_mix_in_bar: output.waveform.optimal_mix_in_bar,
+                                        optimal_mix_out_bar: output.waveform.optimal_mix_out_bar,
+                                    });
+                                    let stream_tx = &mut deck_stream_producers[deck.as_usize()];
+                                    let prefill_count =
+                                        track_arc.frames.len().min(DECK_STREAM_RING_FRAMES);
+                                    for &frame in &track_arc.frames[..prefill_count] {
+                                        if stream_tx.push(frame).is_err() {
+                                            break;
+                                        }
+                                    }
+
                                     let asset = LoadedDeckAsset {
                                         deck,
                                         track: track_arc,
@@ -510,6 +855,31 @@ impl DiskWorkerHandle {
             .send(DiskJob::LoadFile {
                 deck,
                 path: path.as_ref().to_path_buf(),
+                shift_override,
+                reply: reply_tx,
+            })
+            .map_err(|_| TrackDecodeError::WorkerStopped)?;
+        Ok(reply_rx)
+    }
+
+    /// Submits a discrete 4-stem decode + load job to Thread 2.
+    pub fn request_load_discrete_stems(
+        &self,
+        deck: DeckIndex,
+        drums_path: impl AsRef<Path>,
+        bass_path: impl AsRef<Path>,
+        vocals_path: impl AsRef<Path>,
+        other_path: impl AsRef<Path>,
+        shift_override: bool,
+    ) -> Result<mpsc::Receiver<Result<TrackLoadOutput, TrackDecodeError>>, TrackDecodeError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.job_tx
+            .send(DiskJob::LoadDiscreteStems {
+                deck,
+                drums_path: drums_path.as_ref().to_path_buf(),
+                bass_path: bass_path.as_ref().to_path_buf(),
+                vocals_path: vocals_path.as_ref().to_path_buf(),
+                other_path: other_path.as_ref().to_path_buf(),
                 shift_override,
                 reply: reply_tx,
             })

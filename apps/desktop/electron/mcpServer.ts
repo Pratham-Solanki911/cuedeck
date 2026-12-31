@@ -2,19 +2,49 @@ import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as path from 'node:path';
 import {
+  ChoreographyLane,
   DeckId,
+  GhostCurvePoint,
   GhostStageRequest,
   McpAuditEntry,
   McpCapabilityConfig,
+  SetArchitectPlan,
   TrackMetadata,
+  TransitionAnalysisResult,
 } from '../src/bridge/types';
+import {
+  analyzeTransitionCompatibility,
+  architectFullSetMix,
+  extractAcousticBars,
+  inferOptimalMixAnchors,
+} from '../src/engine/acousticSolver';
 
 export interface McpRuntimeContext {
   getLiveState: () => Record<string, unknown>;
   listLibraryTracks: () => TrackMetadata[];
+  getDeckTrack?: (deckId: DeckId) => TrackMetadata | null;
   getCapabilities: () => McpCapabilityConfig;
   isDeckOnAirLocked: (deckId: DeckId) => boolean;
   loadTrackToDeck: (deckId: DeckId, trackId: string) => Promise<{ ok: boolean; error?: string }>;
+  seekDeckToBar?: (deckId: DeckId, bar: number) => Promise<{ ok: boolean; error?: string }>;
+  setDeckKeyShift?: (deckId: DeckId, semitones: number) => { ok: boolean; error?: string };
+  setAutoCarve?: (enabled: boolean, vocalDuckDb: number, bassDuckDb: number) => { ok: boolean };
+  analyzeTransition?: (
+    fromDeck: DeckId,
+    toDeck: DeckId,
+    overlapBars: number,
+  ) => TransitionAnalysisResult | null;
+  stageCustomChoreography?: (req: {
+    anchorDeck: DeckId;
+    anchorBar: number;
+    durationBars: number;
+    headline: string;
+    lanes: ChoreographyLane[];
+    points?: GhostCurvePoint[];
+    vocalClashScore?: number;
+    recommendAutoCarve?: boolean;
+  }) => Promise<{ txId: string; status: string; anchorBar: number }>;
+  architectSet?: (trackIds?: string[], overlapBars?: number) => SetArchitectPlan;
   setMixerParams: (params: Record<string, unknown>) => {
     ok: boolean;
     clamped?: boolean;
@@ -125,6 +155,91 @@ export const MCP_TOOLS_LIST = [
     inputSchema: {
       type: 'object',
       properties: { txId: { type: 'string' } },
+    },
+  },
+  {
+    name: 'get_track_acoustic_dna',
+    description: 'Inspect bar-by-bar vocalPresence, subBassEnergy, percussiveEnergy, rmsDb, and phrase map for a deck or trackId.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deck: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
+        trackId: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'analyze_transition_compatibility',
+    description: 'Analyze vocal-clash bars, sub-bass overlap, Camelot key-shift recommendation, and optimal mix-out/mix-in bars between two decks.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fromDeck: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
+        toDeck: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
+        overlapBars: { type: 'number', minimum: 4, maximum: 32 },
+      },
+    },
+  },
+  {
+    name: 'stage_custom_ghost_choreography',
+    description: 'Stage multi-lane Ghost choreography keyframes across fader, eq_low_db, eq_mid_db, eq_high_db, filter, stem_drums, stem_bass, stem_vocals, stem_other, and dub_echo_send.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        anchorDeck: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
+        anchorBar: { type: 'number', minimum: 1 },
+        durationBars: { type: 'number', minimum: 4, maximum: 32 },
+        headline: { type: 'string' },
+        lanes: { type: 'array', items: { type: 'object' } },
+      },
+    },
+  },
+  {
+    name: 'set_ai_auto_carve',
+    description: 'Toggle real-time Cross-Deck Dynamic Vocal Pocket & Sub-Bass Auto-Carve DSP.',
+    inputSchema: {
+      type: 'object',
+      required: ['enabled'],
+      properties: {
+        enabled: { type: 'boolean' },
+        vocalDuckDb: { type: 'number', minimum: 0, maximum: 12 },
+        bassDuckDb: { type: 'number', minimum: 0, maximum: 12 },
+      },
+    },
+  },
+  {
+    name: 'architect_full_set_mix',
+    description: 'Solve an optimal harmonic + minimum-vocal-clash multi-track set order across 2..12 library tracks with per-transition bar anchors and curves.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        trackIds: { type: 'array', items: { type: 'string' } },
+        overlapBars: { type: 'number', minimum: 4, maximum: 32 },
+      },
+    },
+  },
+  {
+    name: 'seek_deck_to_bar',
+    description: 'Seek a deck to a specific 1-indexed musical bar (Enforces On-Air Lock on live audible decks).',
+    inputSchema: {
+      type: 'object',
+      required: ['deck', 'bar'],
+      properties: {
+        deck: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
+        bar: { type: 'number', minimum: 1 },
+      },
+    },
+  },
+  {
+    name: 'set_deck_key_shift',
+    description: 'Harmonically transpose a deck (-12..+12 semitones) while keeping tempo locked.',
+    inputSchema: {
+      type: 'object',
+      required: ['deck', 'semitones'],
+      properties: {
+        deck: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
+        semitones: { type: 'number', minimum: -12, maximum: 12 },
+      },
     },
   },
 ];
@@ -275,22 +390,27 @@ export class McpJsonRpcRouter {
               },
             };
           }
-          const tracks = this.ctx.listLibraryTracks().map((t) => ({
-            id: t.id,
-            title: t.title,
-            artist: t.artist,
-            fileName: t.fileName,
-            bpm: t.bpm,
-            camelotKey: t.camelotKey,
-            durationSeconds: t.durationSeconds,
-            integratedLufs: t.integratedLufs,
-          }));
+          const tracks = this.ctx.listLibraryTracks().map((t) => {
+            const anchors = inferOptimalMixAnchors(t);
+            return {
+              id: t.id,
+              title: t.title,
+              artist: t.artist,
+              fileName: t.fileName,
+              bpm: t.bpm,
+              camelotKey: t.camelotKey,
+              durationSeconds: t.durationSeconds,
+              integratedLufs: t.integratedLufs,
+              optimalMixInBar: anchors.optimalMixInBar,
+              optimalMixOutBar: anchors.optimalMixOutBar,
+            };
+          });
           this.emitAudit(toolName, `count=${tracks.length}`, 'OK', t0);
           return {
             jsonrpc: '2.0',
             id,
             result: {
-              content: [{ type: 'text', text: JSON.stringify(tracks, null, 2) }],
+              content: [{ type: 'text', text: JSON.stringify({ tracks }, null, 2) }],
             },
           };
         }
@@ -496,6 +616,243 @@ export class McpJsonRpcRouter {
             id,
             result: {
               content: [{ type: 'text', text: 'Aborted transition.' }],
+            },
+          };
+        }
+
+        case 'get_track_acoustic_dna': {
+          if (!caps.read_library_and_analysis) {
+            this.emitAudit(toolName, 'denied by scope', 'DENIED_CAPABILITY', t0);
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: { isError: true, content: [{ type: 'text', text: 'Capability read_library_and_analysis is disabled.' }] },
+            };
+          }
+          const allTracks = this.ctx.listLibraryTracks();
+          const dk = args.deck ? normalizeDeckArg(args.deck) : null;
+          const track =
+            (typeof args.trackId === 'string' && allTracks.find((t) => t.id === args.trackId)) ||
+            (dk && this.ctx.getDeckTrack?.(dk)) ||
+            allTracks[dk === 'B' ? 1 : 0] ||
+            allTracks[0];
+          if (!track) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: { isError: true, content: [{ type: 'text', text: 'No track available for acoustic DNA.' }] },
+            };
+          }
+          const bars = extractAcousticBars(track);
+          const anchors = inferOptimalMixAnchors(track);
+          this.emitAudit(toolName, `track=${track.id} bars=${bars.length}`, 'OK', t0);
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    trackId: track.id,
+                    title: track.title,
+                    bpm: track.bpm,
+                    camelotKey: track.camelotKey,
+                    optimalMixInBar: anchors.optimalMixInBar,
+                    optimalMixOutBar: anchors.optimalMixOutBar,
+                    phrases: track.phrases,
+                    acousticBars: bars.slice(0, 48),
+                  }),
+                },
+              ],
+            },
+          };
+        }
+
+        case 'analyze_transition_compatibility': {
+          if (!caps.read_library_and_analysis) {
+            this.emitAudit(toolName, 'denied by scope', 'DENIED_CAPABILITY', t0);
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: { isError: true, content: [{ type: 'text', text: 'Capability read_library_and_analysis is disabled.' }] },
+            };
+          }
+          const fromDeck = normalizeDeckArg(args.fromDeck ?? 'A') ?? 'A';
+          const toDeck = normalizeDeckArg(args.toDeck ?? 'B') ?? 'B';
+          const overlapBars = clampRange(Number(args.overlapBars ?? 16), 4, 32).value;
+          let analysis = this.ctx.analyzeTransition?.(fromDeck, toDeck, overlapBars) ?? null;
+          if (!analysis) {
+            const all = this.ctx.listLibraryTracks();
+            const tA = this.ctx.getDeckTrack?.(fromDeck) ?? all[0];
+            const tB = this.ctx.getDeckTrack?.(toDeck) ?? all[1] ?? all[0];
+            if (!tA || !tB) {
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: { isError: true, content: [{ type: 'text', text: 'Need loaded tracks on both decks.' }] },
+              };
+            }
+            analysis = analyzeTransitionCompatibility(tA, tB, null, null, overlapBars, fromDeck, toDeck);
+          }
+          this.emitAudit(
+            toolName,
+            `${fromDeck}->${toDeck} clash=${Math.round(analysis.vocalClashScore * 100)}%`,
+            'OK',
+            t0,
+          );
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(analysis) }],
+            },
+          };
+        }
+
+        case 'stage_custom_ghost_choreography': {
+          if (!caps.stage_ghost_curves_and_crates) {
+            this.emitAudit(toolName, 'denied by scope', 'DENIED_CAPABILITY', t0);
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: { isError: true, content: [{ type: 'text', text: 'Capability stage_ghost_curves_and_crates is disabled.' }] },
+            };
+          }
+          const anchorDeck = normalizeDeckArg(args.anchorDeck ?? 'A') ?? 'A';
+          const anchorBar = Math.max(1, Math.round(Number(args.anchorBar ?? 17)));
+          const durationBars = clampRange(Number(args.durationBars ?? 16), 4, 32).value;
+          const headline =
+            typeof args.headline === 'string' && args.headline.trim()
+              ? args.headline.trim()
+              : `${durationBars}-bar Custom Stem Choreography`;
+          const lanes = Array.isArray(args.lanes) ? (args.lanes as ChoreographyLane[]) : [];
+          const points = Array.isArray(args.points) ? (args.points as GhostCurvePoint[]) : undefined;
+          const staged = this.ctx.stageCustomChoreography
+            ? await this.ctx.stageCustomChoreography({
+                anchorDeck,
+                anchorBar,
+                durationBars,
+                headline,
+                lanes,
+                points,
+                vocalClashScore: Number(args.vocalClashScore ?? 0),
+                recommendAutoCarve: Boolean(args.recommendAutoCarve ?? false),
+              })
+            : await this.ctx.stageGhostTransition({
+                sourceDeck: anchorDeck,
+                targetDeck: anchorDeck === 'A' ? 'B' : 'A',
+                durationBeats: durationBars * 4,
+                headline,
+                points: points ?? [
+                  { t: 0.0, deckAFader: 1.0, deckBFader: 0.0, deckALowDb: 0.0, deckBLowDb: -26.0 },
+                  { t: 0.5, deckAFader: 0.85, deckBFader: 0.85, deckALowDb: -16.0, deckBLowDb: -1.5 },
+                  { t: 1.0, deckAFader: 0.0, deckBFader: 1.0, deckALowDb: -26.0, deckBLowDb: 0.0 },
+                ],
+              });
+          this.emitAudit(toolName, `${anchorDeck}@bar${anchorBar} ${lanes.length}lanes`, 'STAGE_ONLY', t0);
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { content: [{ type: 'text', text: JSON.stringify(staged) }] },
+          };
+        }
+
+        case 'set_ai_auto_carve': {
+          const enabled = Boolean(args.enabled);
+          const vocalDuckDb = clampRange(Number(args.vocalDuckDb ?? 3.5), 0, 12).value;
+          const bassDuckDb = clampRange(Number(args.bassDuckDb ?? 4.0), 0, 12).value;
+          this.ctx.setAutoCarve?.(enabled, vocalDuckDb, bassDuckDb);
+          this.emitAudit(toolName, `enabled=${enabled} v=${vocalDuckDb}dB b=${bassDuckDb}dB`, 'OK', t0);
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify({ ok: true, enabled, vocalDuckDb, bassDuckDb }) }],
+            },
+          };
+        }
+
+        case 'architect_full_set_mix': {
+          if (!caps.stage_ghost_curves_and_crates && !caps.read_library_and_analysis) {
+            this.emitAudit(toolName, 'denied by scope', 'DENIED_CAPABILITY', t0);
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: { isError: true, content: [{ type: 'text', text: 'Library & Ghost staging capability required.' }] },
+            };
+          }
+          const trackIds = Array.isArray(args.trackIds) ? args.trackIds.map(String) : undefined;
+          const overlapBars = clampRange(Number(args.overlapBars ?? 16), 4, 32).value;
+          let plan = this.ctx.architectSet?.(trackIds, overlapBars);
+          if (!plan) {
+            const all = this.ctx.listLibraryTracks();
+            const filtered = trackIds?.length
+              ? all.filter((t) => trackIds.includes(t.id))
+              : all;
+            plan = architectFullSetMix(filtered.length > 0 ? filtered : all, {}, overlapBars);
+          }
+          this.emitAudit(
+            toolName,
+            `tracks=${plan.orderedTrackIds.length} avg=${plan.averageHarmonicScore}%`,
+            'STAGE_ONLY',
+            t0,
+          );
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { content: [{ type: 'text', text: JSON.stringify(plan) }] },
+          };
+        }
+
+        case 'seek_deck_to_bar': {
+          const deck = normalizeDeckArg(args.deck);
+          const bar = Math.max(1, Math.round(Number(args.bar ?? 1)));
+          if (!deck) {
+            return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid deck' } };
+          }
+          if (this.ctx.isDeckOnAirLocked(deck)) {
+            this.emitAudit(toolName, `deck=${deck} bar=${bar}`, 'REJECTED_ON_AIR', t0);
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: `REJECTED_ON_AIR: Deck ${deck} is live on-air.` }],
+              },
+            };
+          }
+          const seekRes = (await this.ctx.seekDeckToBar?.(deck, bar)) ?? { ok: true };
+          this.emitAudit(toolName, `deck=${deck} bar=${bar}`, seekRes.ok ? 'OK' : 'REJECTED_ON_AIR', t0);
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              isError: !seekRes.ok,
+              content: [{ type: 'text', text: seekRes.ok ? `Aligned Deck ${deck} to Bar ${bar}.` : seekRes.error ?? 'Seek failed' }],
+            },
+          };
+        }
+
+        case 'set_deck_key_shift': {
+          const deck = normalizeDeckArg(args.deck);
+          if (!deck) {
+            return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid deck' } };
+          }
+          const semitonesRes = clampRange(Math.round(Number(args.semitones ?? 0)), -12, 12);
+          const ksRes = this.ctx.setDeckKeyShift?.(deck, semitonesRes.value) ?? { ok: true };
+          this.emitAudit(
+            toolName,
+            `deck=${deck} shift=${semitonesRes.value}st`,
+            semitonesRes.clamped ? 'CLAMPED_GAIN' : 'OK',
+            t0,
+          );
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              isError: !ksRes.ok,
+              content: [{ type: 'text', text: ksRes.ok ? `Set Deck ${deck} key-shift to ${semitonesRes.value} semitones.` : ksRes.error ?? 'Failed' }],
             },
           };
         }

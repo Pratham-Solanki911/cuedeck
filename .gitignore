@@ -22,6 +22,7 @@ apps/desktop/release/
 .DS_Store
 Thumbs.db
 *-preferences.json
+cuedeck-secrets.bin
 
 # Audio assets (never commit local/copyrighted audio fixtures)
 *.wav

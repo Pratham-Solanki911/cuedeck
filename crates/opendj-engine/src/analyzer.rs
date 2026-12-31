@@ -19,12 +19,12 @@ pub struct MasterVisualAnalysis {
 /// - 2048-point Hann-windowed radix-2 FFT mapped to 64 log-spaced bands (`20 Hz .. 20 kHz`) in dBFS
 /// - 128 recent stereo `[L, R]` pairs for Lissajous vectorscope rendering
 pub struct MasterVisualAnalyzer {
-    ring: [[f32; 2]; VISUAL_FFT_SIZE],
+    ring: Box<[[f32; 2]]>,
     write_idx: usize,
     filled: usize,
-    hann: [f32; VISUAL_FFT_SIZE],
-    fft_re: [f32; VISUAL_FFT_SIZE],
-    fft_im: [f32; VISUAL_FFT_SIZE],
+    hann: Box<[f32]>,
+    fft_re: Box<[f32]>,
+    fft_im: Box<[f32]>,
 }
 
 impl Default for MasterVisualAnalyzer {
@@ -35,18 +35,18 @@ impl Default for MasterVisualAnalyzer {
 
 impl MasterVisualAnalyzer {
     pub fn new() -> Self {
-        let mut hann = [0.0_f32; VISUAL_FFT_SIZE];
+        let mut hann = vec![0.0_f32; VISUAL_FFT_SIZE].into_boxed_slice();
         let denom = (VISUAL_FFT_SIZE - 1) as f32;
         for (n, slot) in hann.iter_mut().enumerate() {
             *slot = 0.5 * (1.0 - (2.0 * PI * (n as f32) / denom).cos());
         }
         Self {
-            ring: [[0.0; 2]; VISUAL_FFT_SIZE],
+            ring: vec![[0.0; 2]; VISUAL_FFT_SIZE].into_boxed_slice(),
             write_idx: 0,
             filled: 0,
             hann,
-            fft_re: [0.0; VISUAL_FFT_SIZE],
-            fft_im: [0.0; VISUAL_FFT_SIZE],
+            fft_re: vec![0.0; VISUAL_FFT_SIZE].into_boxed_slice(),
+            fft_im: vec![0.0; VISUAL_FFT_SIZE].into_boxed_slice(),
         }
     }
 
@@ -189,7 +189,7 @@ impl MasterVisualAnalyzer {
     }
 }
 
-fn fft_radix2_in_place(re: &mut [f32; VISUAL_FFT_SIZE], im: &mut [f32; VISUAL_FFT_SIZE]) {
+fn fft_radix2_in_place(re: &mut [f32], im: &mut [f32]) {
     let n = VISUAL_FFT_SIZE;
     let mut j = 0_usize;
     for i in 1..n {

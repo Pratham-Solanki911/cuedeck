@@ -115,7 +115,31 @@ async function main() {
   assert(loadedA.mipmaps[0].rgba16fSpectral instanceof Uint16Array);
   assert.strictEqual(loadedA.mipmaps[0].rgba16fSpectral.length, loadedA.mipmaps[0].texelCount * 4);
   assert(Array.isArray(loadedA.phrases) && loadedA.phrases.length >= 1, 'real phrases array');
-  console.log('Deck A Phrases:', loadedA.phrases.map((p) => p.label));
+  assert(Array.isArray(loadedA.acousticBars) && loadedA.acousticBars.length >= 2, 'acousticBars');
+  assert(typeof loadedA.optimalMixInBar === 'number' && typeof loadedA.optimalMixOutBar === 'number');
+  console.log(
+    'Deck A Phrases:',
+    loadedA.phrases.map((p) => p.label),
+    '| AcousticBars:',
+    loadedA.acousticBars.length,
+    '| MixIn/Out:',
+    loadedA.optimalMixInBar,
+    loadedA.optimalMixOutBar
+  );
+
+  const transition = engine.analyzeDeckTransition('A', 'B', 16, '8A', '3A');
+  assert(transition.choreographyLanes.length >= 6, 'choreographyLanes');
+  assert.strictEqual(transition.recommendedKeyShiftSemitones, -1, '3A -> 8A is -1st');
+
+  const choreoTxId = engine.stageCustomChoreography(
+    'A',
+    16,
+    16,
+    'Smoke Custom Choreography',
+    transition.choreographyLanes
+  );
+  assert(choreoTxId.startsWith('choreo_'));
+  engine.abortTransaction(choreoTxId);
 
   const recPath = path.join(os.tmpdir(), 'opendj_napi_smoke_rec.wav');
   try { fs.unlinkSync(recPath); } catch {}
@@ -128,6 +152,7 @@ async function main() {
   engine.dispatchCommand({ type: 'set_key_lock', deck: 'deck_a', enabled: true });
   engine.dispatchCommand({ type: 'set_stem_gain', deck: 'deck_a', stem: 'bass', gain: 0.0 });
   engine.dispatchCommand({ type: 'set_dub_echo_send', deck: 'deck_a', send: 0.35 });
+  engine.dispatchCommand({ type: 'set_auto_carve', enabled: true, vocalDuckDb: 3.5, bassDuckDb: 4.0 });
   engine.dispatchCommand({ type: 'play_toggle', deck: 'deck_a', shift_override: true });
   engine.dispatchCommand({ type: 'auto_loop', deck: 'deck_a', beats: 4.0 });
 
@@ -195,6 +220,19 @@ async function main() {
   );
   assert.strictEqual(snap.telemetry.xruns, 0);
   assert(snap.telemetry.decks[0].playhead_sample > 0);
+  assert.strictEqual(snap.auto_carve.enabled, true, 'auto_carve enabled in snapshot');
+
+  // Verify live Cross-Deck Auto-Carve on real simultaneous Deck A + Deck B playback with positive duck dB inputs
+  engine.dispatchCommand({ type: 'set_stem_gain', deck: 'deck_a', stem: 'bass', gain: 1.0 });
+  engine.dispatchCommand({ type: 'play_toggle', deck: 'deck_b', shift_override: true });
+  await new Promise((r) => setTimeout(r, 250));
+  const overlapSnap = engine.getSnapshot();
+  console.log('Auto-Carve Overlap Status:', JSON.stringify(overlapSnap.auto_carve));
+  assert(
+    overlapSnap.auto_carve.active_vocal_duck_db < -0.5 ||
+      overlapSnap.auto_carve.active_bass_duck_db < -0.5,
+    `Expected live non-zero Auto-Carve ducking on overlapping Deck A + Deck B, got ${JSON.stringify(overlapSnap.auto_carve)}`
+  );
 
   const nullMode = engine.setAudioBackendMode('null_clock');
   assert.strictEqual(nullMode, 'null_clock');

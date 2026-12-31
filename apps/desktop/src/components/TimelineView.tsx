@@ -5,7 +5,7 @@ import {
   buildDefaultGhostCurvePoints,
 } from '../engine/boothStore';
 import { engineBridge } from '../bridge/engineClient';
-import { GhostCurvePoint, TrackMetadata, TrackMipmapPyramid } from '../bridge/types';
+import { GhostCurvePoint, SetArchitectPlan, TrackMetadata, TrackMipmapPyramid } from '../bridge/types';
 import { safeReleasePointerCapture, safeSetPointerCapture } from '../utils/pointerCapture';
 import { PauseGlyph, PlayGlyph } from './Icons';
 import { StudioSelect } from './StudioSelect';
@@ -204,6 +204,8 @@ const TimelineViewInner: React.FC<TimelineViewProps> = ({
   const [overlapBars, setOverlapBars] = useState<8 | 16 | 32>(16);
   const [curveTensionPct, setCurveTensionPct] = useState<number>(52);
   const [bassSwapBar, setBassSwapBar] = useState<13 | 17 | 21>(17);
+  const [setPlan, setSetPlan] = useState<SetArchitectPlan | null>(null);
+  const [activeTransitionIdx, setActiveTransitionIdx] = useState<number>(0);
   const [trackAId, setTrackAId] = useState<string>(
     state.decks.A.track?.id ?? tracks[0]?.id ?? 'track1',
   );
@@ -211,9 +213,11 @@ const TimelineViewInner: React.FC<TimelineViewProps> = ({
     state.decks.B.track?.id ?? tracks[1]?.id ?? 'track2',
   );
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [exportStatusTitle, setExportStatusTitle] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
   const [undoStack, setUndoStack] = useState<GhostCurvePoint[][]>([]);
   const [redoStack, setRedoStack] = useState<GhostCurvePoint[][]>([]);
+  const queueScrollRef = useRef<HTMLDivElement | null>(null);
 
   const [laneA, setLaneA] = useState<LaneControlFlags>({
     solo: false,
@@ -494,11 +498,53 @@ const TimelineViewInner: React.FC<TimelineViewProps> = ({
     return pts.join(' ');
   }, [OVERLAP_X0, OVERLAP_X1, TIMELINE_W, points]);
 
+  const applyArchitectTransition = (plan: SetArchitectPlan, idx: number) => {
+    const tr = plan.transitions[idx];
+    if (!tr) return;
+    setActiveTransitionIdx(idx);
+    setTrackAId(tr.fromTrackId);
+    setTrackBId(tr.toTrackId);
+    setOverlapBars((tr.overlapBars >= 24 ? 32 : tr.overlapBars <= 10 ? 8 : 16) as 8 | 16 | 32);
+    commitCurveEdit(tr.points);
+    const tA = tracks.find((t) => t.id === tr.fromTrackId);
+    const tB = tracks.find((t) => t.id === tr.toTrackId);
+    if (tA) store.loadTrackToDeck('A', tA, true);
+    if (tB) store.loadTrackToDeck('B', tB, true);
+    if (tr.recommendAutoCarve) {
+      store.setAutoCarve(true, 3.5, 4.0);
+    }
+    setExportStatus(
+      `Bar ${tr.recommendedOutBar} -> ${tr.recommendedInBar} · ${tr.harmonicScore}% · ${
+        tr.recommendAutoCarve ? 'Auto-Carve' : 'Clash-Free'
+      }`,
+    );
+    setExportStatusTitle(tr.rationale);
+  };
+
+  const handleAiArchitectSet = async () => {
+    const plan = await engineBridge.architectSet(tracks, overlapBars);
+    setSetPlan(plan);
+    setExportStatus(`${plan.transitions.length} transitions · Avg ${plan.averageHarmonicScore}%`);
+    setExportStatusTitle(plan.summary);
+    if (plan.transitions.length > 0) {
+      applyArchitectTransition(plan, 0);
+    }
+  };
+
   return (
     <main className="view-container-1600" aria-label="Arrange Transition Studio">
       {/* Clean DAW Toolbar */}
       <div className="arrange-toolbar">
         <div className="hud-left">
+          <button
+            type="button"
+            className="hw-btn is-ghost-active"
+            onClick={() => void handleAiArchitectSet()}
+            title="Solve optimal harmonic & minimum-vocal-clash multi-track set mix across library"
+          >
+            ✦ AI Architect Crate Mix
+          </button>
+
           <button
             type="button"
             className={`hw-btn ${state.timelinePlaying ? 'is-play-active' : ''}`}
@@ -533,9 +579,25 @@ const TimelineViewInner: React.FC<TimelineViewProps> = ({
 
         <div className="hud-right">
           {exportStatus && (
-            <span className="hw-pill telemetry-num" title={exportStatus}>
+            <span
+              className="hw-pill telemetry-num arrange-status-pill"
+              title={exportStatusTitle ?? exportStatus}
+            >
               {exportStatus}
             </span>
+          )}
+
+          {setPlan && (
+            <button
+              type="button"
+              className="hw-btn"
+              onClick={async () => {
+                const res = await engineBridge.exportCueSheet(setPlan);
+                setExportStatus(res.ok ? `Exported CUE -> ${res.filePath}` : res.error ?? 'CUE cancelled');
+              }}
+            >
+              Export .CUE
+            </button>
           )}
 
           <button
@@ -556,6 +618,54 @@ const TimelineViewInner: React.FC<TimelineViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Multi-Track AI Set Architect Queue Strip */}
+      {setPlan && setPlan.transitions.length > 0 && (
+        <div className="arrange-set-queue-bar" aria-label="AI Architected Set Sequence">
+          <div className="arrange-queue-meta">
+            <span className="rotary-label">AI Set Queue</span>
+            <span className="hw-pill telemetry-num">{setPlan.transitions.length} Mixes</span>
+          </div>
+          <div ref={queueScrollRef} className="arrange-set-queue-scroll">
+            {setPlan.transitions.map((tr, idx) => (
+              <button
+                key={`${tr.fromTrackId}-${tr.toTrackId}`}
+                type="button"
+                className={`hw-btn telemetry-num arrange-queue-chip ${
+                  activeTransitionIdx === idx ? 'is-ghost-active' : ''
+                }`}
+                title={`${tr.fromTitle} -> ${tr.toTitle}\n${tr.rationale}`}
+                onClick={() => applyArchitectTransition(setPlan, idx)}
+              >
+                <span>
+                  T{tr.index}: {tr.fromTitle.slice(0, 14)} -&gt; {tr.toTitle.slice(0, 14)}
+                </span>
+                <span className="queue-score-tag">
+                  {tr.harmonicScore}% · {tr.recommendAutoCarve ? 'Auto-Carve' : 'Clash-Free'}
+                </span>
+              </button>
+            ))}
+          </div>
+          <div className="arrange-queue-steppers">
+            <button
+              type="button"
+              className="hw-btn"
+              aria-label="Scroll AI Set Queue Left"
+              onClick={() => queueScrollRef.current?.scrollBy({ left: -240, behavior: 'smooth' })}
+            >
+              ‹
+            </button>
+            <button
+              type="button"
+              className="hw-btn"
+              aria-label="Scroll AI Set Queue Right"
+              onClick={() => queueScrollRef.current?.scrollBy({ left: 240, behavior: 'smooth' })}
+            >
+              ›
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Multi-Track DAW Arrangement Workbench */}
       <div className="timeline-workbench">

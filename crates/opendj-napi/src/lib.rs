@@ -6,6 +6,7 @@ use napi::bindgen_prelude::{AsyncTask, Float32Array, Float64Array, Result as Nap
 use napi::{Env, Error as NapiError, Status};
 use napi_derive::napi;
 use opendj_dsp::automation::DeckIndex;
+use opendj_engine::choreography::{CustomKeyframe, CustomLaneEnvelope};
 use opendj_engine::commands::{AudioBackendMode, RtCommand};
 use opendj_engine::track::{TrackDecodeError, TrackLoadOutput};
 use opendj_engine::{EngineConfig, OpenDjEngineHandle};
@@ -65,6 +66,47 @@ pub struct JsPhraseSegment {
 }
 
 #[napi(object)]
+pub struct JsBarAcousticPoint {
+    pub bar_index: u32,
+    pub start_sample: f64,
+    pub end_sample: f64,
+    pub rms_db: f64,
+    pub sub_bass_energy: f64,
+    pub vocal_presence: f64,
+    pub percussive_energy: f64,
+}
+
+#[napi(object)]
+pub struct JsCustomKeyframe {
+    pub beat_offset: f64,
+    pub value: f64,
+    pub curve: Option<String>,
+}
+
+#[napi(object)]
+pub struct JsCustomLaneEnvelope {
+    pub deck: String,
+    pub target: String,
+    pub keyframes: Vec<JsCustomKeyframe>,
+}
+
+#[napi(object)]
+pub struct JsTransitionAnalysis {
+    pub from_deck: String,
+    pub to_deck: String,
+    pub vocal_clash_score: f64,
+    pub vocal_clash_bars: Vec<u32>,
+    pub bass_clash_score: f64,
+    pub recommended_out_bar: u32,
+    pub recommended_in_bar: u32,
+    pub recommended_key_shift_semitones: i32,
+    pub tempo_delta_bpm: f64,
+    pub recommend_auto_carve: bool,
+    pub rationale: String,
+    pub choreography_lanes: Vec<JsCustomLaneEnvelope>,
+}
+
+#[napi(object)]
 pub struct JsMasterVisualAnalysis {
     pub phase_correlation: f64,
     pub spectrum_db: Float32Array,
@@ -88,6 +130,9 @@ pub struct JsLoadedTrack {
     pub first_beat_sample: f64,
     pub beatgrid_confidence: f64,
     pub phrases: Vec<JsPhraseSegment>,
+    pub acoustic_bars: Vec<JsBarAcousticPoint>,
+    pub optimal_mix_in_bar: u32,
+    pub optimal_mix_out_bar: u32,
 }
 
 pub struct LoadTrackTask {
@@ -132,6 +177,20 @@ impl Task for LoadTrackTask {
             })
             .collect();
 
+        let acoustic_bars = pyr
+            .acoustic_bars
+            .into_iter()
+            .map(|b| JsBarAcousticPoint {
+                bar_index: b.bar_index,
+                start_sample: b.start_sample as f64,
+                end_sample: b.end_sample as f64,
+                rms_db: b.rms_db as f64,
+                sub_bass_energy: b.sub_bass_energy as f64,
+                vocal_presence: b.vocal_presence as f64,
+                percussive_energy: b.percussive_energy as f64,
+            })
+            .collect();
+
         Ok(JsLoadedTrack {
             metadata: JsTrackMetadata {
                 track_id: m.track_id as f64,
@@ -153,6 +212,9 @@ impl Task for LoadTrackTask {
             first_beat_sample: pyr.beatgrid.first_beat_sample as f64,
             beatgrid_confidence: pyr.beatgrid.confidence as f64,
             phrases,
+            acoustic_bars,
+            optimal_mix_in_bar: pyr.optimal_mix_in_bar,
+            optimal_mix_out_bar: pyr.optimal_mix_out_bar,
         })
     }
 }
@@ -229,6 +291,130 @@ impl OpenDjEngine {
             .request_load_track(deck, file_path, shift_override.unwrap_or(false))
             .map_err(|e| NapiError::new(Status::GenericFailure, e.to_string()))?;
         Ok(AsyncTask::new(LoadTrackTask { rx }))
+    }
+
+    /// Asynchronously decodes 4 discrete neural stem files (`drums`, `bass`, `vocals`, `other`)
+    /// onto a deck so `RtDeck` mixes the discrete 4-stem buffers directly.
+    #[napi]
+    pub fn load_track_discrete_stems(
+        &self,
+        deck_id: String,
+        drums_path: String,
+        bass_path: String,
+        vocals_path: String,
+        other_path: String,
+        shift_override: Option<bool>,
+    ) -> NapiResult<AsyncTask<LoadTrackTask>> {
+        let deck = DeckIndex::parse_str(&deck_id).ok_or_else(|| {
+            NapiError::new(
+                Status::InvalidArg,
+                format!("Invalid deckId '{deck_id}' (expected 'A'..'D' or 'deck_a'..'deck_d')"),
+            )
+        })?;
+        let rx = self
+            .inner
+            .request_load_discrete_stems(
+                deck,
+                drums_path,
+                bass_path,
+                vocals_path,
+                other_path,
+                shift_override.unwrap_or(false),
+            )
+            .map_err(|e| NapiError::new(Status::GenericFailure, e.to_string()))?;
+        Ok(AsyncTask::new(LoadTrackTask { rx }))
+    }
+
+    /// Pairwise acoustic clash solver & multi-lane choreography generator between two loaded decks.
+    #[napi]
+    pub fn analyze_deck_transition(
+        &mut self,
+        from_deck: String,
+        to_deck: String,
+        overlap_bars: u32,
+        camelot_from: Option<String>,
+        camelot_to: Option<String>,
+    ) -> NapiResult<JsTransitionAnalysis> {
+        let from_dk = DeckIndex::parse_str(&from_deck).ok_or_else(|| {
+            NapiError::new(Status::InvalidArg, format!("Invalid fromDeck '{from_deck}'"))
+        })?;
+        let to_dk = DeckIndex::parse_str(&to_deck).ok_or_else(|| {
+            NapiError::new(Status::InvalidArg, format!("Invalid toDeck '{to_deck}'"))
+        })?;
+        let res = self.inner.analyze_deck_transition(
+            from_dk,
+            to_dk,
+            overlap_bars,
+            camelot_from.as_deref(),
+            camelot_to.as_deref(),
+        );
+        let choreography_lanes = res
+            .choreography_lanes
+            .into_iter()
+            .map(|l| JsCustomLaneEnvelope {
+                deck: l.deck,
+                target: l.target,
+                keyframes: l
+                    .keyframes
+                    .into_iter()
+                    .map(|k| JsCustomKeyframe {
+                        beat_offset: k.beat_offset,
+                        value: k.value as f64,
+                        curve: k.curve,
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        Ok(JsTransitionAnalysis {
+            from_deck: res.from_deck,
+            to_deck: res.to_deck,
+            vocal_clash_score: res.vocal_clash_score as f64,
+            vocal_clash_bars: res.vocal_clash_bars,
+            bass_clash_score: res.bass_clash_score as f64,
+            recommended_out_bar: res.recommended_out_bar,
+            recommended_in_bar: res.recommended_in_bar,
+            recommended_key_shift_semitones: res.recommended_key_shift_semitones,
+            tempo_delta_bpm: res.tempo_delta_bpm as f64,
+            recommend_auto_carve: res.recommend_auto_carve,
+            rationale: res.rationale,
+            choreography_lanes,
+        })
+    }
+
+    /// Stages multi-lane custom choreography keyframes (`fader`, `eq_*`, `filter`, `stem_*`, `dub_echo_send`)
+    /// into `TransactionManager` and returns the generated `txId`.
+    #[napi]
+    pub fn stage_custom_choreography(
+        &mut self,
+        anchor_deck: String,
+        anchor_bar: u32,
+        duration_bars: u32,
+        summary: String,
+        lanes: Vec<JsCustomLaneEnvelope>,
+    ) -> NapiResult<String> {
+        let dk = DeckIndex::parse_str(&anchor_deck).ok_or_else(|| {
+            NapiError::new(Status::InvalidArg, format!("Invalid anchorDeck '{anchor_deck}'"))
+        })?;
+        let rust_lanes: Vec<CustomLaneEnvelope> = lanes
+            .into_iter()
+            .map(|l| CustomLaneEnvelope {
+                deck: l.deck,
+                target: l.target,
+                keyframes: l
+                    .keyframes
+                    .into_iter()
+                    .map(|k| CustomKeyframe {
+                        beat_offset: k.beat_offset,
+                        value: k.value as f32,
+                        curve: k.curve,
+                    })
+                    .collect(),
+            })
+            .collect();
+        self.inner
+            .stage_custom_choreography(dk, anchor_bar, duration_bars, summary, &rust_lanes)
+            .map_err(|e| NapiError::new(Status::InvalidArg, e.to_string()))
     }
 
     /// Dispatches a real-time engine command (accepts either a structured JS object or JSON string).
@@ -446,6 +632,11 @@ impl OpenDjEngine {
             "recording": {
                 "is_recording": self.inner.is_recording(),
                 "recorded_seconds": self.inner.recorded_seconds(),
+            },
+            "auto_carve": {
+                "enabled": snap.auto_carve.enabled,
+                "active_vocal_duck_db": snap.auto_carve.active_vocal_duck_db,
+                "active_bass_duck_db": snap.auto_carve.active_bass_duck_db,
             },
         }))
     }
