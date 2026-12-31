@@ -126,7 +126,11 @@
       ],
       "category": "AudioVideo",
       "maintainer": "CueDeck Contributors <opensource@cuedeck.studio>",
-      "synopsis": "Real-time Rust DJ mixing, 4-stem isolation, and AI MCP workstation"
+      "synopsis": "Real-time Rust DJ mixing, 4-stem isolation, and AI MCP workstation",
+      "artifactName": "CueDeck-${version}-linux-${arch}.${ext}"
+    },
+    "deb": {
+      "packageName": "cuedeck"
     }
   }
 }
