@@ -253,6 +253,7 @@ export declare class OpenDjEngine {
     summary: string,
     lanes: JsCustomLaneEnvelope[]
   ): string;
+  submitTransitionPlan(planJson: string): boolean;
   dispatchCommand(cmd: EngineCommand | string): void;
   dispatchCommandsBatch(cmds: EngineCommand[] | string): number;
   stageTransaction(tx: Record<string, unknown> | string): Record<string, unknown>;

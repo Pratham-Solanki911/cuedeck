@@ -335,21 +335,81 @@ describe('CueDeck Desktop Booth Physics, Safety Interlocks & Bridge Suite', () =
     expect(deckB.loopOutSample).toBe(deckA.loopOutSample);
   });
 
+function ensureTestTracksDir(): { dir: string; cleanup: () => void } {
+  const repoTracksDir = path.resolve(__dirname, '../../../../../tracks');
+  if (
+    fs.existsSync(path.join(repoTracksDir, 'track1.wav')) &&
+    fs.existsSync(path.join(repoTracksDir, 'track2.wav'))
+  ) {
+    return { dir: repoTracksDir, cleanup: () => {} };
+  }
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cuedeck-tracks-'));
+  const tmpDir = path.join(tmpRoot, 'tracks');
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const sr = 48000;
+  const frames = Math.round(sr * 6.5);
+  const makeTone = (freq: number) => {
+    const l = new Float32Array(frames);
+    const r = new Float32Array(frames);
+    for (let i = 0; i < frames; i++) {
+      const t = i / sr;
+      const env = 0.35 + 0.15 * Math.sin(2 * Math.PI * 2.1 * t);
+      l[i] = env * Math.sin(2 * Math.PI * freq * t);
+      r[i] = env * Math.sin(2 * Math.PI * (freq * 1.002) * t);
+    }
+    return { l, r };
+  };
+  const t1 = makeTone(110);
+  const t2 = makeTone(146.83);
+  const writeWav = (filePath: string, l: Float32Array, r: Float32Array) => {
+    const dataBytes = frames * 4;
+    const buf = Buffer.alloc(44 + dataBytes);
+    buf.write('RIFF', 0, 'ascii');
+    buf.writeUInt32LE(36 + dataBytes, 4);
+    buf.write('WAVE', 8, 'ascii');
+    buf.write('fmt ', 12, 'ascii');
+    buf.writeUInt32LE(16, 16);
+    buf.writeUInt16LE(1, 20);
+    buf.writeUInt16LE(2, 22);
+    buf.writeUInt32LE(sr, 24);
+    buf.writeUInt32LE(sr * 4, 28);
+    buf.writeUInt16LE(4, 32);
+    buf.writeUInt16LE(16, 34);
+    buf.write('data', 36, 'ascii');
+    buf.writeUInt32LE(dataBytes, 40);
+    for (let i = 0; i < frames; i++) {
+      buf.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(l[i] * 32767))), 44 + i * 4);
+      buf.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(r[i] * 32767))), 46 + i * 4);
+    }
+    fs.writeFileSync(filePath, buf);
+  };
+  writeWav(path.join(tmpDir, 'track1.wav'), t1.l, t1.r);
+  writeWav(path.join(tmpDir, 'track2.wav'), t2.l, t2.r);
+  return {
+    dir: tmpDir,
+    cleanup: () => fs.rmSync(tmpRoot, { recursive: true, force: true }),
+  };
+}
+
   it('(i) Real WAV Mipmap Simulation Bridge decodes tracks/*.wav headers & 4-level mipmaps', () => {
-    const tracksDir = path.resolve(__dirname, '../../../../../tracks');
-    const engine = new WavFallbackEngine(tracksDir);
-    const discovered = engine.listTracks();
+    const { dir: tracksDir, cleanup } = ensureTestTracksDir();
+    try {
+      const engine = new WavFallbackEngine(tracksDir);
+      const discovered = engine.listTracks();
 
-    expect(discovered.length).toBeGreaterThanOrEqual(2);
-    expect(discovered[0].fileName).toBe('track1.wav');
-    expect(discovered[1].fileName).toBe('track2.wav');
-    expect(discovered[0].sampleRate).toBe(48000);
+      expect(discovered.length).toBeGreaterThanOrEqual(2);
+      expect(discovered[0].fileName).toBe('track1.wav');
+      expect(discovered[1].fileName).toBe('track2.wav');
+      expect(discovered[0].sampleRate).toBe(48000);
 
-    const pyramid = engine.loadTrackMipmaps('track1');
-    expect(pyramid.levels[128].texelCount).toBeGreaterThan(1000);
-    expect(pyramid.levels[512].texelCount).toBeGreaterThan(250);
-    expect(pyramid.levels[4096].texelCount).toBeGreaterThan(30);
-    expect(pyramid.levels[32768].texelCount).toBeGreaterThan(4);
+      const pyramid = engine.loadTrackMipmaps('track1');
+      expect(pyramid.levels[128].texelCount).toBeGreaterThan(1000);
+      expect(pyramid.levels[512].texelCount).toBeGreaterThan(250);
+      expect(pyramid.levels[4096].texelCount).toBeGreaterThan(30);
+      expect(pyramid.levels[32768].texelCount).toBeGreaterThan(4);
+    } finally {
+      cleanup();
+    }
   });
 
   it('(j) Strict Anti-Slop Tokens & MCP Governance Defaults pass static audit', () => {
@@ -394,37 +454,37 @@ describe('CueDeck Desktop Booth Physics, Safety Interlocks & Bridge Suite', () =
   });
 
   it('(k) IPC Mipmap Safety: WavFallbackEngine allocates standard ArrayBuffers (never SharedArrayBuffer) for track1 & track2', async () => {
-    const tracksDir = path.resolve(__dirname, '../../../../../tracks');
+    const { dir: tracksDir, cleanup } = ensureTestTracksDir();
     const engine = new WavFallbackEngine(tracksDir);
-
-    for (const id of ['track1', 'track2']) {
-      const pyr = engine.loadTrackMipmaps(id);
-      expect(pyr.source).toBe('ipc-wav');
-      for (const lvl of [128, 512, 4096, 32768] as const) {
-        expect(pyr.levels[lvl].buffer).toBeInstanceOf(ArrayBuffer);
-        if (typeof SharedArrayBuffer !== 'undefined') {
-          expect(pyr.levels[lvl].buffer).not.toBeInstanceOf(SharedArrayBuffer);
+    const prevBridge = window.opendjBridge;
+    try {
+      for (const id of ['track1', 'track2']) {
+        const pyr = engine.loadTrackMipmaps(id);
+        expect(pyr.source).toBe('ipc-wav');
+        for (const lvl of [128, 512, 4096, 32768] as const) {
+          expect(pyr.levels[lvl].buffer).toBeInstanceOf(ArrayBuffer);
+          if (typeof SharedArrayBuffer !== 'undefined') {
+            expect(pyr.levels[lvl].buffer).not.toBeInstanceOf(SharedArrayBuffer);
+          }
         }
       }
-    }
 
-    // Verify EngineBridgeClient does NOT silently swallow IPC failures with fake sine waves
-    const prevBridge = window.opendjBridge;
-    window.opendjBridge = {
-      getEngineStatus: () => Promise.resolve(engine.getStatus()),
-      listTracks: () => Promise.resolve(engine.listTracks()),
-      loadTrackMipmaps: () => Promise.reject(new Error('Simulated IPC Clone Failure')),
-      getTelemetrySnapshot: () => new Float64Array(64),
-      onTelemetrySync: () => () => {},
-      dispatchCommand: () => Promise.resolve(),
-    };
-    try {
+      // Verify EngineBridgeClient does NOT silently swallow IPC failures with fake sine waves
+      window.opendjBridge = {
+        getEngineStatus: () => Promise.resolve(engine.getStatus()),
+        listTracks: () => Promise.resolve(engine.listTracks()),
+        loadTrackMipmaps: () => Promise.reject(new Error('Simulated IPC Clone Failure')),
+        getTelemetrySnapshot: () => new Float64Array(64),
+        onTelemetrySync: () => () => {},
+        dispatchCommand: () => Promise.resolve(),
+      };
       const client = new EngineBridgeClient();
       await expect(client.loadTrackMipmaps(STANDALONE_FIXTURE_TRACKS[0])).rejects.toThrow(
         'Simulated IPC Clone Failure',
       );
     } finally {
       window.opendjBridge = prevBridge;
+      cleanup();
     }
   });
 
@@ -1219,7 +1279,7 @@ describe('CueDeck Desktop Booth Physics, Safety Interlocks & Bridge Suite', () =
   });
 
   it('(s) Real Arrange WAV Mixdown bounces genuine RIFF/WAVE file from tracks/*.wav', () => {
-    const tracksDir = path.resolve(__dirname, '../../../../../tracks');
+    const { dir: tracksDir, cleanup } = ensureTestTracksDir();
     const track1 = path.join(tracksDir, 'track1.wav');
     const track2 = path.join(tracksDir, 'track2.wav');
     const outPath = path.join(process.env.TEMP || '/tmp', `cuedeck-test-bounce-${Date.now()}.wav`);
@@ -1247,6 +1307,7 @@ describe('CueDeck Desktop Booth Physics, Safety Interlocks & Bridge Suite', () =
       if (fs.existsSync(outPath)) {
         fs.unlinkSync(outPath);
       }
+      cleanup();
     }
   });
 
@@ -1305,8 +1366,8 @@ describe('CueDeck Desktop Booth Physics, Safety Interlocks & Bridge Suite', () =
     }
   });
 
-  it('(u) Expanded 17-Tool MCP AI DJ & Overdub Suite: acoustic DNA, transition analysis, custom choreography, Auto-Carve, Set Architect, bar seek, key-shift, overdubs & cross-song stem extraction', async () => {
-    expect(MCP_TOOLS_LIST.length).toBe(17);
+  it('(u) Expanded 21-Tool MCP AI DJ, Overdub, Verified Transition & Sur-Taal Suite: acoustic DNA, transition analysis, custom choreography, Auto-Carve, Set Architect, bar seek, key-shift, overdubs, cross-song stem extraction, verified OG transitions & Sur-Taal math', async () => {
+    expect(MCP_TOOLS_LIST.length).toBe(21);
     let carveEnabled = false;
     let keyShifted = 0;
 
@@ -1349,6 +1410,7 @@ describe('CueDeck Desktop Booth Physics, Safety Interlocks & Bridge Suite', () =
       'generate_ai_instrument_overdub',
       'clear_deck_overdub',
       'extract_song_stem_overdub',
+      'plan_verified_og_transition',
     ]) {
       expect(toolNames).toContain(expected);
     }

@@ -22,6 +22,8 @@ import {
   OverdubRuntimeStatus,
   PersistedPreferences,
   PhraseSegment,
+  PlanVerifiedTransitionRequest,
+  PlanVerifiedTransitionResult,
   RecordingResult,
   SetArchitectPlan,
   StemCacheInfo,
@@ -733,6 +735,22 @@ export class EngineBridgeClient {
       return window.opendjBridge.cancelOverdub();
     }
     return { ok: false };
+  }
+
+  public async planVerifiedTransition(
+    req: PlanVerifiedTransitionRequest,
+  ): Promise<PlanVerifiedTransitionResult> {
+    if (
+      typeof window !== 'undefined' &&
+      window.opendjBridge &&
+      typeof window.opendjBridge.planVerifiedTransition === 'function'
+    ) {
+      return window.opendjBridge.planVerifiedTransition(req);
+    }
+    return {
+      ok: false,
+      error: 'Verified transition planner requires Electron desktop runtime.',
+    };
   }
 
   public onOverdubProgress(listener: (ev: OverdubProgressEvent) => void): () => void {

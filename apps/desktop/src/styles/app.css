@@ -3543,6 +3543,30 @@ input[type='checkbox']:checked::before {
   gap: 6px;
 }
 
+.automix-reason-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.automix-verified-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  flex-shrink: 0;
+}
+
+.automix-verified-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background-color: var(--accent-play);
+  flex-shrink: 0;
+}
+
 .automix-reason-text {
   font-size: 12px;
   color: var(--ink-primary);

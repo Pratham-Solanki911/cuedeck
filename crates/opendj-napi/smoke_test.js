@@ -274,6 +274,83 @@ async function main() {
   engine.dispatchCommand({ type: 'clear_overdub', deck: 'deck_a', slot: 0 });
   if (ovFx.temp) { try { fs.unlinkSync(ovFx.filePath); } catch {} }
 
+  // Verify v0.5.0 TransitionPlan JSON submission (lanes + E4/E5 targets + masker check)
+  assert.strictEqual(typeof engine.submitTransitionPlan, 'function', 'submitTransitionPlan must be exported');
+  engine.abortTransaction('node_smoke_tx1');
+  const planJson = JSON.stringify({
+    schema_version: 'cddp-automation/0.2',
+    plan_id: '01SMOKEPLAN00000000000000',
+    anchor_deck: 'DeckA',
+    anchor_bar: 12,
+    technique: 'eq_swap',
+    technique_params: { fade_bars: 8 },
+    lanes: [
+      {
+        deck: 'DeckA',
+        target: 'fader',
+        keyframes: [
+          { beat_offset: 0.0, value: 1.0, curve: 's_curve' },
+          { beat_offset: 16.0, value: 0.0, curve: 's_curve' },
+        ],
+      },
+      {
+        deck: 'DeckB',
+        target: 'fader',
+        keyframes: [
+          { beat_offset: 0.0, value: 0.0, curve: 's_curve' },
+          { beat_offset: 16.0, value: 1.0, curve: 's_curve' },
+        ],
+      },
+      {
+        deck: 'DeckB',
+        target: 'unmask_depth_db',
+        keyframes: [
+          { beat_offset: 0.0, value: 0.0, curve: 'linear' },
+          { beat_offset: 8.0, value: 4.5, curve: 'linear' },
+          { beat_offset: 16.0, value: 0.0, curve: 'linear' },
+        ],
+      },
+      {
+        deck: 'DeckA',
+        target: 'room_send_db',
+        keyframes: [
+          { beat_offset: 0.0, value: -120.0, curve: 'linear' },
+          { beat_offset: 8.0, value: -18.0, curve: 'linear' },
+        ],
+      },
+      {
+        deck: 'DeckA',
+        target: 'tilt_db_per_oct',
+        keyframes: [{ beat_offset: 0.0, value: 1.5, curve: 'linear' }],
+      },
+      {
+        deck: 'DeckA',
+        target: 'mixer.master_glue_threshold_db',
+        keyframes: [{ beat_offset: 0.0, value: -12.0, curve: 'linear' }],
+      },
+      {
+        deck: 'DeckA',
+        target: 'mixer.master_ceiling_dbtp',
+        keyframes: [{ beat_offset: 0.0, value: -1.0, curve: 'linear' }],
+      },
+    ],
+    pre_rendered_maskers: [],
+    bad_mix_report: null,
+  });
+  const planAccepted = engine.submitTransitionPlan(planJson);
+  assert.strictEqual(planAccepted, true, 'submitTransitionPlan must return true');
+  const postPlanSnap = engine.getSnapshot();
+  assert(
+    postPlanSnap.ghost_transactions.some(
+      (t) => typeof t.spec?.summary === 'string' && t.spec.summary.includes('eq_swap')
+    ),
+    'TransitionPlan choreography must appear in ghost_transactions'
+  );
+  assert(
+    postPlanSnap.telemetry.xruns <= maxAllowedXruns,
+    `Expected xruns <= ${maxAllowedXruns} after submitTransitionPlan, got ${postPlanSnap.telemetry.xruns}`
+  );
+
   if (fx1.temp) { try { fs.unlinkSync(fx1.filePath); } catch {} }
   if (fx2.temp) { try { fs.unlinkSync(fx2.filePath); } catch {} }
   console.log('Node .node Addon Smoke Test PASSED!');

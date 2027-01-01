@@ -21,6 +21,8 @@ import {
   OverdubProgressEvent,
   OverdubRuntimeStatus,
   PersistedPreferences,
+  PlanVerifiedTransitionRequest,
+  PlanVerifiedTransitionResult,
   RecordingResult,
   SetArchitectPlan,
   StemCacheInfo,
@@ -286,6 +288,10 @@ const api: OpenDjPreloadApi = {
     ipcRenderer.invoke('opendj:overdub-generate', req),
   cancelOverdub: (): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('opendj:overdub-cancel'),
+  planVerifiedTransition: (
+    req: PlanVerifiedTransitionRequest,
+  ): Promise<PlanVerifiedTransitionResult> =>
+    ipcRenderer.invoke('automix:plan-verified-transition', req),
   onOverdubProgress: (listener: (ev: OverdubProgressEvent) => void): (() => void) => {
     overdubProgressListeners.add(listener);
     return () => {

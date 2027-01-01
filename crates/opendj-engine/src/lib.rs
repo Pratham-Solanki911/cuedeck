@@ -111,7 +111,8 @@ impl OpenDjEngineHandle {
         let frames = config.buffer_frames.clamp(32, 2048);
 
         let (cmd_tx, cmd_rx) = RingBuffer::<RtCommand>::new(4096);
-        let (automation_tx, automation_rx) = RingBuffer::<AutomationBlock>::new(64);
+        // Reduced from 64 → 16 after MAX_COMPILED_SEGMENTS 64→128 bumped AutomationBlock ~3.6 KB; saves ~216 KB RAM.
+        let (automation_tx, automation_rx) = RingBuffer::<AutomationBlock>::new(16);
         let (track_handoff_tx, track_handoff_rx) = RingBuffer::<LoadedDeckAsset>::new(32);
         let (overdub_handoff_tx, overdub_handoff_rx) = RingBuffer::<LoadedOverdubAsset>::new(32);
         let (retire_tx, retire_rx) = RingBuffer::<RetiredAsset>::new(128);
@@ -328,7 +329,7 @@ impl OpenDjEngineHandle {
             anchor_bar,
             summary,
             lanes,
-        );
+        )?;
         self.stage_transaction(tx)?;
         Ok(tx_id)
     }
@@ -554,7 +555,7 @@ impl OpenDjEngineHandle {
             .shared_atomics
             .manual_override_active
             .load(std::sync::atomic::Ordering::Acquire);
-        self.latest_telemetry.human_override_mask = self.human_override.load();
+        self.latest_telemetry.human_override_mask = self.human_override.load_summary_u64();
 
         for d in 0..4 {
             let ph = f64::from_bits(
@@ -1374,6 +1375,74 @@ mod tests {
         assert_eq!(retired_track_count, 1);
         assert_eq!(retired_overdub_count, 1);
         assert!(!core.snapshot_telemetry().decks[0].overdubs[0].loaded);
+    }
+
+    #[test]
+    fn choreography_rejects_unknown_deck_string() {
+        use crate::choreography::{
+            build_custom_choreography_tx, CustomKeyframe, CustomLaneEnvelope,
+        };
+
+        let bad_lanes = vec![CustomLaneEnvelope {
+            deck: "deck_zebra".to_string(),
+            target: "fader".to_string(),
+            keyframes: vec![
+                CustomKeyframe {
+                    beat_offset: 0.0,
+                    value: 0.0,
+                    curve: None,
+                },
+                CustomKeyframe {
+                    beat_offset: 4.0,
+                    value: 1.0,
+                    curve: None,
+                },
+            ],
+        }];
+        let err = build_custom_choreography_tx(
+            "tx_bad_deck".to_string(),
+            DeckIndex::DeckA,
+            4,
+            "Unknown deck rejection".to_string(),
+            &bad_lanes,
+        )
+        .expect_err("unknown deck string must produce ValidationError, no silent deck_a coercion");
+        match err {
+            opendj_dsp::automation::ValidationError::InvalidTarget { target, .. } => {
+                assert_eq!(target, "deck_zebra");
+            }
+            other => panic!("expected InvalidTarget, got {other:?}"),
+        }
+
+        // Positive case: mixed-casing deck string parses cleanly and produces a usable tx.
+        let good_lanes = vec![CustomLaneEnvelope {
+            deck: "DeckB".to_string(),
+            target: "fader".to_string(),
+            keyframes: vec![
+                CustomKeyframe {
+                    beat_offset: 0.0,
+                    value: 0.0,
+                    curve: None,
+                },
+                CustomKeyframe {
+                    beat_offset: 8.0,
+                    value: 1.0,
+                    curve: None,
+                },
+            ],
+        }];
+        let tx = build_custom_choreography_tx(
+            "tx_good_deck".to_string(),
+            DeckIndex::DeckA,
+            4,
+            "Mixed casing accepted".to_string(),
+            &good_lanes,
+        )
+        .expect("DeckB casing must parse");
+        assert!(tx
+            .envelopes
+            .iter()
+            .any(|e| e.target == "deck_b.fader"));
     }
 
     #[test]

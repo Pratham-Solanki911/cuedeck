@@ -1,6 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { engineBridge, STANDALONE_FIXTURE_TRACKS } from './bridge/engineClient';
-import { DeckId, TrackMetadata, TrackMipmapPyramid } from './bridge/types';
+import {
+  DeckId,
+  PlanVerifiedTransitionResult,
+  TrackMetadata,
+  TrackMipmapPyramid,
+} from './bridge/types';
 import {
   BoothEngineState,
   BoothStore,
@@ -164,8 +169,16 @@ export const App: React.FC = () => {
       const action = String(cmd.action ?? '');
       if (action === 'load_track') {
         const dk = cmd.deck as DeckId;
-        const found = tracksRef.current.find((t) => t.id === cmd.trackId);
-        if (found) store.loadTrackToDeck(dk, found, false);
+        const payloadTrack = cmd.track as TrackMetadata | undefined;
+        const found =
+          tracksRef.current.find((t) => t.id === cmd.trackId) ??
+          (payloadTrack && payloadTrack.id ? payloadTrack : undefined);
+        if (found) {
+          if (!tracksRef.current.some((t) => t.id === found.id)) {
+            setTracks((prev) => [...prev, found]);
+          }
+          store.loadTrackToDeck(dk, found, false);
+        }
       } else if (action === 'set_mixer_params') {
         const dk = (cmd.deck as DeckId) ?? 'A';
         if (typeof cmd.channelFader === 'number') store.setDeckMixerParam(dk, 'channelFader', cmd.channelFader);
@@ -214,6 +227,11 @@ export const App: React.FC = () => {
         store.approveGhostTransition();
       } else if (action === 'abort_ghost') {
         store.abortGhostTransition();
+      } else if (action === 'verified_transition_planned') {
+        const result = cmd.result as PlanVerifiedTransitionResult | undefined;
+        if (result) {
+          store.setVerifiedTransitionPlan(result);
+        }
       }
     });
     return () => {

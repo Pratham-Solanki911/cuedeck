@@ -6,7 +6,7 @@
     <title>CueDeck Documentation: Real-Time Rust DJ Engine and MCP Studio</title>
     <meta
       name="description"
-      content="Official documentation for CueDeck v0.4.1: AutoMix home player, From Another Song cross-song stem extraction, AI Bandmate guitar and drum overdubs, 4 GB / 6 GB GPU layer-streaming, and 17-tool MCP studio."
+      content="Official documentation for CueDeck v0.5.0: Decision-Gated OG DJ transitions (R1-R4), Sur-Taal mathematical refusal gates, 10-stage Same-Room Rust master chain, 15-metric psychoacoustic quality gate, AI Bandmate overdubs, and 21-tool MCP studio."
     />
     <link rel="stylesheet" href="./styles.css" />
     <script defer src="./app.js"></script>
@@ -47,7 +47,7 @@
           </svg>
           <div>
             <div class="brand-title">CueDeck</div>
-            <div class="brand-version">v0.4.1 Documentation</div>
+            <div class="brand-version">v0.5.0 Documentation</div>
           </div>
         </a>
 
@@ -78,11 +78,12 @@
           <h1>CueDeck Documentation</h1>
           <p class="lead">
             Drop in MP3, WAV, FLAC, OGG, or M4A tracks (or auto-load <code>~/Music</code>), click
-            <strong>Play AutoMix</strong>, add <strong>AI Bandmate Electric Guitar or Drum Beat
-            Overdubs</strong> or extract stems <strong>From Another Song</strong> locked to key and
-            BPM, pick a Mix Vibe, or steer transitions with Claude, ChatGPT, Gemini, or local
-            Ollama. Switch to <strong>Library</strong>, <strong>Studio</strong>, or
-            <strong>Pro Decks</strong> whenever you want manual control.
+            <strong>Play AutoMix</strong> for decision-gated transitions verified across
+            <code>15</code> psychoacoustic metrics, add <strong>AI Bandmate Electric Guitar or Drum
+            Beat Overdubs</strong> or extract stems <strong>From Another Song</strong>, or steer
+            mixes with Claude, ChatGPT, Gemini, or local Ollama. Switch to
+            <strong>Library</strong>, <strong>Studio</strong>, or <strong>Pro Decks</strong>
+            whenever you want manual control.
           </p>
 
           <div class="hero-banner">
@@ -111,12 +112,12 @@
               <div class="spec-value">2.67&nbsp;ms (128&nbsp;frames / 48&nbsp;kHz)</div>
             </div>
             <div class="spec-cell">
-              <div class="spec-label">Real-Time Heap Budget</div>
-              <div class="spec-value">100,000&nbsp;callbacks / 0&nbsp;allocations</div>
+              <div class="spec-label">Median WASAPI Callback</div>
+              <div class="spec-value">98&nbsp;&micro;s (0&nbsp;allocations)</div>
             </div>
             <div class="spec-cell">
-              <div class="spec-label">Master Loudness &amp; Ceiling</div>
-              <div class="spec-value">BS.1770-4 / -1.0&nbsp;dBTP</div>
+              <div class="spec-label">Quality Gate &amp; Master Bus</div>
+              <div class="spec-value">15&nbsp;metrics / -1.0&nbsp;dBTP</div>
             </div>
             <div class="spec-cell">
               <div class="spec-label">4 GB GPU Layer-Streaming Peak</div>
@@ -128,17 +129,17 @@
           <p>
             Download the native installer for your operating system from
             <a href="https://github.com/Pratham-Solanki911/cuedeck/releases/latest">GitHub Releases</a>:
-            Windows <code>CueDeck-Setup-0.4.1.exe</code> (NSIS installer) or
-            <code>CueDeck-0.4.1-win.zip</code> (portable ZIP), macOS
-            <code>CueDeck-0.4.1-arm64.dmg</code> or <code>CueDeck-0.4.1-arm64-mac.zip</code>, or
-            Linux <code>CueDeck-0.4.1.AppImage</code> and <code>cuedeck_0.4.1_amd64.deb</code>.
+            Windows <code>CueDeck-Setup-0.5.0.exe</code> (NSIS installer), macOS
+            <code>CueDeck-0.5.0-arm64.dmg</code>, or Linux
+            <code>CueDeck-0.5.0.AppImage</code> and <code>cuedeck_0.5.0_amd64.deb</code>.
           </p>
 
           <h3>macOS Installation (Apple Silicon &amp; Intel)</h3>
           <p>
             Open-source CueDeck macOS builds are ad-hoc signed rather than paid Apple Developer ID
-            notarized, so browser downloads carry macOS quarantine metadata. Install directly from
-            Terminal without Gatekeeper quarantine:
+            notarized, so downloads via Brave, Safari, or Chrome carry macOS quarantine metadata
+            and Gatekeeper may say <code>"CueDeck.app" is damaged and can't be opened</code>.
+            Install directly from Terminal without Gatekeeper quarantine:
           </p>
           <div class="code-block">
             <div class="code-header">
@@ -213,27 +214,27 @@
             <a class="route-card" href="./user-guide.html">
               <h3 class="route-card-title">Listeners, Overdubs &amp; Pro Decks</h3>
               <p class="route-card-desc">
-                Start with AutoMix (Play AutoMix, 4 Mix Vibes, + Add Guitar / Drums, From Another
-                Song stem extraction), then explore Studio exports and Pro Decks manual mixing.
+                Start with AutoMix (Play AutoMix, Verified Smooth transition badges, 4 Mix Vibes,
+                + Add Guitar / Drums, From Another Song), then explore Studio and Pro Decks.
               </p>
               <span class="route-card-meta">Open User Guide</span>
             </a>
 
             <a class="route-card" href="./ai-mcp.html">
-              <h3 class="route-card-title">AI Co-Pilot &amp; 17-Tool MCP</h3>
+              <h3 class="route-card-title">AI Co-Pilot &amp; 21-Tool MCP</h3>
               <p class="route-card-desc">
-                Steer mixes, overdubs, and cross-song stem extractions with the built-in AI Co-Pilot
-                or 1-click install the 17-tool MCP server.
+                Steer mixes, verified OG transitions (<code>plan_verified_og_transition</code>),
+                Sur-Taal mashup verification, and overdubs with the AI Co-Pilot or 1-click install
+                the 21-tool MCP server.
               </p>
               <span class="route-card-meta">Open AI and MCP Reference</span>
             </a>
 
             <a class="route-card" href="./architecture-dsp.html">
-              <h3 class="route-card-title">Systems, GPU Streaming &amp; DSP</h3>
+              <h3 class="route-card-title">Systems, Psychoacoustics &amp; DSP</h3>
               <p class="route-card-desc">
-                Inspect the 4-thread wait-free ring topology, From Another Song phase-locked
-                vocoder, 4-stage AI Bandmate pipeline (6 GB fast FP16 vs. 4 GB layer-streaming),
-                and Cross-Deck Auto-Carve math.
+                Inspect R1 to R4 collision gates, 7-technique transition routing, 10-stage
+                Same-Room Rust master chain, 15-metric quality gate, and 4 GB GPU streaming.
               </p>
               <span class="route-card-meta">Open Architecture and DSP</span>
             </a>

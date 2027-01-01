@@ -19,12 +19,19 @@ import {
   testAiProviderConnection,
 } from './aiAgent';
 import {
+  analyzeTrackSurTaal,
+  auditMashupSurTaal,
+  buildVerifiedMashup,
   cancelActiveOverdub,
+  expandSafeUserOverdubCommand,
   generateOverdubStem,
   getOverdubRuntimeStatus,
   installNeuralOverdubRuntime,
+  isUserOverdubSlot,
   overdubRegistry,
+  planVerifiedTransition,
   probeDonorAudioFileAsync,
+  USER_OVERDUB_SLOT_MAX,
 } from './overdubManager';
 import { installMcpClientConfig, listExternalMcpClients } from './mcpInstaller';
 import {
@@ -57,6 +64,8 @@ import {
   OverdubProgressEvent,
   OverdubSlotTelemetry,
   PersistedPreferences,
+  PlanVerifiedTransitionRequest,
+  PlanVerifiedTransitionResult,
   RecordingResult,
   SetArchitectPlan,
   StemCacheInfo,
@@ -206,6 +215,7 @@ interface NativeOpenDjEngine {
     summary: string,
     lanes: JsCustomLaneEnvelope[],
   ) => string;
+  submitTransitionPlan?: (planJson: string) => unknown;
   pollVisualAnalysis?: () => {
     phaseCorrelation: number;
     spectrumDb: Float32Array;
@@ -928,6 +938,10 @@ function pollNativeTelemetry(): {
     if (rawSnapOverdubs) {
       for (const o of rawSnapOverdubs) {
         const slotNum = Number(o.slot ?? 0);
+        // Slots 4..5 are engine-managed PreRenderedMasker assets (submitTransitionPlan); never touch/clear them here
+        if (!isUserOverdubSlot(slotNum)) {
+          continue;
+        }
         const slotKey = `${deckId}:${slotNum}`;
         if (!o.loaded) {
           clearedOverdubSlots.delete(slotKey);
@@ -1215,15 +1229,15 @@ function normalizeIncomingCommand(
     }
   } else if (cmd.type === 'clear_overdub') {
     const dk = fromRustDeck(cmd.deck);
-    if (dk) {
-      const sl = Number(cmd.slot ?? 0);
+    const sl = Number(cmd.slot ?? 0);
+    if (dk && isUserOverdubSlot(sl)) {
       clearedOverdubSlots.set(`${dk}:${sl}`, Date.now());
       overdubRegistry.clearSlot(dk, sl);
     }
   } else if (cmd.type === 'clear_all_overdubs') {
     const dk = fromRustDeck(cmd.deck);
     if (dk) {
-      for (let s = 0; s < 4; s++) clearedOverdubSlots.set(`${dk}:${s}`, Date.now());
+      for (let s = 0; s <= USER_OVERDUB_SLOT_MAX; s++) clearedOverdubSlots.set(`${dk}:${s}`, Date.now());
       overdubRegistry.clearDeck(dk);
     }
   }
@@ -1538,7 +1552,9 @@ function registerIpcHandlers(): void {
       throw new Error(`Track not found: ${trackId}`);
     }
     overdubRegistry.clearDeck(deckId);
-    for (let s = 0; s < 4; s++) clearedOverdubSlots.set(`${deckId}:${s}`, Date.now());
+    for (let s = 0; s <= USER_OVERDUB_SLOT_MAX; s++) {
+      clearedOverdubSlots.set(`${deckId}:${s}`, Date.now());
+    }
 
     if (nativeEngine) {
       const loaded = await nativeEngine.loadTrack(
@@ -1798,8 +1814,10 @@ function registerIpcHandlers(): void {
     for (const rawCmd of rawCmds) {
       if (!rawCmd || typeof rawCmd !== 'object') continue;
       const cmd = normalizeIncomingCommand(rawCmd as Record<string, unknown>);
-      ghostOverrideTracker.onCommand(cmd);
-      normalizedBatch.push(cmd);
+      for (const safeCmd of expandSafeUserOverdubCommand(cmd)) {
+        ghostOverrideTracker.onCommand(safeCmd);
+        normalizedBatch.push(safeCmd);
+      }
     }
     if (!nativeEngine || normalizedBatch.length === 0) return;
     if (typeof nativeEngine.dispatchCommandsBatch === 'function') {
@@ -1814,9 +1832,11 @@ function registerIpcHandlers(): void {
   ipcMain.handle('opendj:command', (_event, rawCmd: Record<string, unknown>): void => {
     if (!rawCmd) return;
     const cmd = normalizeIncomingCommand(rawCmd);
-    ghostOverrideTracker.onCommand(cmd);
-    if (nativeEngine) {
-      nativeEngine.dispatchCommand(cmd);
+    for (const safeCmd of expandSafeUserOverdubCommand(cmd)) {
+      ghostOverrideTracker.onCommand(safeCmd);
+      if (nativeEngine) {
+        nativeEngine.dispatchCommand(safeCmd);
+      }
     }
   });
 
@@ -2064,6 +2084,9 @@ function registerIpcHandlers(): void {
 
   function clearOverdubInternal(deckId: DeckId, slot?: number): { ok: boolean } {
     if (typeof slot === 'number') {
+      if (!isUserOverdubSlot(slot)) {
+        return { ok: false };
+      }
       clearedOverdubSlots.set(`${deckId}:${slot}`, Date.now());
       overdubRegistry.clearSlot(deckId, slot);
       nativeEngine?.dispatchCommand({
@@ -2072,15 +2095,68 @@ function registerIpcHandlers(): void {
         slot,
       });
     } else {
-      for (let s = 0; s < 4; s++) clearedOverdubSlots.set(`${deckId}:${s}`, Date.now());
+      for (let s = 0; s <= USER_OVERDUB_SLOT_MAX; s++) {
+        clearedOverdubSlots.set(`${deckId}:${s}`, Date.now());
+        nativeEngine?.dispatchCommand({
+          type: 'clear_overdub',
+          deck: toRustDeck(deckId),
+          slot: s,
+        });
+      }
       overdubRegistry.clearDeck(deckId);
-      nativeEngine?.dispatchCommand({
-        type: 'clear_all_overdubs',
-        deck: toRustDeck(deckId),
-      });
     }
     broadcastTelemetryNow();
     return { ok: true };
+  }
+
+  async function planVerifiedTransitionInternal(
+    req: PlanVerifiedTransitionRequest,
+  ): Promise<PlanVerifiedTransitionResult> {
+    const trackA =
+      (req.trackAId ? fallbackEngine.getTrackById(req.trackAId) : null) ??
+      resolveDeckTrack('A');
+    const trackB =
+      (req.trackBId ? fallbackEngine.getTrackById(req.trackBId) : null) ??
+      resolveDeckTrack('B');
+    const trackAPath = req.trackAPath?.trim() || trackA?.filePath || '';
+    const trackBPath = req.trackBPath?.trim() || trackB?.filePath || '';
+
+    const res = await planVerifiedTransition({
+      trackAPath,
+      trackBPath,
+      anchorBar: req.anchorBar,
+      anchorDeck: req.anchorDeck,
+    });
+    if (!res.ok || !res.transition_plan) {
+      return res;
+    }
+
+    let appliedToEngine = false;
+    const shouldApply = req.applyToEngine !== false;
+    const gatePassed = res.bad_mix_report?.passed !== false;
+    if (shouldApply && (gatePassed || req.forceApply)) {
+      if (nativeEngine && typeof nativeEngine.submitTransitionPlan === 'function') {
+        try {
+          nativeEngine.submitTransitionPlan(JSON.stringify(res.transition_plan));
+          appliedToEngine = true;
+          broadcastTelemetryNow();
+        } catch (err) {
+          return {
+            ...res,
+            ok: false,
+            appliedToEngine: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+    }
+
+    const finalResult: PlanVerifiedTransitionResult = {
+      ...res,
+      appliedToEngine,
+    };
+    sendUiCmd({ action: 'verified_transition_planned', result: finalResult });
+    return finalResult;
   }
 
   const mcpRuntimeCtx: McpRuntimeContext = {
@@ -2108,10 +2184,33 @@ function registerIpcHandlers(): void {
       if (!d) return false;
       return Boolean(d.onAirLocked);
     },
-    loadTrackToDeck: async (deckId, trackId) => {
+    loadTrackToDeck: async (deckId, trackIdOrPath) => {
       try {
-        await loadDeckTrackInternal(deckId, trackId, false);
-        sendUiCmd({ action: 'load_track', deck: deckId, trackId });
+        let resolvedId = trackIdOrPath;
+        if (!fallbackEngine.getTrackById(resolvedId)) {
+          const byPath = fallbackEngine
+            .listTracks()
+            .find(
+              (t) =>
+                path.resolve(t.filePath).toLowerCase() ===
+                path.resolve(trackIdOrPath).toLowerCase(),
+            );
+          if (byPath) {
+            resolvedId = byPath.id;
+          } else if (fs.existsSync(trackIdOrPath) && fs.statSync(trackIdOrPath).isFile()) {
+            const added = fallbackEngine.addImportedPaths([trackIdOrPath]);
+            if (added.length > 0) {
+              resolvedId = added[0].id;
+            }
+          }
+        }
+        const loaded = await loadDeckTrackInternal(deckId, resolvedId, false);
+        sendUiCmd({
+          action: 'load_track',
+          deck: deckId,
+          trackId: resolvedId,
+          track: loaded.track,
+        });
         return { ok: true };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -2290,6 +2389,10 @@ function registerIpcHandlers(): void {
     },
     generateOverdub: async (req) => generateAndLoadOverdubInternal(req),
     clearOverdub: (deckId, slot) => clearOverdubInternal(deckId, slot),
+    planVerifiedTransition: async (req) => planVerifiedTransitionInternal(req),
+    analyzeTrackSurTaal: async (req) => analyzeTrackSurTaal(req),
+    auditMashupSurTaal: async (req) => auditMashupSurTaal(req),
+    buildVerifiedMashup: async (req) => buildVerifiedMashup(req),
     onAuditEntry: (entry) => {
       if (activeWindow && !activeWindow.isDestroyed() && !activeWindow.webContents.isDestroyed()) {
         activeWindow.webContents.send('opendj:mcp-audit', entry);
@@ -2484,6 +2587,13 @@ function registerIpcHandlers(): void {
     return { ok: cancelActiveOverdub() };
   });
 
+  ipcMain.handle(
+    'automix:plan-verified-transition',
+    async (_event, req: PlanVerifiedTransitionRequest): Promise<PlanVerifiedTransitionResult> => {
+      return planVerifiedTransitionInternal(req ?? {});
+    },
+  );
+
   ipcMain.handle('opendj:run-demucs-stems', async (_event, trackId: string) => {
     const trk = fallbackEngine.getTrackById(trackId);
     if (!trk) return { ok: false, message: 'Track not found.' };
@@ -2586,9 +2696,9 @@ function buildNativeApplicationMenu(): void {
             void dialog.showMessageBox(win as BrowserWindow, {
               type: 'info',
               title: 'About CueDeck',
-              message: 'CueDeck v0.4.1',
+              message: 'CueDeck v0.5.0',
               detail:
-                'Effortless AI AutoMix Player, AI Bandmate Overdubs, Cross-Song Stem Injection & Real-Time Rust Mixing Studio\n\nLicense: MIT OR Apache-2.0\nhttps://github.com/Pratham-Solanki911/cuedeck',
+                'Effortless AI AutoMix Player, AI Bandmate Overdubs, Psychoacoustic Verified Transitions & Real-Time Rust Mixing Studio\n\nLicense: MIT OR Apache-2.0\nhttps://github.com/Pratham-Solanki911/cuedeck',
               icon: iconImg && !iconImg.isEmpty() ? iconImg : undefined,
               buttons: ['OK'],
             });
@@ -2659,6 +2769,7 @@ void app.whenReady().then(() => {
   registerIpcHandlers();
   buildNativeApplicationMenu();
   createMainWindow();
+  void getOverdubRuntimeStatus(false);
   setTimeout(() => {
     void scanUserMusicLibraryAsync();
   }, 50);

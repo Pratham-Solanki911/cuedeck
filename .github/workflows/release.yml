@@ -60,7 +60,34 @@ jobs:
         working-directory: apps/desktop
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.CSC_LINK != '' && 'true' || 'false' }}
-        run: npx --no-install electron-builder --mac dmg zip --publish never
+          HAS_CSC_LINK: ${{ secrets.CSC_LINK != '' && '1' || '0' }}
+        run: |
+          if [ "$HAS_CSC_LINK" = "1" ]; then
+            npx --no-install electron-builder --mac dmg zip -c.mac.identity= --publish never
+          else
+            npx --no-install electron-builder --mac dmg zip --publish never
+          fi
+
+      - name: Verify packaged macOS app signature inside archive
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop
+        run: |
+          set -euo pipefail
+          ZIP_PATH="$(find release -maxdepth 1 -name '*-mac.zip' | head -n 1)"
+          if [ -z "$ZIP_PATH" ]; then
+            echo "Error: macOS release .zip not found in apps/desktop/release" >&2
+            exit 1
+          fi
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+          ditto -xk "$ZIP_PATH" "$VERIFY_DIR"
+          APP_PATH="$(find "$VERIFY_DIR" -maxdepth 2 -name 'CueDeck.app' -type d | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: CueDeck.app missing from $ZIP_PATH" >&2
+            exit 1
+          fi
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          codesign -dv --verbose=2 "$APP_PATH" 2>&1 || true
 
       - name: Package Linux release (AppImage + DEB)
         if: runner.os == 'Linux'
@@ -71,6 +98,26 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           overwrite_files: true
+          body: |
+            ## CueDeck Release
+
+            ### macOS Installation (Apple Silicon & Intel)
+
+            Open-source CueDeck macOS builds are ad-hoc signed rather than paid Apple Developer ID notarized. If you download the `.dmg` or `.zip` via Brave, Safari, or Chrome, macOS Gatekeeper attaches browser quarantine and may say `"CueDeck.app" is damaged and can't be opened`.
+
+            Install directly from Terminal without quarantine:
+
+            ```bash
+            curl -fsSL https://pratham-solanki911.github.io/cuedeck/install.sh | bash
+            ```
+
+            Or, if you already copied `CueDeck.app` from the `.dmg` to `/Applications`, clear browser quarantine once:
+
+            ```bash
+            xattr -cr /Applications/CueDeck.app
+            ```
+
+            Documentation: https://pratham-solanki911.github.io/cuedeck/
           files: |
             apps/desktop/release/*.exe
             apps/desktop/release/*.zip

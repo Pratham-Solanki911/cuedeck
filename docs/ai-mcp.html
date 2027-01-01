@@ -6,7 +6,7 @@
     <title>AI and MCP Bridge: CueDeck Documentation</title>
     <meta
       name="description"
-      content="Built-in multi-provider tool-calling DJ Co-Pilot, 1-click MCP client auto-installer, and 17-tool cuedeck-mcp API reference for CueDeck v0.4.1."
+      content="Built-in multi-provider tool-calling DJ Co-Pilot, 1-click MCP client auto-installer, and 21-tool cuedeck-mcp API reference for CueDeck v0.5.0."
     />
     <link rel="stylesheet" href="./styles.css" />
     <script defer src="./app.js"></script>
@@ -47,7 +47,7 @@
           </svg>
           <div>
             <div class="brand-title">CueDeck</div>
-            <div class="brand-version">v0.4.1 Documentation</div>
+            <div class="brand-version">v0.5.0 Documentation</div>
           </div>
         </a>
 
@@ -61,7 +61,7 @@
             <a class="nav-sub-link" href="#copilot-agent">Multi-Provider DJ Agent</a>
             <a class="nav-sub-link" href="#capability-scopes">Scopes and On-Air Lock</a>
             <a class="nav-sub-link" href="#client-configs">1-Click Client Installer</a>
-            <a class="nav-sub-link" href="#api-spec">17-Tool MCP Specification</a>
+            <a class="nav-sub-link" href="#api-spec">21-Tool MCP Specification</a>
           </div>
           <a class="nav-link" href="./architecture-dsp.html">Architecture and DSP</a>
           <a class="nav-link" href="./contributing.html">Contributing</a>
@@ -80,7 +80,7 @@
           <p class="lead">
             Built-in multi-provider tool-calling DJ Agent (<code>electron/aiAgent.ts</code>),
             1-click external client auto-installer (<code>electron/mcpInstaller.ts</code>), and
-            17-tool loopback JSON-RPC 2.0 MCP server (<code>cuedeck-mcp</code> at
+            21-tool loopback JSON-RPC 2.0 MCP server (<code>cuedeck-mcp</code> at
             <code>http://127.0.0.1:49200/mcp</code>).
           </p>
 
@@ -104,13 +104,16 @@
           </p>
           <ol>
             <li>
-              <strong>Stage (<code>STAGED</code>):</strong> Calling <code>stage_ghost_transition</code>
-              or <code>stage_custom_ghost_choreography</code> validates the plan inside Rust
-              <code>TransactionManager</code>, clamps every lane with
+              <strong>Stage (<code>STAGED</code>):</strong> Calling <code>stage_ghost_transition</code>,
+              <code>stage_custom_ghost_choreography</code>, or
+              <code>plan_verified_og_transition</code> (with <code>apply_to_engine: true</code>)
+              validates the plan inside Rust <code>TransactionManager</code>, clamps every lane with
               <code>ParamLane::clamp_safe</code>, checks collisions across up to <code>8</code>
-              concurrent transactions, and compiles up to <code>64</code> piecewise segments across
-              <code>10</code> lanes into an <code>AutomationBlock</code> rendered as a dashed
-              Violet-Orchid preview curve without changing live audio.
+              concurrent transactions, and compiles up to <code>128</code> piecewise segments
+              (<code>MAX_COMPILED_SEGMENTS = 128</code>) across <code>10</code> primary transition
+              lanes plus unmasking, room send, tilt, and master lanes into an
+              <code>AutomationBlock</code> rendered as a dashed Violet-Orchid preview curve without
+              changing live audio.
             </li>
             <li>
               <strong>Approve (<code>ARMED</code>):</strong> Pressing <kbd>Enter</kbd> locally (or
@@ -121,9 +124,9 @@
             </li>
             <li>
               <strong>Human Physical Override (<code>HumanOverrideBitmask</code>):</strong> Touching
-              any hardware or UI fader, EQ knob, filter, or crossfader sets its bit in an
-              <code>AtomicU64</code> visible to Thread 1 within <code>2.67 ms</code>, yielding that
-              lane to the human with a <code>5 ms</code> click-free crossfade
+              any hardware or UI fader, EQ knob, filter, or crossfader sets its bit in a 128-bit
+              <code>[AtomicU64; 2]</code> word pair visible to Thread 1 within <code>2.67 ms</code>,
+              yielding that lane to the human with a <code>5 ms</code> click-free crossfade
               (<code>TxYieldedToHuman</code>).
             </li>
             <li>
@@ -199,7 +202,7 @@
                 <tr>
                   <td><code>read_library_and_analysis</code></td>
                   <td><code>ON</code></td>
-                  <td><code>list_library_tracks</code>, <code>get_track_acoustic_dna</code>, <code>analyze_transition_compatibility</code>, <code>architect_full_set_mix</code></td>
+                  <td><code>list_library_tracks</code>, <code>get_track_acoustic_dna</code>, <code>analyze_transition_compatibility</code>, <code>architect_full_set_mix</code>, <code>analyze_track_sur_taal</code>, <code>audit_mashup_sur_taal</code></td>
                 </tr>
                 <tr>
                   <td><code>read_live_telemetry</code></td>
@@ -209,7 +212,7 @@
                 <tr>
                   <td><code>stage_ghost_curves_and_crates</code></td>
                   <td><code>ON</code></td>
-                  <td><code>stage_ghost_transition</code>, <code>stage_custom_ghost_choreography</code>, <code>generate_ai_instrument_overdub</code>, <code>extract_song_stem_overdub</code>, <code>clear_deck_overdub</code></td>
+                  <td><code>stage_ghost_transition</code>, <code>stage_custom_ghost_choreography</code>, <code>plan_verified_og_transition</code>, <code>build_verified_mashup</code>, <code>generate_ai_instrument_overdub</code>, <code>extract_song_stem_overdub</code>, <code>clear_deck_overdub</code></td>
                 </tr>
                 <tr>
                   <td><code>control_live_transport_and_mixer</code></td>
@@ -316,7 +319,7 @@ env = { CUEDECK_ENDPOINT = "http://127.0.0.1:49200/mcp" }</code></pre>
 }</code></pre>
           </div>
 
-          <h2 id="api-spec">MCP Resource and 17-Tool Specification</h2>
+          <h2 id="api-spec">MCP Resource and 21-Tool Specification</h2>
 
           <h3>Resource</h3>
           <ul>
@@ -329,8 +332,8 @@ env = { CUEDECK_ENDPOINT = "http://127.0.0.1:49200/mcp" }</code></pre>
             </li>
           </ul>
 
-          <h3>17 Tools</h3>
-          <div class="table-wrap" tabindex="0" role="region" aria-label="17-Tool MCP Specification">
+          <h3>21 Tools</h3>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="21-Tool MCP Specification">
             <table>
               <thead>
                 <tr>
@@ -413,7 +416,7 @@ env = { CUEDECK_ENDPOINT = "http://127.0.0.1:49200/mcp" }</code></pre>
                 <tr>
                   <td><code>generate_ai_instrument_overdub</code></td>
                   <td><code>deck</code> (<code>A..D</code>), <code>instrument</code> (<code>electric_guitar</code>, <code>drums</code>, <code>guitar_and_drums</code>), <code>startBar</code>, <code>durationBars</code> (<code>8</code> or <code>16</code>), <code>mode</code> (<code>instant_dsp</code>, <code>fast_6gb</code>, <code>stream_4gb</code>, <code>mps_fp16</code>, <code>cpu</code>)</td>
-                  <td>Generates a vocal-tone and chord-conditioned Electric Guitar or Drum Beat backing part into one of up to <code>4</code> deck overdub slots (<code>MAX_OVERDUB_SLOTS = 4</code>).</td>
+                  <td>Generates a vocal-tone and chord-conditioned Electric Guitar or Drum Beat backing part into one of <code>4</code> user deck slots (<code>0..3</code> inside <code>MAX_OVERDUB_SLOTS = 6</code>).</td>
                 </tr>
                 <tr>
                   <td><code>extract_song_stem_overdub</code></td>
@@ -424,6 +427,26 @@ env = { CUEDECK_ENDPOINT = "http://127.0.0.1:49200/mcp" }</code></pre>
                   <td><code>clear_deck_overdub</code></td>
                   <td><code>deck</code> (<code>A..D</code>), optional <code>slotIndex</code> (<code>0..3</code>)</td>
                   <td>Clears a specific region overdub slot or all overdub slots on the target deck.</td>
+                </tr>
+                <tr>
+                  <td><code>plan_verified_og_transition</code></td>
+                  <td><code>track_a_path</code>, <code>track_b_path</code>, <code>track_a_id</code>, <code>track_b_id</code>, <code>anchor_bar</code> (<code>&gt;= 1</code>), <code>anchor_deck</code> (<code>A</code> or <code>B</code>), <code>apply_to_engine</code>, <code>force_apply</code></td>
+                  <td>Runs <code>R1</code> to <code>R4</code> collision gates, routes one of <code>7</code> gap-appropriate OG DJ techniques, evaluates the <code>15</code>-metric <code>BadMixReport</code> psychoacoustic gate, and optionally submits the verified plan (<code>128</code> segments, masker slots <code>4..5</code>) to Rust.</td>
+                </tr>
+                <tr>
+                  <td><code>analyze_track_sur_taal</code></td>
+                  <td><code>track_path</code> (required), optional <code>vocals_path</code>, <code>bpm_hint</code> (<code>40</code> to <code>260</code>), <code>is_vocal_stem</code></td>
+                  <td>Runs pure-math Law T1 analysis: physical <code>&lt; 150 Hz</code> kick transients, 4-beat <code>Sam</code> downbeats, per-bar <code>theka_lock</code>, <code>is_alap</code>, <code>has_instrumental_lead</code> (<code>850</code> to <code>3,800 Hz</code> Mid), <code>adhara_swara</code>, detected raga/tala, <code>percussive_bleed_ratio</code>, and breath-bounded <code>mukhra</code> phrases.</td>
+                </tr>
+                <tr>
+                  <td><code>audit_mashup_sur_taal</code></td>
+                  <td>Optional <code>mashup_wav_path</code>, <code>plan_json_path</code>, <code>host_master_path</code>, <code>host_vocals_path</code></td>
+                  <td>Audits mashup audio and plan geometry against hard Sur-Taal vetoes (<code>ALAP_VIOLATION</code>, <code>SAM_TAAL_DRIFT</code>, <code>VIVADI_SWARA_CLASH</code>, <code>CHOIR_VIVADI_KEY_CLASH</code>, <code>NYASA_SUR_DRIFT</code>, <code>RAP_STRETCH_EXCEEDED</code>, <code>MELODIC_STRETCH_EXCEEDED</code>, <code>INSTRUMENTAL_LEAD_COLLISION</code>, <code>STEM_PERCUSSION_BLEED</code>, <code>SYLLABLE_CHOP</code>, <code>MUKHRA_SYLLABLE_CHOP</code>, <code>ORPHAN_HOST_CHOP</code>, <code>DUAL_GAYAK_BLEED</code>).</td>
+                </tr>
+                <tr>
+                  <td><code>build_verified_mashup</code></td>
+                  <td>Either <code>host_master_path</code> plus <code>donor_specs</code>, or <code>track_pool</code> (<code>&gt;= 2</code> tracks with <code>auto_select_host</code>), plus render and output options</td>
+                  <td>Solves a continuous Bellman DP mashup schedule under all Sur-Taal laws, renders through <code>oneshot_mashup_engine.py</code>, and audits the output WAV. Refuses apples-and-oranges inputs upfront with MCP <code>isError: true</code>, <code>SUR_TAAL_APPLES_AND_ORANGES_REFUSAL</code>, <code>pair_refusals</code>, and <code>compatible_subsets</code>, writing zero audio files.</td>
                 </tr>
               </tbody>
             </table>

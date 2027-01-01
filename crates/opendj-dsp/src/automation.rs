@@ -9,7 +9,7 @@ use thiserror::Error;
 /// Maximum staged + armed transactions permitted simultaneously (`critic_audit.md` #12).
 pub const MAX_STAGED_TRANSACTIONS: usize = 8;
 pub const MAX_COMPILED_PRE_ACTIONS: usize = 16;
-pub const MAX_COMPILED_SEGMENTS: usize = 64;
+pub const MAX_COMPILED_SEGMENTS: usize = 128;
 pub const MAX_COMPILED_DISCRETE_OPS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -40,16 +40,20 @@ impl DeckIndex {
 
     pub fn parse_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "a" | "deck_a" | "0" => Some(Self::DeckA),
-            "b" | "deck_b" | "1" => Some(Self::DeckB),
-            "c" | "deck_c" | "2" => Some(Self::DeckC),
-            "d" | "deck_d" | "3" => Some(Self::DeckD),
+            "a" | "deck_a" | "decka" | "0" => Some(Self::DeckA),
+            "b" | "deck_b" | "deckb" | "1" => Some(Self::DeckB),
+            "c" | "deck_c" | "deckc" | "2" => Some(Self::DeckC),
+            "d" | "deck_d" | "deckd" | "3" => Some(Self::DeckD),
             _ => None,
         }
     }
 }
 
-/// Every automatable parameter lane (15 per deck = 60 bits + global crossfader bit 60 <= 64-bit mask).
+/// Every automatable parameter lane. Per-deck lanes occupy ordinals 0..=18 (19 lanes/deck) laid
+/// out across a 2-word `[AtomicU64; 2]`: DeckA = word0 bits 0..=18, DeckB = word0 bits 32..=50,
+/// DeckC = word1 bits 0..=18, DeckD = word1 bits 32..=50. Mixer-global lanes occupy word1 high
+/// bits: Crossfader @ bit 56, MasterGlueThresholdDb @ bit 57, MasterCeilingDbTp @ bit 58.
+/// Headroom: bits 19..=27 per deck (9 bits) remain free for future E-series lanes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParamLane {
@@ -65,7 +69,20 @@ pub enum ParamLane {
     StemVocalsGain = 9,
     StemOtherGain = 10,
     FxDubEchoSend = 11,
-    Crossfader = 12,
+    UnmaskDepthDb = 12,
+    RoomSendDb = 13,
+    TiltDbPerOct = 14,
+    // E10 one-shot vocal-style chain per-deck lanes (ordinals 15..=18):
+    KickSidechainDb = 15,
+    FormantCompSt = 16,
+    DubThrowBeats = 17,
+    ReverseSwellBeats = 18,
+    // Mixer-global lanes: enum ordinals here are NOT used for bit_slot
+    // (hard-coded in the match arm below); they sit above the per-deck range
+    // to leave headroom 19..=27 per deck for future expansion.
+    Crossfader = 19,
+    MasterGlueThresholdDb = 20,
+    MasterCeilingDbTp = 21,
 }
 
 impl ParamLane {
@@ -115,26 +132,101 @@ impl ParamLane {
                     value.clamp(-1.0, 1.0)
                 }
             }
-        }
-    }
-
-    #[inline]
-    pub const fn bit_index(self, deck: Option<DeckIndex>) -> u32 {
-        match self {
-            Self::Crossfader => 60,
-            other => {
-                let d = match deck {
-                    Some(dk) => dk as u32,
-                    None => 0,
-                };
-                d * 15 + (other as u32)
+            Self::UnmaskDepthDb => {
+                if value.is_nan() {
+                    0.0
+                } else {
+                    value.clamp(0.0, 6.0)
+                }
+            }
+            Self::RoomSendDb => {
+                if value.is_nan() {
+                    -120.0
+                } else if !value.is_finite() && value.is_sign_negative() {
+                    -120.0
+                } else {
+                    value.clamp(-120.0, 0.0)
+                }
+            }
+            Self::TiltDbPerOct => {
+                if value.is_nan() {
+                    0.0
+                } else {
+                    value.clamp(-3.0, 3.0)
+                }
+            }
+            Self::MasterGlueThresholdDb => {
+                if value.is_nan() {
+                    0.0
+                } else {
+                    value.clamp(-30.0, 0.0)
+                }
+            }
+            Self::MasterCeilingDbTp => {
+                if value.is_nan() {
+                    -1.0
+                } else {
+                    value.clamp(-6.0, 0.0)
+                }
+            }
+            Self::KickSidechainDb => {
+                if value.is_nan() {
+                    0.0
+                } else {
+                    value.clamp(-12.0, 0.0)
+                }
+            }
+            Self::FormantCompSt => {
+                if value.is_nan() {
+                    0.0
+                } else {
+                    value.clamp(-6.0, 6.0)
+                }
+            }
+            Self::DubThrowBeats => {
+                if value.is_nan() {
+                    0.0
+                } else {
+                    value.clamp(0.0, 8.0)
+                }
+            }
+            Self::ReverseSwellBeats => {
+                if value.is_nan() {
+                    0.0
+                } else {
+                    value.clamp(0.0, 4.0)
+                }
             }
         }
     }
 
+    /// Returns `(word_idx, bit_offset)` for this lane on `deck`. Per-deck lanes split across
+    /// a 2-word `[AtomicU64; 2]`: word0 holds Deck A (low 32 bits) + Deck B (high 32 bits);
+    /// word1 holds Deck C (low 32 bits) + Deck D (high 32 bits) + mixer-global flags at bits
+    /// 56/57/58. Mixer-global lanes ignore `deck`.
     #[inline]
-    pub const fn bit_mask(self, deck: Option<DeckIndex>) -> u64 {
-        1u64 << self.bit_index(deck)
+    pub const fn bit_slot(self, deck: Option<DeckIndex>) -> (usize, u32) {
+        match self {
+            Self::Crossfader => (1, 56),
+            Self::MasterGlueThresholdDb => (1, 57),
+            Self::MasterCeilingDbTp => (1, 58),
+            _ => {
+                let d = match deck {
+                    Some(dk) => dk as usize,
+                    None => 0,
+                };
+                let word = d >> 1;
+                let bit = ((d & 1) * 32) as u32 + (self as u32);
+                (word, bit)
+            }
+        }
+    }
+
+    /// Returns `(word_idx, single-bit mask)` within the 2-word override bitmask.
+    #[inline]
+    pub const fn bit_mask(self, deck: Option<DeckIndex>) -> (usize, u64) {
+        let (word, bit) = self.bit_slot(deck);
+        (word, 1u64 << bit)
     }
 }
 
@@ -145,6 +237,12 @@ pub fn parse_target_path(target: &str) -> Result<(Option<DeckIndex>, TargetKind)
     if trimmed.eq_ignore_ascii_case("mixer.crossfader") || trimmed.eq_ignore_ascii_case("crossfader")
     {
         return Ok((None, TargetKind::Param(ParamLane::Crossfader)));
+    }
+    if trimmed.eq_ignore_ascii_case("mixer.master_glue_threshold_db") {
+        return Ok((None, TargetKind::Param(ParamLane::MasterGlueThresholdDb)));
+    }
+    if trimmed.eq_ignore_ascii_case("mixer.master_ceiling_dbtp") {
+        return Ok((None, TargetKind::Param(ParamLane::MasterCeilingDbTp)));
     }
     let (deck_part, rest) = trimmed.split_once('.').ok_or_else(|| {
         ValidationError::InvalidTarget {
@@ -161,9 +259,15 @@ pub fn parse_target_path(target: &str) -> Result<(Option<DeckIndex>, TargetKind)
         "transport" => TargetKind::Transport,
         "fader" => TargetKind::Param(ParamLane::Fader),
         "trim_db" | "trim" => TargetKind::Param(ParamLane::TrimDb),
-        "eq.low_db" | "eq_low_db" => TargetKind::Param(ParamLane::EqLowDb),
-        "eq.mid_db" | "eq_mid_db" => TargetKind::Param(ParamLane::EqMidDb),
-        "eq.high_db" | "eq_high_db" => TargetKind::Param(ParamLane::EqHighDb),
+        "eq.low_db" | "eq_low_db" | "lr24.low_db" | "lr24_low_db" => {
+            TargetKind::Param(ParamLane::EqLowDb)
+        }
+        "eq.mid_db" | "eq_mid_db" | "lr24.mid_db" | "lr24_mid_db" => {
+            TargetKind::Param(ParamLane::EqMidDb)
+        }
+        "eq.high_db" | "eq_high_db" | "lr24.high_db" | "lr24_high_db" => {
+            TargetKind::Param(ParamLane::EqHighDb)
+        }
         "filter" | "filter_norm" | "eq.filter_norm" => TargetKind::Param(ParamLane::FilterNorm),
         "pitch_ratio" | "tempo_ratio" => TargetKind::Param(ParamLane::PitchRatio),
         "stem.drums.gain" | "stem_drums" => TargetKind::Param(ParamLane::StemDrumsGain),
@@ -171,10 +275,17 @@ pub fn parse_target_path(target: &str) -> Result<(Option<DeckIndex>, TargetKind)
         "stem.vocals.gain" | "stem_vocals" => TargetKind::Param(ParamLane::StemVocalsGain),
         "stem.other.gain" | "stem_other" => TargetKind::Param(ParamLane::StemOtherGain),
         "fx.dub_echo.send" | "dub_echo_send" => TargetKind::Param(ParamLane::FxDubEchoSend),
+        "unmask_depth_db" => TargetKind::Param(ParamLane::UnmaskDepthDb),
+        "room_send_db" => TargetKind::Param(ParamLane::RoomSendDb),
+        "tilt_db_per_oct" => TargetKind::Param(ParamLane::TiltDbPerOct),
+        "kick_sidechain_db" => TargetKind::Param(ParamLane::KickSidechainDb),
+        "formant_comp_st" => TargetKind::Param(ParamLane::FormantCompSt),
+        "dub_throw_beats" => TargetKind::Param(ParamLane::DubThrowBeats),
+        "reverse_swell_beats" => TargetKind::Param(ParamLane::ReverseSwellBeats),
         _ => {
             return Err(ValidationError::InvalidTarget {
                 target: trimmed.to_string(),
-                hint: "Supported lanes: transport, fader, trim_db, eq.{low,mid,high}_db, filter_norm, pitch_ratio, stem.{drums,bass,vocals,other}.gain, fx.dub_echo.send.".to_string(),
+                hint: "Supported lanes: transport, fader, trim_db, eq.{low,mid,high}_db (alias lr24.{low,mid,high}_db), filter_norm, pitch_ratio, stem.{drums,bass,vocals,other}.gain, fx.dub_echo.send, unmask_depth_db, room_send_db, tilt_db_per_oct, kick_sidechain_db, formant_comp_st, dub_throw_beats, reverse_swell_beats, mixer.crossfader, mixer.master_glue_threshold_db, mixer.master_ceiling_dbtp.".to_string(),
             })
         }
     };
@@ -191,7 +302,7 @@ pub enum TargetKind {
 /// Atomic bitmask shared between UI/MIDI controllers and the Hard-RT audio thread (`Thread 1`).
 /// Setting any lane bit immediately yields that lane from AI automation to `MANUAL` (`< 2.67 ms`).
 pub struct HumanOverrideBitmask {
-    bits: AtomicU64,
+    bits: [AtomicU64; 2],
 }
 
 impl Default for HumanOverrideBitmask {
@@ -203,40 +314,70 @@ impl Default for HumanOverrideBitmask {
 impl HumanOverrideBitmask {
     pub const fn new() -> Self {
         Self {
-            bits: AtomicU64::new(0),
+            bits: [AtomicU64::new(0), AtomicU64::new(0)],
         }
     }
 
     #[inline]
     pub fn touch_lane(&self, deck: Option<DeckIndex>, lane: ParamLane) {
-        self.bits
-            .fetch_or(lane.bit_mask(deck), Ordering::AcqRel);
+        let (word, mask) = lane.bit_mask(deck);
+        self.bits[word].fetch_or(mask, Ordering::AcqRel);
     }
 
     #[inline]
     pub fn trigger_panic_all(&self) {
-        self.bits.store(u64::MAX, Ordering::Release);
+        self.bits[0].store(u64::MAX, Ordering::Release);
+        self.bits[1].store(u64::MAX, Ordering::Release);
     }
 
     #[inline]
     pub fn clear_lane(&self, deck: Option<DeckIndex>, lane: ParamLane) {
-        self.bits
-            .fetch_and(!lane.bit_mask(deck), Ordering::AcqRel);
+        let (word, mask) = lane.bit_mask(deck);
+        self.bits[word].fetch_and(!mask, Ordering::AcqRel);
     }
 
     #[inline]
     pub fn clear_all(&self) {
-        self.bits.store(0, Ordering::Release);
+        self.bits[0].store(0, Ordering::Release);
+        self.bits[1].store(0, Ordering::Release);
     }
 
+    /// Returns word 0 of the two-word override bitmask for legacy telemetry compatibility.
+    /// Use [`HumanOverrideBitmask::load_both`] to inspect both words atomically.
     #[inline]
     pub fn load(&self) -> u64 {
-        self.bits.load(Ordering::Acquire)
+        self.bits[0].load(Ordering::Acquire)
+    }
+
+    /// Returns the full `[word0, word1]` override bitmask with two sequential Acquire loads.
+    #[inline]
+    pub fn load_both(&self) -> [u64; 2] {
+        [
+            self.bits[0].load(Ordering::Acquire),
+            self.bits[1].load(Ordering::Acquire),
+        ]
+    }
+
+    /// Packs the two-word override state into a single `u64` for the legacy
+    /// `TelemetryFrame::human_override_mask` field: word 0 bits are preserved
+    /// verbatim in bits `0..=62`, and bit `63` is set when any bit in word 1 is
+    /// active. This preserves the "any override active" semantic across the
+    /// 2-word widening without widening the telemetry field itself.
+    ///
+    /// Bit 63 of word 0 is unused by every current `ParamLane` assignment (the
+    /// highest live bit is Deck B TiltDbPerOct @ bit 46), so this packing is
+    /// lossless for all legal masks today.
+    #[inline]
+    pub fn load_summary_u64(&self) -> u64 {
+        let w0 = self.bits[0].load(Ordering::Acquire);
+        let w1 = self.bits[1].load(Ordering::Acquire);
+        w0 | (((w1 != 0) as u64) << 63)
     }
 
     #[inline]
     pub fn is_overridden(&self, deck: Option<DeckIndex>, lane: ParamLane) -> bool {
-        (self.load() & lane.bit_mask(deck)) != 0
+        let (word, mask) = lane.bit_mask(deck);
+        (self.bits[word].load(Ordering::Acquire) & mask) != 0
     }
 }
 

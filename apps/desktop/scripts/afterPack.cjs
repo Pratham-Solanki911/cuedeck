@@ -45,21 +45,21 @@ function collectTargets(rootDir) {
   return { binaries, frameworks, nestedApps };
 }
 
-function adHocSign(targetPath, entitlementsPath) {
+function adHocSign(execFn, targetPath, entitlementsPath) {
   const args = ['--force', '--sign', '-', '--timestamp=none'];
   if (entitlementsPath) {
     args.push('--entitlements', entitlementsPath);
   }
   args.push(targetPath);
-  execFileSync('codesign', args, { stdio: 'inherit' });
+  execFn('codesign', args, { stdio: 'inherit' });
 }
 
-exports.default = async function afterPack(context) {
+async function runAfterSign(context, execFn = execFileSync) {
   if (context.electronPlatformName !== 'darwin') {
     return;
   }
   if (process.env.CSC_LINK && process.env.CSC_LINK.trim().length > 0) {
-    console.log('[afterPack] CSC_LINK detected; skipping ad-hoc signing.');
+    console.log('[afterSign] CSC_LINK detected; skipping ad-hoc signing.');
     return;
   }
 
@@ -67,18 +67,18 @@ exports.default = async function afterPack(context) {
   const appPath = path.join(context.appOutDir, `${productFilename}.app`);
   const entitlementsPath = path.resolve(__dirname, '..', 'build', 'entitlements.mac.plist');
   if (!fs.existsSync(appPath)) {
-    throw new Error(`[afterPack] Missing macOS bundle at ${appPath}`);
+    throw new Error(`[afterSign] Missing macOS bundle at ${appPath}`);
   }
   if (!fs.existsSync(entitlementsPath)) {
-    throw new Error(`[afterPack] Missing entitlements file at ${entitlementsPath}`);
+    throw new Error(`[afterSign] Missing entitlements file at ${entitlementsPath}`);
   }
 
-  console.log(`[afterPack] Inside-out ad-hoc signing ${appPath}`);
+  console.log(`[afterSign] Inside-out ad-hoc signing ${appPath}`);
 
-  // 1. Explicitly sign bundled native N-API Mach-O addon first
+  // 1. Explicitly sign bundled native N-API Mach-O addon first (no executable entitlements on .node)
   const nativeAddonPath = path.join(appPath, 'Contents', 'Resources', 'native', 'opendj-napi.node');
   if (fs.existsSync(nativeAddonPath)) {
-    adHocSign(nativeAddonPath, null);
+    adHocSign(execFn, nativeAddonPath, null);
   }
 
   // 2. Sign nested frameworks, dylibs, and helper apps inside-out
@@ -89,25 +89,30 @@ exports.default = async function afterPack(context) {
 
   for (const binPath of [...resTargets.binaries, ...fwTargets.binaries]) {
     if (binPath !== nativeAddonPath) {
-      adHocSign(binPath, null);
+      adHocSign(execFn, binPath, null);
     }
   }
   for (const fwPath of fwTargets.frameworks) {
-    adHocSign(fwPath, entitlementsPath);
+    adHocSign(execFn, fwPath, entitlementsPath);
   }
   for (const helperApp of fwTargets.nestedApps) {
-    adHocSign(helperApp, entitlementsPath);
+    adHocSign(execFn, helperApp, entitlementsPath);
   }
 
-  // 3. Sign top-level .app bundle with entitlements and verify strictly
-  execFileSync(
+  // 3. Sign top-level .app bundle with entitlements (no --deep, since nested targets were signed inside-out)
+  execFn(
     'codesign',
-    ['--force', '--deep', '--sign', '-', '--timestamp=none', '--entitlements', entitlementsPath, appPath],
+    ['--force', '--sign', '-', '--timestamp=none', '--entitlements', entitlementsPath, appPath],
     { stdio: 'inherit' }
   );
 
-  execFileSync('codesign', ['--verify', '--deep', '--strict', '--verbose=2', appPath], {
+  execFn('codesign', ['--verify', '--deep', '--strict', '--verbose=2', appPath], {
     stdio: 'inherit',
   });
-  console.log(`[afterPack] Verified macOS ad-hoc signature for ${appPath}`);
+  console.log(`[afterSign] Verified macOS ad-hoc signature for ${appPath}`);
+}
+
+exports.runAfterSign = runAfterSign;
+exports.default = async function afterSign(context) {
+  return runAfterSign(context);
 };

@@ -5,12 +5,21 @@ pub mod clash_carve;
 pub mod crossfader;
 pub mod declick;
 pub mod dub_echo;
+pub mod dynamic_unmasker;
 pub mod eq_lr4;
+pub mod formant_lock;
 pub mod limiter;
 pub mod lufs;
+pub mod master_bus;
 pub mod routing;
+pub mod shared_room_bus;
 pub mod stems_rt;
 pub mod stretch;
+
+pub use dynamic_unmasker::{DynamicUnmaskerStereo, DYNAMIC_UNMASKER_BANDS};
+pub use formant_lock::{CepstralFormantLock, FORMANT_LOCK_FFT_SIZE};
+pub use master_bus::{MasterBusProcessor, MasterBusTelemetry};
+pub use shared_room_bus::{synthesize_studio_room_ir, SharedRoomBus, MAX_ROOM_DECKS};
 
 #[cfg(test)]
 mod tests {
@@ -339,6 +348,254 @@ mod tests {
         assert!(!mask.is_overridden(Some(DeckIndex::DeckB), ParamLane::Fader));
         mask.touch_lane(Some(DeckIndex::DeckB), ParamLane::Fader);
         assert!(mask.is_overridden(Some(DeckIndex::DeckB), ParamLane::Fader));
+    }
+
+    #[test]
+    fn param_lane_bit_slot_no_collisions() {
+        use crate::automation::{DeckIndex, ParamLane};
+
+        let per_deck_lanes = [
+            ParamLane::Fader,
+            ParamLane::TrimDb,
+            ParamLane::EqLowDb,
+            ParamLane::EqMidDb,
+            ParamLane::EqHighDb,
+            ParamLane::FilterNorm,
+            ParamLane::PitchRatio,
+            ParamLane::StemDrumsGain,
+            ParamLane::StemBassGain,
+            ParamLane::StemVocalsGain,
+            ParamLane::StemOtherGain,
+            ParamLane::FxDubEchoSend,
+            ParamLane::UnmaskDepthDb,
+            ParamLane::RoomSendDb,
+            ParamLane::TiltDbPerOct,
+        ];
+        let mixer_lanes = [
+            ParamLane::Crossfader,
+            ParamLane::MasterGlueThresholdDb,
+            ParamLane::MasterCeilingDbTp,
+        ];
+
+        let mut seen = std::collections::HashSet::new();
+        for deck in DeckIndex::ALL {
+            for lane in per_deck_lanes {
+                let (word, bit) = lane.bit_slot(Some(deck));
+                assert!(bit < 64, "bit {} >= 64 for {:?}.{:?}", bit, deck, lane);
+                assert!(
+                    seen.insert((word, bit)),
+                    "duplicate (word={}, bit={}) for {:?}.{:?}",
+                    word,
+                    bit,
+                    deck,
+                    lane
+                );
+            }
+        }
+        for lane in mixer_lanes {
+            let (word, bit) = lane.bit_slot(None);
+            assert!(bit < 64, "bit {} >= 64 for mixer {:?}", bit, lane);
+            assert!(
+                seen.insert((word, bit)),
+                "duplicate (word={}, bit={}) for mixer {:?}",
+                word,
+                bit,
+                lane
+            );
+        }
+
+        // Spot-check canonical bit positions per E8 schema
+        assert_eq!(ParamLane::Fader.bit_slot(Some(DeckIndex::DeckA)), (0, 0));
+        assert_eq!(ParamLane::Fader.bit_slot(Some(DeckIndex::DeckB)), (0, 32));
+        assert_eq!(ParamLane::Fader.bit_slot(Some(DeckIndex::DeckC)), (1, 0));
+        assert_eq!(ParamLane::Fader.bit_slot(Some(DeckIndex::DeckD)), (1, 32));
+        assert_eq!(
+            ParamLane::TiltDbPerOct.bit_slot(Some(DeckIndex::DeckD)),
+            (1, 46)
+        );
+        assert_eq!(ParamLane::Crossfader.bit_slot(None), (1, 56));
+        assert_eq!(ParamLane::MasterGlueThresholdDb.bit_slot(None), (1, 57));
+        assert_eq!(ParamLane::MasterCeilingDbTp.bit_slot(None), (1, 58));
+    }
+
+    #[test]
+    fn human_override_bitmask_two_word_touch_clear() {
+        use crate::automation::{DeckIndex, HumanOverrideBitmask, ParamLane};
+
+        let mask = HumanOverrideBitmask::new();
+        assert_eq!(mask.load_both(), [0, 0]);
+
+        // DeckA lane sits in word 0; DeckD lane sits in word 1 — independent words.
+        mask.touch_lane(Some(DeckIndex::DeckA), ParamLane::Fader);
+        let [w0, w1] = mask.load_both();
+        assert_ne!(w0, 0, "word 0 must be set after DeckA.Fader");
+        assert_eq!(w1, 0, "word 1 must remain 0 after DeckA.Fader");
+
+        mask.touch_lane(Some(DeckIndex::DeckD), ParamLane::EqLowDb);
+        let [w0b, w1b] = mask.load_both();
+        assert_eq!(w0b, w0, "word 0 unchanged by DeckD touch");
+        assert_ne!(w1b, 0, "word 1 must be set after DeckD.EqLowDb");
+
+        assert!(mask.is_overridden(Some(DeckIndex::DeckA), ParamLane::Fader));
+        assert!(mask.is_overridden(Some(DeckIndex::DeckD), ParamLane::EqLowDb));
+        assert!(!mask.is_overridden(Some(DeckIndex::DeckB), ParamLane::Fader));
+        assert!(!mask.is_overridden(Some(DeckIndex::DeckC), ParamLane::EqLowDb));
+
+        // Clearing DeckA.Fader leaves word 1 intact.
+        mask.clear_lane(Some(DeckIndex::DeckA), ParamLane::Fader);
+        let [w0c, w1c] = mask.load_both();
+        assert_eq!(w0c, 0);
+        assert_eq!(w1c, w1b);
+
+        // Mixer lanes (Crossfader, MasterGlueThresholdDb, MasterCeilingDbTp) live in word 1.
+        mask.touch_lane(None, ParamLane::MasterCeilingDbTp);
+        let [_, w1d] = mask.load_both();
+        assert_ne!(w1d & (1u64 << 58), 0);
+
+        mask.trigger_panic_all();
+        assert_eq!(mask.load_both(), [u64::MAX, u64::MAX]);
+        mask.clear_all();
+        assert_eq!(mask.load_both(), [0, 0]);
+    }
+
+    #[test]
+    fn param_lane_bit_slot_no_collisions_after_e10() {
+        use crate::automation::{DeckIndex, ParamLane};
+
+        // 19 per-deck lanes (E10 extends 15..=18) plus 3 mixer-globals.
+        let per_deck_lanes = [
+            ParamLane::Fader,
+            ParamLane::TrimDb,
+            ParamLane::EqLowDb,
+            ParamLane::EqMidDb,
+            ParamLane::EqHighDb,
+            ParamLane::FilterNorm,
+            ParamLane::PitchRatio,
+            ParamLane::StemDrumsGain,
+            ParamLane::StemBassGain,
+            ParamLane::StemVocalsGain,
+            ParamLane::StemOtherGain,
+            ParamLane::FxDubEchoSend,
+            ParamLane::UnmaskDepthDb,
+            ParamLane::RoomSendDb,
+            ParamLane::TiltDbPerOct,
+            ParamLane::KickSidechainDb,
+            ParamLane::FormantCompSt,
+            ParamLane::DubThrowBeats,
+            ParamLane::ReverseSwellBeats,
+        ];
+        let mixer_lanes = [
+            ParamLane::Crossfader,
+            ParamLane::MasterGlueThresholdDb,
+            ParamLane::MasterCeilingDbTp,
+        ];
+
+        let mut seen = std::collections::HashSet::new();
+        for deck in DeckIndex::ALL {
+            for lane in per_deck_lanes {
+                let (word, bit) = lane.bit_slot(Some(deck));
+                assert!(bit < 64, "bit {} >= 64 for {:?}.{:?}", bit, deck, lane);
+                assert!(
+                    seen.insert((word, bit)),
+                    "duplicate (word={}, bit={}) for {:?}.{:?}",
+                    word,
+                    bit,
+                    deck,
+                    lane
+                );
+            }
+        }
+        for lane in mixer_lanes {
+            let (word, bit) = lane.bit_slot(None);
+            assert!(bit < 64, "bit {} >= 64 for mixer {:?}", bit, lane);
+            assert!(
+                seen.insert((word, bit)),
+                "duplicate (word={}, bit={}) for mixer {:?}",
+                word,
+                bit,
+                lane
+            );
+        }
+
+        // Spot-check canonical E10 positions: per-deck lanes 15..=18 land at
+        // bits 15..=18 on Deck A, 47..=50 on Deck B, etc.
+        assert_eq!(
+            ParamLane::KickSidechainDb.bit_slot(Some(DeckIndex::DeckA)),
+            (0, 15)
+        );
+        assert_eq!(
+            ParamLane::ReverseSwellBeats.bit_slot(Some(DeckIndex::DeckB)),
+            (0, 50)
+        );
+        assert_eq!(
+            ParamLane::DubThrowBeats.bit_slot(Some(DeckIndex::DeckC)),
+            (1, 17)
+        );
+        assert_eq!(
+            ParamLane::FormantCompSt.bit_slot(Some(DeckIndex::DeckD)),
+            (1, 48)
+        );
+        // Mixer globals are unaffected by the widening.
+        assert_eq!(ParamLane::Crossfader.bit_slot(None), (1, 56));
+        assert_eq!(ParamLane::MasterGlueThresholdDb.bit_slot(None), (1, 57));
+        assert_eq!(ParamLane::MasterCeilingDbTp.bit_slot(None), (1, 58));
+    }
+
+    #[test]
+    fn paramlane_clamp_safe_e10_variants() {
+        use crate::automation::ParamLane;
+
+        assert_eq!(ParamLane::KickSidechainDb.clamp_safe(-20.0), -12.0);
+        assert_eq!(ParamLane::KickSidechainDb.clamp_safe(5.0), 0.0);
+        assert_eq!(ParamLane::KickSidechainDb.clamp_safe(f32::NAN), 0.0);
+
+        assert_eq!(ParamLane::FormantCompSt.clamp_safe(-10.0), -6.0);
+        assert_eq!(ParamLane::FormantCompSt.clamp_safe(10.0), 6.0);
+        assert_eq!(ParamLane::FormantCompSt.clamp_safe(f32::NAN), 0.0);
+
+        assert_eq!(ParamLane::DubThrowBeats.clamp_safe(-1.0), 0.0);
+        assert_eq!(ParamLane::DubThrowBeats.clamp_safe(20.0), 8.0);
+        assert_eq!(ParamLane::DubThrowBeats.clamp_safe(f32::NAN), 0.0);
+
+        assert_eq!(ParamLane::ReverseSwellBeats.clamp_safe(-1.0), 0.0);
+        assert_eq!(ParamLane::ReverseSwellBeats.clamp_safe(10.0), 4.0);
+        assert_eq!(ParamLane::ReverseSwellBeats.clamp_safe(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn parse_target_path_e10_canonical_paths() {
+        use crate::automation::{parse_target_path, DeckIndex, ParamLane, TargetKind};
+
+        assert_eq!(
+            parse_target_path("deck_a.kick_sidechain_db").unwrap(),
+            (Some(DeckIndex::DeckA), TargetKind::Param(ParamLane::KickSidechainDb))
+        );
+        assert_eq!(
+            parse_target_path("deck_b.formant_comp_st").unwrap(),
+            (Some(DeckIndex::DeckB), TargetKind::Param(ParamLane::FormantCompSt))
+        );
+        assert_eq!(
+            parse_target_path("deck_c.dub_throw_beats").unwrap(),
+            (Some(DeckIndex::DeckC), TargetKind::Param(ParamLane::DubThrowBeats))
+        );
+        assert_eq!(
+            parse_target_path("deck_d.reverse_swell_beats").unwrap(),
+            (Some(DeckIndex::DeckD), TargetKind::Param(ParamLane::ReverseSwellBeats))
+        );
+    }
+
+    #[test]
+    fn parse_str_accepts_mixed_casing_rejects_unknown() {
+        use crate::automation::DeckIndex;
+
+        assert_eq!(DeckIndex::parse_str("DeckA"), Some(DeckIndex::DeckA));
+        assert_eq!(DeckIndex::parse_str("decka"), Some(DeckIndex::DeckA));
+        assert_eq!(DeckIndex::parse_str("DECK_B"), Some(DeckIndex::DeckB));
+        assert_eq!(DeckIndex::parse_str("  C  "), Some(DeckIndex::DeckC));
+        assert_eq!(DeckIndex::parse_str("3"), Some(DeckIndex::DeckD));
+        assert_eq!(DeckIndex::parse_str("DeckZ"), None);
+        assert_eq!(DeckIndex::parse_str("deck_e"), None);
+        assert_eq!(DeckIndex::parse_str(""), None);
     }
 
     #[test]
