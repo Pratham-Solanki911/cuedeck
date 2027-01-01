@@ -6,14 +6,19 @@ import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
 import { STANDALONE_FIXTURE_TRACKS } from '../bridge/engineClient';
-import { BoothStore } from '../engine/boothStore';
+import { PlanVerifiedTransitionRequest } from '../bridge/types';
+import { BoothStore, formatVerifiedTransitionLabel } from '../engine/boothStore';
+import { AutoMixView } from '../components/AutoMixView';
 import {
   ActiveOverdubRibbons,
   OverdubBandmateTray,
 } from '../components/OverdubBandmateTray';
 import {
+  expandSafeUserOverdubCommand,
   generateInstantExtractedStemWav,
   generateInstantSynthOverdubWav,
+  isUserOverdubSlot,
+  normalizePlannerAnchorDeck,
   OverdubRegistry,
   probeDonorAudioFileAsync,
 } from '../../electron/overdubManager';
@@ -436,6 +441,184 @@ describe('CueDeck v0.4.0 AI Bandmate Overdub Suite', () => {
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('(f) v0.5.0 OG DJ Transition & Masker Slot Protection: slots 0..3 vs 4..5 guard, MCP tool #18 plan_verified_og_transition, and calm AutoMixView technique badges', async () => {
+    // 1. User slots 0..3 vs Engine PreRenderedMasker slots 4..5 protection
+    expect(isUserOverdubSlot(0)).toBe(true);
+    expect(isUserOverdubSlot(3)).toBe(true);
+    expect(isUserOverdubSlot(4)).toBe(false);
+    expect(isUserOverdubSlot(5)).toBe(false);
+    expect(normalizePlannerAnchorDeck('A')).toBe('DeckA');
+    expect(normalizePlannerAnchorDeck('deck_a')).toBe('DeckA');
+    expect(normalizePlannerAnchorDeck('DeckA')).toBe('DeckA');
+    expect(normalizePlannerAnchorDeck('B')).toBe('DeckB');
+    expect(normalizePlannerAnchorDeck('DeckB')).toBe('DeckB');
+    expect(normalizePlannerAnchorDeck('c')).toBe('DeckC');
+    expect(normalizePlannerAnchorDeck('deck_d')).toBe('DeckD');
+
+    // Whole-deck clear expands strictly to user slots 0..3 and never clears slots 4..5
+    const expandedClears = expandSafeUserOverdubCommand({
+      type: 'clear_all_overdubs',
+      deck: 'deck_a',
+    });
+    expect(expandedClears).toEqual([
+      { type: 'clear_overdub', deck: 'deck_a', slot: 0 },
+      { type: 'clear_overdub', deck: 'deck_a', slot: 1 },
+      { type: 'clear_overdub', deck: 'deck_a', slot: 2 },
+      { type: 'clear_overdub', deck: 'deck_a', slot: 3 },
+    ]);
+    expect(expandSafeUserOverdubCommand({ type: 'clear_overdub', deck: 'deck_a', slot: 4 })).toEqual([]);
+    expect(expandSafeUserOverdubCommand({ type: 'clear_overdub', deck: 'deck_a', slot: 5 })).toEqual([]);
+
+    const reg = new OverdubRegistry();
+    reg.setSlot('A', {
+      slot: 0,
+      loaded: true,
+      label: 'Guitar · A min',
+      instrument: 'electric_guitar',
+      startSec: 4,
+      durationSec: 8,
+      gain: 0.9,
+      muted: false,
+      activeNow: false,
+    });
+    // Attempting to register engine masker slots 4..5 into OverdubRegistry must be ignored
+    reg.setSlot('A', {
+      slot: 4,
+      loaded: true,
+      label: 'Engine Riser Masker',
+      instrument: 'stem_other',
+      startSec: 20,
+      durationSec: 6,
+      gain: 1.0,
+      muted: false,
+      activeNow: false,
+    });
+    reg.setSlot('A', {
+      slot: 5,
+      loaded: true,
+      label: 'Engine Drone Masker',
+      instrument: 'stem_other',
+      startSec: 24,
+      durationSec: 6,
+      gain: 1.0,
+      muted: false,
+      activeNow: false,
+    });
+    expect(reg.listDeck('A').map((s) => s.slot)).toEqual([0]);
+
+    // 2. MCP Tool #18 plan_verified_og_transition registration & dispatch
+    let receivedPlanReq: PlanVerifiedTransitionRequest | undefined;
+    const router = new McpJsonRpcRouter({
+      getLiveState: () => ({}),
+      listLibraryTracks: () => STANDALONE_FIXTURE_TRACKS,
+      getCapabilities: () => ({
+        read_library_and_analysis: true,
+        read_live_telemetry: true,
+        stage_ghost_curves_and_crates: true,
+        control_live_transport_and_mixer: false,
+      }),
+      isDeckOnAirLocked: () => false,
+      loadTrackToDeck: async () => ({ ok: true }),
+      setMixerParams: () => ({ ok: true, applied: {} }),
+      stageGhostTransition: async () => ({ txId: 'tx', status: 'staged', anchorBar: 17 }),
+      approveStagedTransition: async () => ({ ok: true }),
+      abortTransition: async () => ({ ok: true }),
+      planVerifiedTransition: async (req) => {
+        receivedPlanReq = req;
+        return {
+          ok: true,
+          appliedToEngine: true,
+          separation_policy: { mode: 'full_mix_ok' },
+          collision_matrix: { max_overlap: 0.12 },
+          transition_plan: {
+            technique: 'lr24_eq_swap',
+            anchor_bar: req.anchorBar ?? 17,
+            anchor_deck: req.anchorDeck ?? 'A',
+            duration_bars: 16,
+            summary: '16-bar silk band swap',
+          },
+          bad_mix_report: {
+            passed: true,
+            failures: [],
+            warnings: [],
+          },
+        };
+      },
+    });
+
+    const rpcResp = await router.handleRpc({
+      jsonrpc: '2.0',
+      id: 18,
+      method: 'tools/call',
+      params: {
+        name: 'plan_verified_og_transition',
+        arguments: {
+          track_a_path: '/music/a.wav',
+          track_b_path: '/music/b.wav',
+          anchor_bar: 25,
+          anchor_deck: 'A',
+          apply_to_engine: true,
+        },
+      },
+    });
+    expect((rpcResp?.result as { isError?: boolean }).isError).toBe(false);
+    expect(receivedPlanReq?.trackAPath).toBe('/music/a.wav');
+    expect(receivedPlanReq?.anchorBar).toBe(25);
+    const parsedPlan = JSON.parse(
+      (rpcResp?.result as { content: Array<{ text: string }> }).content[0].text,
+    ) as { ok: boolean; appliedToEngine: boolean; bad_mix_report: { passed: boolean } };
+    expect(parsedPlan.ok).toBe(true);
+    expect(parsedPlan.appliedToEngine).toBe(true);
+    expect(parsedPlan.bad_mix_report.passed).toBe(true);
+
+    // 3. Human-friendly technique labels & calm AutoMixView badge rendering
+    expect(formatVerifiedTransitionLabel('lr24_eq_swap')).toBe('Silk Band Swap');
+    expect(formatVerifiedTransitionLabel('varispeed_ramp')).toBe('Tempo Glide');
+    expect(formatVerifiedTransitionLabel('half_double_pivot')).toBe('Half-Time Pivot');
+    expect(formatVerifiedTransitionLabel('drum_reset_bar')).toBe('Drum Breakdown');
+    expect(formatVerifiedTransitionLabel('pedal_drone')).toBe('Harmonic Drone Bridge');
+    expect(formatVerifiedTransitionLabel('riser_freeze_colddrop')).toBe('Riser & Cold Drop');
+
+    const store = new BoothStore(STANDALONE_FIXTURE_TRACKS);
+    store.setVerifiedTransitionPlan({
+      ok: true,
+      appliedToEngine: true,
+      transition_plan: {
+        technique: 'pedal_drone',
+        anchor_bar: 17,
+        anchor_deck: 'A',
+      },
+      bad_mix_report: { passed: true },
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      flushSync(() => {
+        root.render(
+          React.createElement(AutoMixView, {
+            isActive: true,
+            state: store.getState(),
+            store,
+            tracks: STANDALONE_FIXTURE_TRACKS,
+            pyramids: {},
+          }),
+        );
+      });
+      const badge = host.querySelector('.automix-verified-badge');
+      expect(badge).not.toBeNull();
+      expect(badge?.textContent).toContain('Harmonic Drone Bridge');
+      expect(badge?.textContent).toContain('Verified Smooth');
+      expect(badge?.getAttribute('aria-label')).toContain('Harmonic Drone Bridge, Verified Smooth');
+    } finally {
+      flushSync(() => {
+        root.unmount();
+      });
+      document.body.removeChild(host);
     }
   });
 });

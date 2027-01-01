@@ -6,7 +6,7 @@
     <title>Architecture and DSP: CueDeck Documentation</title>
     <meta
       name="description"
-      content="Systems and DSP reference for CueDeck: 4-thread wait-free rings, SharedTelemetryView layout, WebGPU 4-level mipmaps, 4-stem isolator, LR4 crossovers, and 4x True-Peak limiting."
+      content="Systems and DSP reference for CueDeck v0.5.0: 4-thread wait-free rings (98 us median callback), R1-R4 transition planner, 10-stage Same-Room Studio Master Chain, 15-metric psychoacoustic quality gate, and GPU layer-streaming."
     />
     <link rel="stylesheet" href="./styles.css" />
     <script defer src="./app.js"></script>
@@ -47,7 +47,7 @@
           </svg>
           <div>
             <div class="brand-title">CueDeck</div>
-            <div class="brand-version">v0.4.1 Documentation</div>
+            <div class="brand-version">v0.5.0 Documentation</div>
           </div>
         </a>
 
@@ -64,6 +64,7 @@
             <a class="nav-sub-link" href="#lr4-stretch-echo">LR4, Stretch, Dub Echo</a>
             <a class="nav-sub-link" href="#bpm-limiter-fft">BPM, Limiter, and FFT</a>
             <a class="nav-sub-link" href="#acoustic-dna-carve">Acoustic DNA and Auto-Carve</a>
+            <a class="nav-sub-link" href="#transition-quality-gate">R1-R4 Planner and Master Chain</a>
             <a class="nav-sub-link" href="#bandmate-overdub-engine">AI Bandmate GPU Streaming</a>
           </div>
           <a class="nav-link" href="./contributing.html">Contributing</a>
@@ -80,10 +81,11 @@
         <article class="doc-article is-wide">
           <h1>Systems and DSP Architecture</h1>
           <p class="lead">
-            Internal engineering reference for the 4-thread wait-free audio runtime, telemetry memory
-            layout, WebGPU mipmap pipeline, bar-by-bar Acoustic DNA, Cross-Deck Auto-Carve,
-            10-lane choreography DSP, AI Bandmate 4 GB / 6 GB GPU layer-streaming, and From Another
-            Song phase-locked stem extraction in CueDeck v0.4.1.
+            Internal engineering reference for the 4-thread wait-free audio runtime
+            (<code>98 µs</code> median WASAPI callback), R1 to R4 collision gates and 7-technique
+            transition planner, 10-stage Same-Room Studio Master Chain, 15-metric psychoacoustic
+            quality gate, bar-by-bar Acoustic DNA, Cross-Deck Auto-Carve, AI Bandmate GPU
+            layer-streaming, and From Another Song stem extraction in CueDeck v0.5.0.
           </p>
 
           <h2 id="four-thread-model">4-Thread Real-Time Architecture</h2>
@@ -115,7 +117,7 @@
               <text x="610" y="236" fill="#86efac" font-family="IBM Plex Mono, monospace" font-size="11.5">rtrb Telemetry (256 slots) &amp; VisTap</text>
 
               <rect x="20" y="252" width="780" height="82" rx="8" fill="#1f1812" stroke="#d97706" stroke-width="2" />
-              <text x="40" y="280" fill="#fde68a" font-family="IBM Plex Sans, sans-serif" font-size="15" font-weight="700">Thread 1: Hard-RT Audio Callback (RtEngineCore, 2.67 ms at 128 frames / 48 kHz)</text>
+              <text x="40" y="280" fill="#fde68a" font-family="IBM Plex Sans, sans-serif" font-size="15" font-weight="700">Thread 1: Hard-RT Audio Callback (RtEngineCore, 2.67 ms budget, 98 us median)</text>
               <text x="40" y="304" fill="#e5dfd5" font-family="IBM Plex Mono, monospace" font-size="12.5">cpal / WASAPI Exclusive &amp; Shared / CoreAudio / PipeWire / NullClock | Windows MMCSS Pro Audio</text>
               <text x="40" y="322" fill="#86efac" font-family="IBM Plex Mono, monospace" font-size="12">0 heap allocs | 0 deallocs | 0 mutexes | 0 syscalls (verified across 100,000 callbacks)</text>
 
@@ -299,17 +301,200 @@
             </li>
           </ul>
 
-          <h3>10-Lane Piecewise <code>AutomationBlock</code> Choreography</h3>
+          <h3>Piecewise <code>AutomationBlock</code> Choreography and 128-Bit Override Mask</h3>
           <p>
-            <code>crates/opendj-dsp/src/automation.rs</code> (<code>MAX_COMPILED_SEGMENTS = 64</code>)
+            <code>crates/opendj-dsp/src/automation.rs</code> (<code>MAX_COMPILED_SEGMENTS = 128</code>)
             compiles multi-lane <code>ScheduledTransaction</code> payloads into fixed-size
-            <code>Copy</code> <code>AutomationBlock</code> records across <code>10</code> per-deck
-            lanes (<code>fader</code>, <code>eq_low_db</code>, <code>eq_mid_db</code>,
-            <code>eq_high_db</code>, <code>filter</code>, <code>stem_drums</code>,
-            <code>stem_bass</code>, <code>stem_vocals</code>, <code>stem_other</code>,
-            <code>dub_echo_send</code>) plus <code>crossfader</code>, evaluating intra-buffer
-            sample offsets with <code>0-sample</code> jitter on Thread 1.
+            <code>Copy</code> <code>AutomationBlock</code> records covering <code>15</code> per-deck
+            lanes (<code>Fader</code>, <code>TrimDb</code>, <code>EqLowDb</code>,
+            <code>EqMidDb</code>, <code>EqHighDb</code>, <code>FilterNorm</code>,
+            <code>PitchRatio</code>, <code>StemDrumsGain</code>, <code>StemBassGain</code>,
+            <code>StemVocalsGain</code>, <code>StemOtherGain</code>, <code>FxDubEchoSend</code>,
+            <code>UnmaskDepthDb</code>, <code>RoomSendDb</code>, <code>TiltDbPerOct</code>) plus
+            <code>3</code> global mixer lanes (<code>Crossfader</code>,
+            <code>MasterGlueThresholdDb</code>, <code>MasterCeilingDbTp</code>), protected by a
+            lock-free 128-bit <code>[AtomicU64; 2]</code> <code>HumanOverrideBitmask</code> with
+            <code>0-sample</code> jitter intra-buffer offsets on Thread 1.
           </p>
+
+          <h2 id="transition-quality-gate">R1 to R4 Transition Planner, Master Chain, and 15-Metric Gate</h2>
+
+          <h3>Role-Asymmetric Collision Matrix and <code>R1</code> to <code>R4</code> Gates</h3>
+          <p>
+            <code>apps/desktop/scripts/neural-overdub/collision_matrix.py</code> pairs
+            <code>beat-this</code> beat and downbeat tracking, 36-bin <code>cos^2</code> HPCP
+            chromas, a <code>25 Hz</code> to <code>180 Hz</code> bass-f0 pedal tracker
+            (<code>librosa.pyin</code>), and a 12-semitone shift sweep to enforce four hard placement
+            gates:
+          </p>
+          <ul>
+            <li>
+              <strong><code>R1</code> Swing JND (<code>|Delta swing| &lt;= 0.08</code>):</strong>
+              Refuses concurrent stacking when rhythmic swing diverges (such as <code>12/8</code>
+              against <code>4/4</code>).
+            </li>
+            <li>
+              <strong><code>R2</code> Stretch Ceiling (<code>[0.80, 1.35]</code>):</strong> Refuses
+              concurrent tempo ratios outside <code>[0.80, 1.35]</code>.
+            </li>
+            <li>
+              <strong><code>R3</code> Downbeat Pitch-Class Collision Gate:</strong> Requires
+              <code>&gt;= 3</code> of <code>4</code> shared downbeat pitch classes and <code>0</code>
+              simultaneous semitone collisions (<code>b2</code> vs <code>2</code>,
+              <code>3</code> vs <code>b3</code>, <code>b7</code> vs <code>7</code> mod-12 classes
+              <code>{1, 11}</code>).
+            </li>
+            <li>
+              <strong><code>R4</code> Exposed Sustained Solo Protection (<code>stem_restoration.py</code>):</strong>
+              When <code>sustained_mid_high_ratio &gt; 0.70</code> and
+              <code>low_perc_delta_db &lt; -14.0 dB</code>, sets <code>separate = False</code> and
+              preserves the <code>0.0 st</code> untouched <code>48 kHz</code> master.
+            </li>
+          </ul>
+
+          <h3>7-Technique Gap-Size Router (<code>transition_planner.py</code>)</h3>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="7-Technique Transition Router">
+            <table>
+              <thead>
+                <tr>
+                  <th>Technique</th>
+                  <th>Planner Key</th>
+                  <th>Trigger Condition and Mechanism</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Silk Band Swap</strong></td>
+                  <td><code>eq_swap</code> / <code>lr24_eq_swap</code></td>
+                  <td><code>|k| &lt;= 2</code> semitones and tempo gap <code>&lt;= 6%</code>; <code>LR4</code> <code>24 dB/octave</code> swap.</td>
+                </tr>
+                <tr>
+                  <td><strong>Tempo Glide</strong></td>
+                  <td><code>varispeed</code> / <code>varispeed_ramp</code></td>
+                  <td><code>|k| &lt;= 2</code> semitones and tempo gap <code>6%</code> to <code>12%</code>; continuous tempo ramp.</td>
+                </tr>
+                <tr>
+                  <td><strong>Half-Time Pivot</strong></td>
+                  <td><code>halftime_pivot</code> / <code>half_double_pivot</code></td>
+                  <td><code>|k| &lt;= 2</code> semitones and tempo gap <code>&gt; 12%</code>; metric half/double pivot.</td>
+                </tr>
+                <tr>
+                  <td><strong>Drum Breakdown</strong></td>
+                  <td><code>drum_reset_bar</code></td>
+                  <td><code>R4</code> solo protection (<code>|k| &lt;= 2</code>), swing delta <code>&gt; 0.08</code>, or pitch-class clash.</td>
+                </tr>
+                <tr>
+                  <td><strong>Harmonic Drone Bridge</strong></td>
+                  <td><code>pedal_drone</code></td>
+                  <td><code>2 &lt; |k| &lt;= 5</code> semitones; octave stack anchored on <code>C1 = 32.70 Hz</code> destination tonic.</td>
+                </tr>
+                <tr>
+                  <td><strong>Riser &amp; Cold Drop</strong></td>
+                  <td><code>riser_freeze_colddrop</code></td>
+                  <td><code>|k| &gt; 5</code> semitones (or <code>R4</code> with <code>|k| &gt; 2</code>); sequential handoff using masker slots <code>4</code> and <code>5</code>.</td>
+                </tr>
+                <tr>
+                  <td><strong>Motif Overlay</strong></td>
+                  <td><code>motif_overlay</code></td>
+                  <td>Melodic motif overlay across clean phrase boundaries.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>"Separate Less" Policy and 10-Stage Same-Room Studio Master Chain</h3>
+          <ul>
+            <li>
+              <strong><code>stem_restoration.py</code>:</strong> Preserves lossless <code>48 kHz</code>
+              raw masters on <code>LR24</code> swaps and <code>R4</code> solos, applies multi-band
+              <code>1.5 kHz</code> to <code>3.8 kHz</code> de-ringing restoration
+              (<code>harsh_to_warm_db_delta &lt;= +1.0 dB</code> target), and supports optional
+              user-local <code>Apollo</code> MSR checkpoints (<code>CC-BY-SA 4.0</code>, never
+              bundled in MIT/Apache installers).
+            </li>
+            <li>
+              <strong>32-Band Mid-Only Dynamic Unmasker (<code>crates/opendj-dsp/src/dynamic_unmasker.rs</code>):</strong>
+              Sidechains Deck B's Mid channel from Deck A across <code>32</code> log-spaced bands
+              (<code>40 Hz</code> to <code>16 kHz</code>, <code>5 ms</code> attack, <code>80 ms</code>
+              release) via serial RBJ peaking filters (<code>Q = 4.3</code>), leaving Side untouched.
+            </li>
+            <li>
+              <strong>Shared-Room Studio Bus (<code>crates/opendj-dsp/src/shared_room_bus.rs</code>):</strong>
+              Zero-allocation partitioned convolution reverb (<code>100%</code> MIT analytic
+              <code>1.15 s RT60</code> velvet-noise plus <code>4x4</code> Hadamard FDN studio IR),
+              <code>1 kHz</code> tilt EQ, and Mid/Side <code>IACC</code> width matcher.
+            </li>
+            <li>
+              <strong>Master Bus Chain (<code>crates/opendj-dsp/src/master_bus.rs</code>):</strong>
+              Stereo-linked <code>2:1</code> soft-knee (<code>6 dB</code>) glue compressor
+              (<code>30 ms</code> attack, <code>100 ms</code> to <code>280 ms</code> program
+              auto-release), ITU-R BS.1770-4 K-weighted LUFS and PSR meter, Fletcher-Munson
+              <code>+1.5 dB</code> at <code>3 kHz</code> shelf below <code>-20 LUFS</code>, and
+              <code>4x</code> <code>12-tap</code> Kaiser-sinc polyphase FIR true-peak limiter
+              (<code>1.5 ms</code> lookahead, <code>-1.0 dBTP</code> ceiling).
+            </li>
+          </ul>
+
+          <h3>15-Metric Psychoacoustic Bad-Mix Quality Gate (<code>bad_mix_detector.py</code>)</h3>
+          <p>
+            Every rendered plan passes <code>15</code> objective psychoacoustic checks before
+            earning the calm <code>Verified Smooth</code> badge:
+          </p>
+          <ol>
+            <li><code>sethares_roughness_excess_90p</code> (Vassilakis/Sethares sensory roughness 90th-percentile excess)</li>
+            <li><code>hpcp_correlation</code> (36-bin Harmonic Pitch Class Profile correlation)</li>
+            <li><code>tonnetz_distance</code> (6-D harmonic centroid distance)</li>
+            <li><code>flam_count</code> (Bock &amp; Widmer SuperFlux <code>5 ms</code> to <code>40 ms</code> double-drum flam detector)</li>
+            <li><code>mfcc_mahalanobis</code> (13-dim MFCC timbre jump distance)</li>
+            <li><code>spectral_tilt_delta_db_oct</code> (<code>dB/octave</code> spectral balance delta)</li>
+            <li><code>momentary_lufs_jump</code> (<code>400 ms</code> BS.1770-4 loudness jump)</li>
+            <li><code>short_term_lufs_jump</code> (<code>3.0 s</code> BS.1770-4 loudness jump)</li>
+            <li><code>true_peak_dbtp</code> (<code>4x</code> oversampled true-peak ceiling)</li>
+            <li><code>psr_drop_db</code> (Peak-to-Short-Term Loudness Ratio dynamic crush drop)</li>
+            <li><code>iacc_delta</code> (24-band ERB Interaural Cross-Correlation width delta)</li>
+            <li><code>mono_sum_cancel_db_max</code> (worst-case mono fold-down phase cancellation)</li>
+            <li><code>groove_crosscorr</code> (onset-envelope groove cross-correlation)</li>
+            <li><code>swing_ratio_delta</code> (sub-beat swing ratio mismatch)</li>
+            <li><code>harsh_to_warm_db_delta</code> (<code>1.5 kHz</code> to <code>3.8 kHz</code> vs <code>150 Hz</code> to <code>600 Hz</code> Nokia-bandpass harshness guard)</li>
+          </ol>
+
+          <h3>Sur-Taal Mathematical Grammar and Authoritative Refusal Policy</h3>
+          <p>
+            CueDeck refuses apples-and-oranges mixes upfront rather than rendering slow-mo or
+            clashing audio. <code>sur_taal_math.py</code> and <code>raga_grammar_engine.py</code>
+            enforce four hard invariants across both Bellman DP planning (Tool <code>#21</code>)
+            and post-render auditing (Tool <code>#20</code>):
+          </p>
+          <ul>
+            <li>
+              <strong><code>RAP_STRETCH_EXCEEDED</code> and <code>MELODIC_STRETCH_EXCEEDED</code>:</strong>
+              Spoken/percussive <code>rap_speech</code> (and rap-dominant <code>mixed</code>) donors
+              must remain inside <code>[0.92, 1.08]</code> tempo ratio and
+              <code>[-2.0, +2.0] st</code>; sung and choir melodic donors must remain inside
+              <code>[0.82, 1.28]</code> and <code>[-4.0, +4.0] st</code>.
+            </li>
+            <li>
+              <strong><code>CHOIR_VIVADI_KEY_CLASH</code>:</strong> Polyphonic <code>choir</code> and
+              <code>sung</code> donors must transpose to align <code>Adhara-Sa</code> with the host
+              scale (<code>0</code> <code>VIV-001</code>/<code>VIV-002</code> clashes and
+              polyphonic <code>nyasa_scale_hit_rate &gt;= 0.72</code>), closing
+              <code>0.0 st</code> out-of-key bypasses.
+            </li>
+            <li>
+              <strong><code>INSTRUMENTAL_LEAD_COLLISION</code>:</strong> Per-bar
+              <code>850 Hz</code> to <code>3,800 Hz</code> Mid analysis on
+              <code>host_master - host_vocals</code> marks exposed narrowband harmonic solos
+              (<code>has_instrumental_lead</code>) and vetoes guest lead vocals on top while
+              keeping steady bass-and-kick beds valid.
+            </li>
+            <li>
+              <strong><code>STEM_PERCUSSION_BLEED</code>:</strong> Donor vocal stems carrying HPSS
+              percussion bleed (<code>percussive_bleed_ratio &gt; 0.38</code>) that clashes
+              off-grid (<code>G &lt; 0.55</code> or swing mismatch <code>&gt; 0.08</code>) are
+              vetoed, returning <code>SUR_TAAL_APPLES_AND_ORANGES_REFUSAL</code> alongside valid
+              2-track <code>compatible_subsets</code>.
+            </li>
+          </ul>
 
           <h2 id="bandmate-overdub-engine">AI Bandmate Overdubs and GPU Layer-Streaming Engine</h2>
           <p>
@@ -405,19 +590,22 @@
           <ul>
             <li>
               <strong>Sample-Locked Engine (<code>crates/opendj-engine</code>):</strong> Pre-allocates
-              up to <code>4</code> region overdub slots per deck (<code>MAX_OVERDUB_SLOTS = 4</code>),
-              reads audio via sub-sample 4-point Cubic Hermite interpolation locked to
-              <code>playhead_sample</code>, applies a pre-allocated <code>-2.8 dB</code> at
-              <code>1850 Hz</code> Mid-channel vocal-pocket biquad cut on guitar stems, performs
-              <code>0</code> real-time heap allocations (verified across <code>100,000</code> RT
-              callbacks), and bakes active overdubs into <code>.wav</code> mixdown exports.
+              <code>6</code> overdub slots per deck (<code>MAX_OVERDUB_SLOTS = 6</code>: slots
+              <code>0..3</code> for user AI Bandmate and <code>From Another Song</code> overdubs, and
+              slots <code>4..5</code> reserved for engine <code>PreRenderedMasker</code> one-shots
+              such as <code>riser_freeze_colddrop</code>), reads audio via sub-sample 4-point Cubic
+              Hermite interpolation locked to <code>playhead_sample</code>, applies a pre-allocated
+              <code>-2.8 dB</code> at <code>1850 Hz</code> Mid-channel vocal-pocket biquad cut on
+              guitar and melodic stems, performs <code>0</code> real-time heap allocations (verified
+              across <code>100,000</code> RT callbacks), and bakes active overdubs into
+              <code>.wav</code> mixdown exports.
             </li>
             <li>
               <strong>License Separation:</strong> CueDeck core and <code>Instant Local Synth</code>
               remain <code>MIT OR Apache-2.0</code>. Optional neural weights are downloaded on demand
               to local user app data and never bundled in installers (<code>HTDemucs</code> is
               <code>MIT</code>; <code>facebook/musicgen-melody</code> weights are
-              <code>CC-BY-NC 4.0</code> non-commercial research weights).
+              <code>CC-BY-NC 4.0</code>; <code>Apollo</code> MSR is <code>CC-BY-SA 4.0</code>).
             </li>
           </ul>
           <nav class="doc-pager" aria-label="Page Navigation">

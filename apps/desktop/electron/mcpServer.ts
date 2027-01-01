@@ -14,7 +14,13 @@ import {
   OverdubStemType,
   OverdubStyle,
   OverdubVramMode,
+  PlanVerifiedTransitionRequest,
+  PlanVerifiedTransitionResult,
   SetArchitectPlan,
+  SurTaalAnalyzeRequest,
+  SurTaalAuditRequest,
+  SurTaalBuildRequest,
+  SurTaalToolResult,
   TrackMetadata,
   TransitionAnalysisResult,
 } from '../src/bridge/types';
@@ -62,6 +68,10 @@ export interface McpRuntimeContext {
   abortTransition: (txId?: string) => Promise<{ ok: boolean }>;
   generateOverdub?: (req: OverdubGenerateRequest) => Promise<OverdubGenerateResult>;
   clearOverdub?: (deckId: DeckId, slot?: number) => { ok: boolean };
+  planVerifiedTransition?: (req: PlanVerifiedTransitionRequest) => Promise<PlanVerifiedTransitionResult>;
+  analyzeTrackSurTaal?: (req: SurTaalAnalyzeRequest) => Promise<SurTaalToolResult>;
+  auditMashupSurTaal?: (req: SurTaalAuditRequest) => Promise<SurTaalToolResult>;
+  buildVerifiedMashup?: (req: SurTaalBuildRequest) => Promise<SurTaalToolResult>;
   onAuditEntry?: (entry: McpAuditEntry) => void;
 }
 
@@ -82,7 +92,7 @@ export interface JsonRpcResponse {
 const VALID_DECKS = new Set<DeckId>(['A', 'B', 'C', 'D']);
 
 function normalizeDeckArg(raw: unknown): DeckId | null {
-  const s = String(raw ?? '').trim().toUpperCase().replace(/^DECK_/, '');
+  const s = String(raw ?? '').trim().toUpperCase().replace(/^DECK_?/, '');
   if (VALID_DECKS.has(s as DeckId)) {
     return s as DeckId;
   }
@@ -94,6 +104,18 @@ function clampRange(val: number, lo: number, hi: number): { value: number; clamp
   if (val < lo) return { value: lo, clamped: true };
   if (val > hi) return { value: hi, clamped: true };
   return { value: val, clamped: false };
+}
+
+function sanitizeMcpPathArg(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('\0')) return undefined;
+  return trimmed;
+}
+
+function hasNullBytePath(raw: unknown): boolean {
+  return typeof raw === 'string' && raw.includes('\0');
 }
 
 export const MCP_TOOLS_LIST = [
@@ -109,13 +131,13 @@ export const MCP_TOOLS_LIST = [
   },
   {
     name: 'load_track_to_deck',
-    description: 'Load a library track onto Deck A/B/C/D. Enforces On-Air Lock (rejects playing audible decks).',
+    description: 'Load a library track ID or an arbitrary local audio file path onto Deck A/B/C/D. Enforces On-Air Lock (rejects playing audible decks).',
     inputSchema: {
       type: 'object',
-      required: ['deck', 'trackId'],
       properties: {
         deck: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
         trackId: { type: 'string' },
+        filePath: { type: 'string' },
       },
     },
   },
@@ -301,6 +323,77 @@ export const MCP_TOOLS_LIST = [
       },
     },
   },
+  {
+    name: 'plan_verified_og_transition',
+    description: 'Plan, psychoacoustically verify (R1-R4 + 15-metric BadMixReport), and optionally submit a verified OG DJ transition plan to the Rust engine.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        track_a_path: { type: 'string' },
+        track_b_path: { type: 'string' },
+        track_a_id: { type: 'string' },
+        track_b_id: { type: 'string' },
+        anchor_bar: { type: 'number', minimum: 1 },
+        anchor_deck: { type: 'string', enum: ['A', 'B'] },
+        apply_to_engine: { type: 'boolean' },
+        force_apply: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'analyze_track_sur_taal',
+    description: 'Run Law T1 Sur-Taal pure-math bar, Sam downbeat, ThekaLock/Alap, Adhara-Swara, and breath-bounded vocal phrase analysis on an audio track or vocal stem.',
+    inputSchema: {
+      type: 'object',
+      required: ['track_path'],
+      properties: {
+        track_path: { type: 'string' },
+        vocals_path: { type: 'string' },
+        bpm_hint: { type: 'number', minimum: 40, maximum: 260 },
+        is_vocal_stem: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'audit_mashup_sur_taal',
+    description: 'Audit a rendered mashup WAV and plan JSON against the 5 hard Sur-Taal mathematical vetoes (ALAP_VIOLATION, SAM_TAAL_DRIFT, VIVADI_SWARA_CLASH, NYASA_SUR_DRIFT/VADI_SAMVADI, SYLLABLE_CHOP/DUAL_GAYAK_BLEED).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mashup_wav_path: { type: 'string' },
+        plan_json_path: { type: 'string' },
+        host_master_path: { type: 'string' },
+        host_vocals_path: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'build_verified_mashup',
+    description: 'Solve an optimal Sur-Taal-verified continuous mashup plan via Bellman DP (accepting either explicit host_master_path + donor_specs or auto-selected track_pool), render through oneshot_mashup_engine.py, and return the audited WAV and Sur-Taal mathematical report.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        host_master_path: { type: 'string' },
+        host_vocals_path: { type: 'string' },
+        host_bpm: { type: 'number', minimum: 40, maximum: 260 },
+        target_key: { type: 'object' },
+        target_scale_pcs: { type: 'array', items: { type: 'number' } },
+        donor_specs: { type: 'array', items: { type: 'object' } },
+        track_pool: { type: 'array', items: { type: 'object' } },
+        auto_select_host: { type: 'boolean' },
+        audit_slices: { type: 'array', items: { type: 'object' } },
+        output_wav_path: { type: 'string' },
+        output_mp3_path: { type: 'string' },
+        plan_output_path: { type: 'string' },
+        report_json_path: { type: 'string' },
+        target_lufs: { type: 'number' },
+        ceiling_dbtp: { type: 'number' },
+        unmask_depth_db: { type: 'number' },
+        min_gap_bars: { type: 'number' },
+        render: { type: 'boolean' },
+      },
+    },
+  },
 ];
 
 export class McpJsonRpcRouter {
@@ -349,7 +442,7 @@ export class McpJsonRpcRouter {
         id,
         result: {
           protocolVersion: '2024-11-05',
-          serverInfo: { name: 'cuedeck-mcp', version: '0.1.0' },
+          serverInfo: { name: 'cuedeck-mcp', version: '0.5.0' },
           capabilities: {
             tools: {},
             resources: {},
@@ -413,7 +506,37 @@ export class McpJsonRpcRouter {
       const t0 = performance.now();
       const caps = this.ctx.getCapabilities();
 
-      switch (toolName) {
+      try {
+        return await this.dispatchToolCall(id, toolName, args, caps, t0);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.emitAudit(toolName, `error=${msg.slice(0, 80)}`, 'DENIED_CAPABILITY', t0);
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ ok: false, error: msg }) }],
+          },
+        };
+      }
+    }
+
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method not found: ${method}` },
+    };
+  }
+
+  private async dispatchToolCall(
+    id: string | number | null,
+    toolName: string,
+    args: Record<string, unknown>,
+    caps: McpCapabilityConfig,
+    t0: number,
+  ): Promise<JsonRpcResponse> {
+    switch (toolName) {
         case 'get_live_state': {
           if (!caps.read_live_telemetry) {
             this.emitAudit(toolName, 'denied by scope', 'DENIED_CAPABILITY', t0);
@@ -477,12 +600,19 @@ export class McpJsonRpcRouter {
 
         case 'load_track_to_deck': {
           const deck = normalizeDeckArg(args.deck);
-          const trackId = String(args.trackId ?? '').trim();
+          if (hasNullBytePath(args.trackId) || hasNullBytePath(args.filePath)) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              error: { code: -32602, message: 'Invalid trackId or filePath parameter' },
+            };
+          }
+          const trackId = sanitizeMcpPathArg(args.filePath) ?? sanitizeMcpPathArg(args.trackId) ?? '';
           if (!deck || !trackId) {
             return {
               jsonrpc: '2.0',
               id,
-              error: { code: -32602, message: 'Invalid deck or trackId parameter' },
+              error: { code: -32602, message: 'Invalid deck or trackId/filePath parameter' },
             };
           }
           if (this.ctx.isDeckOnAirLocked(deck)) {
@@ -972,7 +1102,10 @@ export class McpJsonRpcRouter {
           if (!deckId) {
             return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid deck_id' } };
           }
-          const sourceAudioPath = String(args.source_file_path ?? '').trim();
+          if (hasNullBytePath(args.source_file_path)) {
+            return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid source_file_path' } };
+          }
+          const sourceAudioPath = sanitizeMcpPathArg(args.source_file_path) ?? '';
           if (!sourceAudioPath) {
             return {
               jsonrpc: '2.0',
@@ -1053,20 +1186,209 @@ export class McpJsonRpcRouter {
           };
         }
 
+        case 'plan_verified_og_transition': {
+          if (!caps.stage_ghost_curves_and_crates) {
+            this.emitAudit(toolName, 'denied by scope', 'DENIED_CAPABILITY', t0);
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: 'Capability stage_ghost_curves_and_crates is disabled.' }],
+              },
+            };
+          }
+          if (hasNullBytePath(args.track_a_path) || hasNullBytePath(args.track_b_path)) {
+            return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid track path argument' } };
+          }
+          const anchorDeck = normalizeDeckArg(args.anchor_deck ?? 'A') ?? 'A';
+          const anchorBar =
+            args.anchor_bar !== undefined ? Math.max(1, Math.round(Number(args.anchor_bar))) : 17;
+          const applyToEngine = args.apply_to_engine !== false;
+          const forceApply = Boolean(args.force_apply ?? false);
+
+          const res = (await this.ctx.planVerifiedTransition?.({
+            trackAPath: sanitizeMcpPathArg(args.track_a_path),
+            trackBPath: sanitizeMcpPathArg(args.track_b_path),
+            trackAId: typeof args.track_a_id === 'string' ? args.track_a_id : undefined,
+            trackBId: typeof args.track_b_id === 'string' ? args.track_b_id : undefined,
+            anchorBar,
+            anchorDeck,
+            applyToEngine,
+            forceApply,
+          })) ?? {
+            ok: false,
+            error: 'Verified transition planner unavailable in standalone mode.',
+          };
+
+          const tech = res.transition_plan?.technique ?? 'unknown';
+          const passed = res.bad_mix_report?.passed;
+          this.emitAudit(
+            toolName,
+            `bar=${anchorBar} tech=${tech} gate=${passed === false ? 'BLOCKED' : 'PASS'}`,
+            res.ok ? (res.appliedToEngine ? 'OK' : 'STAGE_ONLY') : 'DENIED_CAPABILITY',
+            t0,
+          );
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              isError: !res.ok,
+              content: [{ type: 'text', text: JSON.stringify(res) }],
+            },
+          };
+        }
+
+        case 'analyze_track_sur_taal': {
+          if (!caps.read_library_and_analysis) {
+            this.emitAudit(toolName, 'denied by scope', 'DENIED_CAPABILITY', t0);
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: 'Capability read_library_and_analysis is disabled.' }],
+              },
+            };
+          }
+          if (hasNullBytePath(args.track_path) || hasNullBytePath(args.vocals_path)) {
+            return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid path argument' } };
+          }
+          const trackPath = sanitizeMcpPathArg(args.track_path) ?? '';
+          if (!trackPath) {
+            return { jsonrpc: '2.0', id, error: { code: -32602, message: 'track_path is required' } };
+          }
+          const res = (await this.ctx.analyzeTrackSurTaal?.({
+            track_path: trackPath,
+            vocals_path: sanitizeMcpPathArg(args.vocals_path),
+            bpm_hint: args.bpm_hint !== undefined ? Number(args.bpm_hint) : undefined,
+            is_vocal_stem: args.is_vocal_stem !== undefined ? Boolean(args.is_vocal_stem) : undefined,
+          })) ?? { ok: false, error: 'Sur-Taal analyzer unavailable in standalone mode.' };
+          const hasErr = res.ok === false || Boolean(res.error);
+          this.emitAudit(toolName, `track=${path.basename(trackPath)}`, hasErr ? 'DENIED_CAPABILITY' : 'OK', t0);
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              isError: hasErr,
+              content: [{ type: 'text', text: JSON.stringify(res) }],
+            },
+          };
+        }
+
+        case 'audit_mashup_sur_taal': {
+          if (!caps.read_library_and_analysis) {
+            this.emitAudit(toolName, 'denied by scope', 'DENIED_CAPABILITY', t0);
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: 'Capability read_library_and_analysis is disabled.' }],
+              },
+            };
+          }
+          for (const k of ['mashup_wav_path', 'plan_json_path', 'host_master_path', 'host_vocals_path']) {
+            if (hasNullBytePath(args[k])) {
+              return { jsonrpc: '2.0', id, error: { code: -32602, message: `Invalid ${k}` } };
+            }
+          }
+          const res = (await this.ctx.auditMashupSurTaal?.({
+            mashup_wav_path: sanitizeMcpPathArg(args.mashup_wav_path),
+            plan_json_path: sanitizeMcpPathArg(args.plan_json_path),
+            host_master_path: sanitizeMcpPathArg(args.host_master_path),
+            host_vocals_path: sanitizeMcpPathArg(args.host_vocals_path),
+          })) ?? { ok: false, error: 'Sur-Taal auditor unavailable in standalone mode.' };
+          const hasErr = res.ok === false || Boolean(res.error);
+          this.emitAudit(
+            toolName,
+            `passed=${String(res.passed ?? false)}`,
+            hasErr ? 'DENIED_CAPABILITY' : 'OK',
+            t0,
+          );
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              isError: hasErr,
+              content: [{ type: 'text', text: JSON.stringify(res) }],
+            },
+          };
+        }
+
+        case 'build_verified_mashup': {
+          if (!caps.stage_ghost_curves_and_crates) {
+            this.emitAudit(toolName, 'denied by scope', 'DENIED_CAPABILITY', t0);
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: 'Capability stage_ghost_curves_and_crates is disabled.' }],
+              },
+            };
+          }
+          for (const k of ['host_master_path', 'host_vocals_path', 'output_wav_path', 'output_mp3_path', 'plan_output_path', 'report_json_path']) {
+            if (hasNullBytePath(args[k])) {
+              return { jsonrpc: '2.0', id, error: { code: -32602, message: `Invalid ${k}` } };
+            }
+          }
+          const hostMasterPath = sanitizeMcpPathArg(args.host_master_path) ?? '';
+          const donorSpecs = Array.isArray(args.donor_specs) ? (args.donor_specs as Array<Record<string, unknown>>) : [];
+          const trackPool = Array.isArray(args.track_pool) ? (args.track_pool as Array<Record<string, unknown>>) : [];
+          const hasExplicitHost = Boolean(hostMasterPath && donorSpecs.length > 0);
+          const hasTrackPool = trackPool.length >= 2;
+          if (!hasExplicitHost && !hasTrackPool) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              error: { code: -32602, message: 'Provide either (host_master_path and non-empty donor_specs) or track_pool (length >= 2)' },
+            };
+          }
+          for (const ds of donorSpecs) {
+            if (hasNullBytePath(ds.stem_path) || hasNullBytePath(ds.track_path)) {
+              return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid donor_specs path' } };
+            }
+          }
+          for (const tr of trackPool) {
+            if (hasNullBytePath(tr.master_path) || hasNullBytePath(tr.vocals_path)) {
+              return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid track_pool path' } };
+            }
+          }
+          const reqPayload: SurTaalBuildRequest = {
+            ...(args as Record<string, unknown>),
+            ...(hostMasterPath ? { host_master_path: hostMasterPath } : {}),
+            ...(donorSpecs.length > 0 ? { donor_specs: donorSpecs } : {}),
+            ...(hasTrackPool ? { track_pool: trackPool } : {}),
+          };
+          const res = (await this.ctx.buildVerifiedMashup?.(reqPayload)) ?? {
+            ok: false,
+            error: 'Sur-Taal mashup builder unavailable in standalone mode.',
+          };
+          const hasErr = res.ok === false || res.refused === true || Boolean(res.error);
+          this.emitAudit(
+            toolName,
+            hasTrackPool ? `track_pool=${trackPool.length}` : `host=${path.basename(hostMasterPath)} donors=${donorSpecs.length}`,
+            hasErr ? 'DENIED_CAPABILITY' : 'STAGE_ONLY',
+            t0,
+          );
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              isError: hasErr,
+              content: [{ type: 'text', text: JSON.stringify(res) }],
+            },
+          };
+        }
+
         default:
           return {
             jsonrpc: '2.0',
             id,
             error: { code: -32601, message: `Unknown tool: ${toolName}` },
           };
-      }
     }
-
-    return {
-      jsonrpc: '2.0',
-      id,
-      error: { code: -32601, message: `Method not found: ${method}` },
-    };
   }
 }
 
@@ -1168,6 +1490,16 @@ export function startMcpHttpServer(
       req.on('data', (chunk) => {
         body += chunk.toString('utf8');
         if (body.length > 1024 * 1024) {
+          if (!res.headersSent) {
+            res.writeHead(413, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: null,
+                error: { code: -32600, message: 'Request body exceeds 1 MB limit' },
+              }),
+            );
+          }
           req.destroy();
         }
       });

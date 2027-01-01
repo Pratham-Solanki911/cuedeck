@@ -128,6 +128,107 @@ export type AudioDriverMode =
   | 'WASAPI Exclusive'
   | 'Null Clock';
 
+export type TransitionTechniqueId =
+  | 'lr24_eq_swap'
+  | 'varispeed_ramp'
+  | 'half_double_pivot'
+  | 'drum_reset_bar'
+  | 'pedal_drone'
+  | 'riser_freeze_colddrop'
+  | string;
+
+export interface PlanVerifiedTransitionRequest {
+  trackAPath?: string;
+  trackBPath?: string;
+  trackAId?: string;
+  trackBId?: string;
+  anchorBar?: number;
+  anchorDeck?: DeckId;
+  applyToEngine?: boolean;
+  forceApply?: boolean;
+}
+
+export interface BadMixReport {
+  passed: boolean;
+  failures?: string[];
+  warnings?: string[];
+  metrics?: Record<string, unknown>;
+}
+
+export interface VerifiedTransitionPlanData {
+  technique?: TransitionTechniqueId;
+  anchor_bar?: number;
+  anchor_deck?: string;
+  duration_bars?: number;
+  summary?: string;
+  [key: string]: unknown;
+}
+
+export interface PlanVerifiedTransitionResult {
+  ok: boolean;
+  appliedToEngine?: boolean;
+  separation_policy?: Record<string, unknown>;
+  collision_matrix?: Record<string, unknown>;
+  transition_plan?: VerifiedTransitionPlanData;
+  bad_mix_report?: BadMixReport;
+  error?: string;
+}
+
+export interface SurTaalAnalyzeRequest {
+  track_path: string;
+  vocals_path?: string;
+  bpm_hint?: number;
+  is_vocal_stem?: boolean;
+}
+
+export interface SurTaalAuditRequest {
+  mashup_wav_path?: string;
+  plan_json_path?: string;
+  host_master_path?: string;
+  host_vocals_path?: string;
+}
+
+export interface SurTaalBuildRequest {
+  host_master_path?: string;
+  host_vocals_path?: string;
+  host_bpm?: number;
+  target_key?: { pc: number; mode: 'minor' | 'major' };
+  target_scale_pcs?: number[];
+  donor_specs?: Array<Record<string, unknown>>;
+  track_pool?: Array<Record<string, unknown>>;
+  auto_select_host?: boolean;
+  output_wav_path?: string;
+  output_mp3_path?: string;
+  plan_output_path?: string;
+  report_json_path?: string;
+  target_lufs?: number;
+  ceiling_dbtp?: number;
+  unmask_depth_db?: number;
+  render?: boolean;
+  [key: string]: unknown;
+}
+
+export interface SurTaalToolResult {
+  ok?: boolean;
+  refused?: boolean;
+  error_code?: string;
+  message?: string;
+  missing_donors?: string[];
+  pair_refusals?: Array<Record<string, unknown>>;
+  compatible_subsets?: Array<Record<string, unknown>>;
+  passed?: boolean;
+  error?: string;
+  [key: string]: unknown;
+}
+
+export interface VerifiedTransitionBadgeState {
+  technique: TransitionTechniqueId;
+  label: string;
+  passed: boolean;
+  anchorBar: number;
+  summary?: string;
+}
+
 export interface AutoMixState {
   queueTrackIds: string[];
   queueIndex: number;
@@ -142,6 +243,7 @@ export interface AutoMixState {
   plainEnglishReason: string;
   smartOrdered: boolean;
   aiPromptNotice: string | null;
+  verifiedPlan?: VerifiedTransitionBadgeState | null;
 }
 
 export type TransportState =
@@ -611,6 +713,7 @@ export interface OpenDjPreloadApi {
   pickOverdubDonor?: () => Promise<DonorPickResult>;
   generateOverdub?: (req: OverdubGenerateRequest) => Promise<OverdubGenerateResult>;
   cancelOverdub?: () => Promise<{ ok: boolean }>;
+  planVerifiedTransition?: (req: PlanVerifiedTransitionRequest) => Promise<PlanVerifiedTransitionResult>;
   onOverdubProgress?: (listener: (ev: OverdubProgressEvent) => void) => () => void;
   getPathForFile?: (file: File) => string;
   dispatchCommand: (cmd: Record<string, unknown>) => Promise<void>;

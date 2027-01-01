@@ -6,6 +6,7 @@ use opendj_dsp::automation::DeckIndex;
 use opendj_dsp::crossfader::CrossfaderSide;
 use opendj_dsp::declick::{ms_to_frames, DeclickCrossfader, LinearRamp, MAX_DECLICK_FRAMES};
 use opendj_dsp::dub_echo::DubEchoDelay;
+use opendj_dsp::dynamic_unmasker::DynamicUnmaskerStereo;
 use opendj_dsp::eq_lr4::{BiquadStereoF64, BipolarChannelFilter, Lr4IsolatorEq};
 use opendj_dsp::stems_rt::RtStemIsolator;
 use opendj_dsp::stretch::{sample_cubic_hermite_stereo, DeckTimePitchProcessor};
@@ -95,6 +96,7 @@ pub struct OverdubRegionSlot {
     pub frames: Option<Arc<Vec<[f32; 2]>>>,
     pub start_sample: u64,
     pub gain: f32,
+    pub room_send_db: f32,
     pub muted: bool,
     pub vocal_pocket_carve: bool,
     pub pocket_mid_biquad: BiquadStereoF64,
@@ -109,6 +111,7 @@ impl OverdubRegionSlot {
             frames: None,
             start_sample: 0,
             gain: 1.0,
+            room_send_db: -120.0,
             muted: false,
             vocal_pocket_carve: false,
             pocket_mid_biquad,
@@ -120,6 +123,7 @@ impl OverdubRegionSlot {
         self.pocket_mid_biquad
             .set_peaking_eq(1850.0, 0.9, -2.8, sample_rate as f64);
         self.pocket_mid_biquad.reset_state();
+        self.room_send_db = -120.0;
         self.was_active = false;
     }
 }
@@ -191,6 +195,7 @@ pub struct RtDeck {
     pub stem_gains: [LinearRamp; 4],
     pub dub_echo: DubEchoDelay,
     pub fx_dub_echo_send: LinearRamp,
+    pub unmasker: DynamicUnmaskerStereo,
     pub pfl_cue: bool,
     pub crossfader_side: CrossfaderSide,
 
@@ -279,6 +284,7 @@ impl RtDeck {
             ],
             dub_echo: DubEchoDelay::new(sr),
             fx_dub_echo_send: LinearRamp::new(0.0),
+            unmasker: DynamicUnmaskerStereo::new(sr),
             pfl_cue: false,
             crossfader_side: default_side,
             jump_declick: DeclickCrossfader::new(),
@@ -329,6 +335,7 @@ impl RtDeck {
         self.filter.set_norm(flt_norm);
         self.stem_isolator = RtStemIsolator::new(sr);
         self.dub_echo = DubEchoDelay::new(sr);
+        self.unmasker.set_sample_rate(sr);
         for ov in &mut self.overdub_slots {
             ov.set_sample_rate(sr);
         }
@@ -338,6 +345,30 @@ impl RtDeck {
     pub fn min_loop_samples(&self) -> u64 {
         // >= 10 ms hard floor (`ux_and_micro_spec.md` §4.3)
         ((0.010 * self.sample_rate).ceil() as u64).max(32)
+    }
+
+    /// Returns the overdub-slot index used by the `ParamLane::RoomSendDb`
+    /// automation lane and by the per-deck room-send tap in the live audio
+    /// graph. Policy (locked by `claude-rust-smith` joint wire-up): prefer the
+    /// loaded "masker" slot 4, fall back to loaded slot 5, else slot 0. Slot 0
+    /// is always valid even when empty — the resulting send will still be the
+    /// slot's `room_send_db` (default `-120.0 dB`, i.e. muted).
+    #[inline]
+    pub fn active_room_send_slot(&self) -> usize {
+        if self.overdub_slots[4].frames.is_some() {
+            4
+        } else if self.overdub_slots[5].frames.is_some() {
+            5
+        } else {
+            0
+        }
+    }
+
+    /// Current `room_send_db` for the active masker slot (see
+    /// [`RtDeck::active_room_send_slot`]).
+    #[inline]
+    pub fn active_room_send_db(&self) -> f32 {
+        self.overdub_slots[self.active_room_send_slot()].room_send_db
     }
 
     #[inline]

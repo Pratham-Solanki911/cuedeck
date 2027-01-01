@@ -1,6 +1,6 @@
 # CueDeck Systems and DSP Architecture
 
-This document details the four-thread real-time architecture, lock-free telemetry layout, WebGPU waveform pipeline, bar-by-bar Acoustic DNA extraction, Cross-Deck Auto-Carve DSP, 10-lane piecewise choreography, AI Bandmate 4 GB / 6 GB GPU layer-streaming engine, `From Another Song` phase-locked cross-song stem extraction, and exact signal-processing equations implemented in CueDeck `v0.4.1` across `crates/opendj-dsp`, `crates/opendj-waveform`, `crates/opendj-engine`, `crates/opendj-napi`, and `apps/desktop`.
+This document details the four-thread real-time architecture (`98 us` median WASAPI callback), lock-free telemetry layout, WebGPU waveform pipeline, decision-gated musical transition planner (`R1` to `R4` + 7-technique router), "Separate Less" policy, 10-stage Same-Room Studio Master Chain, 15-metric psychoacoustic quality gate (`bad_mix_detector.py`), bar-by-bar Acoustic DNA extraction, Cross-Deck Auto-Carve DSP, 128-segment piecewise choreography, AI Bandmate 4 GB / 6 GB GPU layer-streaming engine, and `From Another Song` phase-locked cross-song stem extraction implemented in CueDeck `v0.5.0` across `crates/opendj-dsp`, `crates/opendj-waveform`, `crates/opendj-engine`, `crates/opendj-napi`, and `apps/desktop`.
 
 ---
 
@@ -31,7 +31,7 @@ CueDeck isolates hard real-time audio synthesis from disk decoding, network I/O,
 |  - cpal / WASAPI Shared & Exclusive / CoreAudio / PipeWire / Null |
 |  - Windows MMCSS "Pro Audio" priority (AVRT_PRIORITY_CRITICAL)    |
 |  - 0 heap allocs, 0 deallocs, 0 mutexes, 0 syscalls               |
-|  - 2.67 ms nominal budget (128 frames @ 48 kHz)                   |
+|  - 2.67 ms budget (128 frames @ 48 kHz; 98 us median WASAPI)      |
 +-------------------------------------------------------------------+
      ^ rtrb::Consumer<LoadedDeckAsset>  | rtrb::Producer<RetiredAsset>
      |                                  v rtrb::Producer<[f32; 2]> (rec)
@@ -150,13 +150,75 @@ Implemented in `crates/opendj-dsp/src/clash_carve.rs` for zero-allocation execut
 - **Dual-Band Collision Detection:** Tracks per-deck `300 Hz to 3.8 kHz` Mid vocal and `< 150 Hz` sub-bass envelopes (`10 ms` attack, `150 ms` release) and selects the dominant deck per band with `1.08x` hysteresis plus a `1.06x` Master-deck priority bonus.
 - **Dynamic Mid & Sub-Bass Carving:** Applies an RBJ peaking pocket at `1850 Hz` (`Q = 0.85`, default `-4.5 dB` max depth, clamped `[-9.0, 0.0] dB`) on the Mid channel (`0.5 * (L + R)`) and a `< 145 Hz` RBJ low-shelf (default `-4.0 dB` max depth, clamped `[-9.0, 0.0] dB`) on competing non-dominant decks, updating biquad coefficients smoothly every `16` frames.
 
-### 4.9 10-Lane Piecewise `AutomationBlock` Choreography
+### 4.9 Piecewise `AutomationBlock` Choreography and 128-Bit Override Mask
 
-`crates/opendj-dsp/src/automation.rs` (`MAX_COMPILED_SEGMENTS = 64`) compiles multi-lane `ScheduledTransaction` curves into fixed-size `Copy` `AutomationBlock` payloads across `10` per-deck choreography lanes (`fader`, `eq_low_db`, `eq_mid_db`, `eq_high_db`, `filter`, `stem_drums`, `stem_bass`, `stem_vocals`, `stem_other`, `dub_echo_send`) plus `crossfader`, evaluating intra-buffer sample offsets with `0-sample` jitter on Thread 1.
+`crates/opendj-dsp/src/automation.rs` (`MAX_COMPILED_SEGMENTS = 128`) compiles multi-lane `ScheduledTransaction` curves into fixed-size `Copy` `AutomationBlock` records covering `15` per-deck lanes (`Fader`, `TrimDb`, `EqLowDb`, `EqMidDb`, `EqHighDb`, `FilterNorm`, `PitchRatio`, `StemDrumsGain`, `StemBassGain`, `StemVocalsGain`, `StemOtherGain`, `FxDubEchoSend`, `UnmaskDepthDb`, `RoomSendDb`, `TiltDbPerOct`) plus `3` mixer-global lanes (`Crossfader`, `MasterGlueThresholdDb`, `MasterCeilingDbTp`), protected by a lock-free 128-bit `[AtomicU64; 2]` `HumanOverrideBitmask` with `0-sample` jitter intra-buffer offsets on Thread 1.
 
 ---
 
-## 5. AI Bandmate Overdubs and GPU Layer-Streaming (`overdub_worker.py`)
+## 5. Decision-Gated Transition Planner (`R1` to `R4`) and 15-Metric Quality Gate
+
+### 5.1 Role-Asymmetric Downbeat Collision Matrix and `R1` to `R4` Gates
+
+`apps/desktop/scripts/neural-overdub/collision_matrix.py` runs `beat-this` beat and downbeat tracking, 36-bin `cos^2`-weighted HPCP chromas, a `25 Hz` to `180 Hz` bass-f0 pedal tracker (`librosa.pyin`), and a 12-semitone shift sweep to enforce four hard placement gates:
+
+- **`R1` Swing JND (`|Delta swing| <= 0.08`):** Refuses concurrent rhythmic stacking between incompatible swing feels (such as `12/8` against `4/4`).
+- **`R2` Tempo Stretch Ceiling (`[0.80, 1.35]`):** Refuses concurrent stacking when tempo scaling falls outside `[0.80, 1.35]`.
+- **`R3` Downbeat Pitch-Class Collision Gate:** Requires `>= 3` of `4` shared downbeat pitch classes and `0` simultaneous semitone collisions (`b2` vs `2`, `3` vs `b3`, `b7` vs `7` mod-12 classes `{1, 11}`).
+- **`R4` Exposed Sustained Solo Protection (`stem_restoration.py`):** When `sustained_mid_high_ratio > 0.70` and `low_perc_delta_db < -14.0 dB` (solo orchestral or acoustic passages lacking heavy kick drums), forces `separate = False` and `0.0 st` untouched `48 kHz` master playback.
+
+### 5.2 Gap-Size 7-Technique Router (`transition_planner.py`)
+
+Based on key distance `|k|`, tempo gap, swing delta, collision count, and `R4`, the planner routes each boundary to one of seven named techniques:
+
+1. **Silk Band Swap (`eq_swap` / `lr24_eq_swap`):** Standard `LR4` `24 dB/octave` band swap when `|k| <= 2` semitones and tempo gap `<= 6%`.
+2. **Tempo Glide (`varispeed` / `varispeed_ramp`):** Varispeed tempo ramp when `|k| <= 2` semitones and tempo gap is `6%` to `12%`.
+3. **Half-Time Pivot (`halftime_pivot` / `half_double_pivot`):** Half/double-time pivot when `|k| <= 2` semitones and tempo gap exceeds `12%`.
+4. **Drum Breakdown (`drum_reset_bar`):** Sequential drum reset bar when `R4` solo protection fires (`|k| <= 2`), swing delta exceeds `0.08`, or pitch-class collisions occur.
+5. **Harmonic Drone Bridge (`pedal_drone`):** Sub-bass and octave drone stack anchored on `C1 = 32.703196 Hz` at the destination pitch class when `2 < |k| <= 5` semitones.
+6. **Riser & Cold Drop (`riser_freeze_colddrop`):** Sequential handoff when `|k| > 5` semitones (or `R4` with `|k| > 2`), loading synthesized riser and cold-drop `PreRenderedMasker` WAVs into dedicated engine deck slots `4` and `5`.
+7. **Motif Overlay (`motif_overlay`):** Targeted melodic/motif overlay across phrase boundaries.
+
+### 5.3 "Separate Less" Policy and 10-Stage Same-Room Studio Master Chain
+
+- **`stem_restoration.py`:** Preserves lossless `48 kHz` raw masters whenever `LR24` swaps (`full_eq_swap`) or `R4` solo protection applies, and adds multi-band `1.5 kHz` to `3.8 kHz` de-ringing restoration (`harsh_to_warm_db_delta <= +1.0 dB` target) plus optional user-local `Apollo` MSR checkpoints (`JusperLee/Apollo`, `CC-BY-SA-4.0`, never bundled in MIT/Apache installers).
+- **32-Band Mid-Only Dynamic Unmasker (`crates/opendj-dsp/src/dynamic_unmasker.rs`):** Sidechains Deck B's Mid channel from Deck A across `32` log-spaced bands (`40 Hz` to `16 kHz`, `5 ms` attack, `80 ms` release) via serial RBJ peaking notches (`Q = 4.3`), leaving the Side channel untouched to preserve stereo width.
+- **Shared-Room Studio Bus (`crates/opendj-dsp/src/shared_room_bus.rs`):** Zero-allocation partitioned convolution reverb (`100%` MIT analytic `1.15 s RT60` velvet-noise + `4x4` Hadamard FDN studio room impulse response) paired with a `1 kHz`-pivoted spectral tilt equalizer and Mid/Side `IACC` width matcher.
+- **Master Bus Chain (`crates/opendj-dsp/src/master_bus.rs`):** Stereo-linked `2:1` soft-knee (`6 dB`) glue compressor (`30 ms` attack, `100 ms` to `280 ms` program auto-release), ITU-R BS.1770-4 K-weighted momentary/short-term LUFS and PSR metering, Fletcher-Munson `+1.5 dB` at `3 kHz` shelf below `-20 LUFS`, and a `4x` `12-tap` Kaiser-sinc polyphase FIR true-peak limiter (`1.5 ms` lookahead, `-1.0 dBTP` ceiling).
+
+### 5.4 15-Metric Psychoacoustic Bad-Mix Quality Gate (`bad_mix_detector.py`)
+
+`evaluate_transition_mix` validates rendered transitions against `15` zero-external-weight metrics before `AutoMix` marks a transition `Verified Smooth`:
+
+1. `sethares_roughness_excess_90p` (Vassilakis/Sethares sensory roughness 90th-percentile excess)
+2. `hpcp_correlation` (36-bin Harmonic Pitch Class Profile correlation)
+3. `tonnetz_distance` (6-D harmonic centroid distance)
+4. `flam_count` (Bock and Widmer SuperFlux `5 ms` to `40 ms` double-drum flam detector)
+5. `mfcc_mahalanobis` (13-dim MFCC timbre jump distance)
+6. `spectral_tilt_delta_db_oct` (`dB/octave` spectral balance delta)
+7. `momentary_lufs_jump` (`400 ms` BS.1770-4 loudness jump)
+8. `short_term_lufs_jump` (`3.0 s` BS.1770-4 loudness jump)
+9. `true_peak_dbtp` (`4x` oversampled true-peak ceiling)
+10. `psr_drop_db` (Peak-to-Short-Term Loudness Ratio dynamic crush drop)
+11. `iacc_delta` (24-band ERB Interaural Cross-Correlation width delta)
+12. `mono_sum_cancel_db_max` (worst-case mono fold-down phase cancellation)
+13. `groove_crosscorr` (onset-envelope groove cross-correlation)
+14. `swing_ratio_delta` (sub-beat swing ratio mismatch)
+15. `harsh_to_warm_db_delta` (`1.5 kHz` to `3.8 kHz` vs `150 Hz` to `600 Hz` Nokia-bandpass harshness guard)
+
+### 5.5 Sur-Taal Mathematical Grammar & Authoritative Refusal Policy (`sur_taal_math.py`, `raga_grammar_engine.py`)
+
+For continuous multi-donor mashups (`analyze_track_sur_taal`, `audit_mashup_sur_taal`, `build_verified_mashup`), CueDeck enforces Indian Classical *Sur-Taal* invariants directly on physical `< 150 Hz` kick transients, 4-beat `Sam` anchors, `theka_lock`/`is_alap` bars, `adhara_swara`, breath-bounded `mukhra` phrases, and symbolic `check_mashup_grammar` rules. CueDeck refuses apples-and-oranges mixes upfront rather than rendering slow-mo or clashing audio:
+
+- **`RAP_STRETCH_EXCEEDED` / `MELODIC_STRETCH_EXCEEDED`:** Spoken/percussive `rap_speech` (and rap-dominant `mixed`) donors must remain inside `[0.92, 1.08]` (`±8%`) tempo ratio and `[-2.0, +2.0]` semitones pitch shift; sung and choir melodic donors must remain inside `[0.82, 1.28]` and `[-4.0, +4.0]` semitones.
+- **`CHOIR_VIVADI_KEY_CLASH`:** Polyphonic `choir` and `sung` donors must align `Adhara-Sa` with the host tonic/relative scale (`0` `VIV-001`/`VIV-002` Vivadi overlap and polyphonic `nyasa_scale_hit_rate >= 0.72`) with zero `0.0 st` choir bypasses.
+- **`INSTRUMENTAL_LEAD_COLLISION`:** Per-bar `850 Hz` to `3,800 Hz` Mid-channel analysis on `host_master - host_vocals` measures narrowband harmonic crest and band RMS relative to full-band and track median levels (`has_instrumental_lead`), vetoing guest lead vocals placed over exposed instrumental solos while preserving steady bass-and-kick beds.
+- **`STEM_PERCUSSION_BLEED`:** On separated donor vocal/choir stems, HPSS percussive bleed (`percussive_bleed_ratio > 0.38`) combined with off-grid onset correlation (`G < 0.55`) or swing mismatch (`> 0.08`, such as `6/8` claps over `4/4` drums) triggers a hard veto.
+- **Structured Refusal Payload:** When no 0-violation schedule covers all donors, `build_verified_mashup` writes zero `.wav`/`.mp3` files and returns `SUR_TAAL_APPLES_AND_ORANGES_REFUSAL` with `missing_donors`, per-pair `pair_refusals`, and valid 2-track `compatible_subsets`.
+
+---
+
+## 6. AI Bandmate Overdubs and GPU Layer-Streaming (`overdub_worker.py`)
 
 CueDeck pairs a zero-download `< 300 ms` TypeScript Karplus-Strong tube-amp electric guitar and beat-locked drum synthesizer (`instant_dsp`, `0 MB` extra download, `MIT OR Apache-2.0`) with an optional 4-stage neural pipeline in `overdub_worker.py`:
 
@@ -173,5 +235,5 @@ CueDeck pairs a zero-download `< 300 ms` TypeScript Karplus-Strong tube-amp elec
 
 ### Rust Sample-Locked Playback (`crates/opendj-engine`) and Licensing
 
-- Supports up to `4` region overdub slots per deck (`MAX_OVERDUB_SLOTS = 4`), sub-sample 4-point Cubic Hermite interpolation locked to `playhead_sample`, a pre-allocated `-2.8 dB` at `1850 Hz` Mid-channel vocal-pocket biquad cut (`should_carve_overdub_vocal_pocket`) enabled automatically on guitar and melodic (`stem_other`) stems while extracted vocal stems (`stem_vocals`) play un-notched, `0` real-time heap allocations (verified across `100,000` RT callbacks), and full rendering into `.wav` mixdown exports.
-- Optional neural weights download on demand into local user app data (`HTDemucs` is `MIT`; `facebook/musicgen-melody` weights are `CC-BY-NC 4.0` non-commercial research weights) and are never bundled inside CueDeck installers.
+- Supports `6` pre-allocated overdub slots per deck (`MAX_OVERDUB_SLOTS = 6`: slots `0..3` for user AI Bandmate and `From Another Song` overdubs, and slots `4..5` reserved for engine `PreRenderedMasker` one-shots such as `riser_freeze_colddrop`), sub-sample 4-point Cubic Hermite interpolation locked to `playhead_sample`, a pre-allocated `-2.8 dB` at `1850 Hz` Mid-channel vocal-pocket biquad cut (`should_carve_overdub_vocal_pocket`) enabled automatically on guitar and melodic (`stem_other`) stems while extracted vocal stems (`stem_vocals`) play un-notched, `0` real-time heap allocations (verified across `100,000` RT callbacks), and full rendering into `.wav` mixdown exports.
+- Optional neural weights download on demand into local user app data (`HTDemucs` is `MIT`; `facebook/musicgen-melody` weights are `CC-BY-NC 4.0`; `Apollo` MSR is `CC-BY-SA 4.0`) and are never bundled inside CueDeck installers.

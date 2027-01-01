@@ -81,7 +81,7 @@ REQUIRED_PACKAGES = (
     "numpy",
 )
 VALID_INSTRUMENTS = ("electric_guitar", "drums", "guitar_and_drums")
-VALID_MODES = ("generate", "extract_stem")
+VALID_MODES = ("generate", "extract_stem", "plan_transition")
 VALID_STEM_TYPES = ("other", "vocals", "drums", "bass")
 VALID_VRAM_MODES = ("auto", "fast_6gb", "stream_4gb")
 VRAM_FAST_THRESHOLD_MB = 5324.8  # 5.2 GiB
@@ -990,6 +990,9 @@ def pitch_shift_and_time_stretch(
                 stretch_factor=1.0 / max(stretch_ratio, 1e-4),
                 pitch_shift_in_semitones=float(semitones),
                 high_quality=True,
+                transient_mode="smooth",
+                transient_detector="soft",
+                preserve_formants=True,
             )
             trim_n = int(round(pad_n * stretch_ratio))
             out = stretched[:, trim_n : trim_n + expected_len]
@@ -1525,19 +1528,27 @@ class OverdubEngine:
         donor_other_d = donor_stems_d["other"][:, d_lead_d : d_lead_d + d_len_d]
         donor_vocals_d = donor_stems_d["vocals"][:, d_lead_d : d_lead_d + d_len_d]
         donor_bass_d = donor_stems_d["bass"][:, d_lead_d : d_lead_d + d_len_d]
-        donor_rhythm_d = (donor_stems_d["drums"] + donor_stems_d["bass"])[:, d_lead_d : d_lead_d + d_len_d]
+        donor_drums_d = donor_stems_d["drums"][:, d_lead_d : d_lead_d + d_len_d]
+        donor_rhythm_d = (donor_drums_d + donor_bass_d)
 
-        # On vocal-free instrumental donor slices, HTDemucs routes upper violin/instrument harmonics
-        # into `vocals`; combining `other + vocals` preserves 100% of bow bite and vibrato.
+        # audio-dj-mixing safeguard: if donor slice lacks heavy drums (drums < full - 14 dB),
+        # bypass HTDemucs on the exported `other` stem and preserve the raw 48 kHz studio master!
+        donor_raw_region = donor_pad_slice[:, d_lead_in : d_lead_in + d_target_samples]
+        raw_rms_db = 20.0 * math.log10(max(float(np.sqrt(np.mean(donor_raw_region * donor_raw_region))), 1e-9))
+        drums_rms_db = 20.0 * math.log10(max(float(np.sqrt(np.mean(donor_drums_d * donor_drums_d))), 1e-9))
+        bypass_demucs_for_raw = stem_type == "other" and drums_rms_db < (raw_rms_db - 14.0)
+
+        # On vocal-free instrumental donor slices with drums, sum `other + vocals` so U-Net never strips bow harmonics.
         other_rms_db = 20.0 * math.log10(max(float(np.sqrt(np.mean(donor_other_d * donor_other_d))), 1e-9))
         voc_rms_db = 20.0 * math.log10(max(float(np.sqrt(np.mean(donor_vocals_d * donor_vocals_d))), 1e-9))
         use_other_plus_vocals = stem_type == "other" and (
             donor_instrumental is True or (donor_instrumental is None and voc_rms_db < other_rms_db - 9.0)
         )
-        if use_other_plus_vocals:
-            donor_sel_d = donor_other_d + donor_vocals_d
-        else:
-            donor_sel_d = donor_stems_d[stem_type][:, d_lead_d : d_lead_d + d_len_d]
+        if not bypass_demucs_for_raw:
+            if use_other_plus_vocals:
+                donor_sel_d = donor_other_d + donor_vocals_d
+            else:
+                donor_sel_d = donor_stems_d[stem_type][:, d_lead_d : d_lead_d + d_len_d]
 
         donor_mel_d = donor_other_d + donor_vocals_d
         donor_bass_rms_db = 20.0 * math.log10(max(float(np.sqrt(np.mean(donor_bass_d * donor_bass_d))), 1e-9))
@@ -1563,10 +1574,13 @@ class OverdubEngine:
             donor_bpm = estimate_bpm(donor_rhythm_d.mean(axis=0), donor_demucs_sr)
             donor_key = estimate_key_with_bass(donor_mel_d.mean(axis=0), donor_bass_d.mean(axis=0), donor_demucs_sr)
 
-        # Bring selected donor stem to target sample rate and apply surgical stem EQ
-        donor_stem_sr = resample_tensor(torch.from_numpy(donor_sel_d), donor_demucs_sr, src_sr).numpy()
+        # Bring selected donor stem to target sample rate and apply warm EQ floor (no telephone bandpass)
+        if bypass_demucs_for_raw:
+            donor_stem_sr = resample_tensor(torch.from_numpy(donor_raw_region), donor_sr, src_sr).numpy()
+        else:
+            donor_stem_sr = resample_tensor(torch.from_numpy(donor_sel_d), donor_demucs_sr, src_sr).numpy()
         if stem_type == "other":
-            sos = signal.butter(4, 175.0 / (0.5 * src_sr), btype="highpass", output="sos")
+            sos = signal.butter(4, 90.0 / (0.5 * src_sr), btype="highpass", output="sos")
             donor_stem_sr = signal.sosfiltfilt(sos, donor_stem_sr, axis=1).astype(np.float32)
         elif stem_type == "vocals":
             sos = signal.butter(4, 110.0 / (0.5 * src_sr), btype="highpass", output="sos")
@@ -1665,6 +1679,149 @@ class OverdubEngine:
         }
 
 
+def _normalize_anchor_deck(raw: str) -> str:
+    """Normalize deck identifiers ('A', 'deck_a', 'DeckA', etc.) to 'DeckA'..'DeckD'."""
+    token = str(raw or "").strip().lower().replace("_", "").replace("-", "")
+    mapping = {
+        "a": "DeckA",
+        "decka": "DeckA",
+        "b": "DeckB",
+        "deckb": "DeckB",
+        "c": "DeckC",
+        "deckc": "DeckC",
+        "d": "DeckD",
+        "deckd": "DeckD",
+    }
+    if token not in mapping:
+        raise ValueError(f"Invalid --anchor-deck {raw!r}; expected A..D or DeckA..DeckD")
+    return mapping[token]
+
+
+def run_plan_transition(args: argparse.Namespace) -> int:
+    """Run E3 -> E2 -> E7 -> E6 end-to-end transition planning for Electron/MCP."""
+    if args.track_a is None or args.track_b is None:
+        sys.stdout.write(json.dumps({"ok": False, "error": "--track-a and --track-b are required for --mode plan_transition"}) + "\n")
+        sys.stdout.flush()
+        return 2
+
+    worker_dir = str(Path(__file__).resolve().parent)
+    if worker_dir not in sys.path:
+        sys.path.insert(0, worker_dir)
+
+    import bad_mix_detector as bmd
+    import collision_matrix as cm
+    import stem_restoration as sr_mod
+    import transition_planner as tp
+
+    info_a = sf.info(str(args.track_a))
+    info_b = sf.info(str(args.track_b))
+    dur_a = info_a.frames / float(info_a.samplerate)
+    dur_b = info_b.frames / float(info_b.samplerate)
+
+    win_dur = 16.0
+    a_start = float(args.track_a_start_sec) if args.track_a_start_sec is not None else max(0.0, dur_a - 20.0)
+    a_end = min(dur_a, a_start + win_dur)
+    if a_end <= a_start:
+        a_start, a_end = 0.0, min(dur_a, win_dur)
+
+    b_start = float(args.track_b_start_sec) if args.track_b_start_sec is not None else 0.0
+    b_end = min(dur_b, b_start + win_dur)
+    if b_end <= b_start:
+        b_start, b_end = 0.0, min(dur_b, win_dur)
+
+    slice_a, sr_a, _, _ = read_audio_slice(args.track_a, a_start, a_end, lead_in_sec=0.0)
+    slice_b, sr_b, _, _ = read_audio_slice(args.track_b, b_start, b_end, lead_in_sec=0.0)
+    if sr_b != sr_a:
+        g = math.gcd(sr_a, sr_b)
+        slice_b = signal.resample_poly(slice_b.astype(np.float64), sr_a // g, sr_b // g, axis=1).astype(np.float32)
+
+    sr = sr_a
+    # E3 Separate-Less & Gate R4
+    separation_policy = sr_mod.decide_separation_policy(slice_b, sr, intent="motif_overlay")
+
+    # E2 Collision Matrix (R1-R4)
+    cm_res = cm.compute_collision_matrix(
+        slice_a.mean(axis=0), sr,
+        slice_b.mean(axis=0), sr,
+        overlap_bars=4,
+        beats_per_bar=int(args.beats_per_bar),
+        role="a_lead_b_bed",
+        intent="motif_overlay",
+    )
+
+    def _pc_from_label(label: str) -> int:
+        parts = label.strip().split()
+        if parts and parts[0] in PITCH_CLASSES:
+            return PITCH_CLASSES.index(parts[0])
+        return 0
+
+    out_pc = _pc_from_label(estimate_key_and_scale(slice_a.mean(axis=0), sr))
+    dest_pc = _pc_from_label(estimate_key_and_scale(slice_b.mean(axis=0), sr))
+    key_delta_st = float(((dest_pc - out_pc + 6) % 12) - 6)
+
+    anchor_deck = _normalize_anchor_deck(args.anchor_deck)
+    plan_id = args.plan_id or f"plan-{anchor_deck.lower()}-bar{int(args.anchor_bar)}"
+    masker_dir = args.masker_dir.resolve() if args.masker_dir is not None else None
+    transition_plan = tp.plan_transition(
+        key_delta_st=key_delta_st,
+        tempo_a_bpm=float(cm_res["metrics"]["tempo_a_bpm"]),
+        tempo_b_bpm=float(cm_res["metrics"]["tempo_b_bpm"]),
+        r4_exposed_solo=bool(separation_policy.get("r4_exposed_solo")) or (not bool(cm_res["r4_exposed_solo_gate"])),
+        swing_delta=float(cm_res["metrics"]["swing_ratio_delta"]),
+        collision_count=int(cm_res["metrics"]["collision_count"]),
+        plan_id=plan_id,
+        anchor_deck=anchor_deck,
+        anchor_bar=int(args.anchor_bar),
+        beats_per_bar=int(args.beats_per_bar),
+        outgoing_root_pc=out_pc,
+        dest_root_pc=dest_pc,
+        masker_dir=masker_dir,
+    )
+
+    # E6 BadMixDetector preview handoff check (LUFS-matched, -1.0 dBTP limited)
+    seg_n = min(int(6.0 * sr), slice_a.shape[1], slice_b.shape[1])
+    if seg_n >= 2048:
+        seg_a = slice_a[:, -seg_n:].copy()
+        seg_b = slice_b[:, :seg_n].copy()
+        rms_a = float(np.sqrt(np.mean(seg_a * seg_a) + 1e-12))
+        rms_b = float(np.sqrt(np.mean(seg_b * seg_b) + 1e-12))
+        target_rms = 0.22
+        seg_a *= target_rms / rms_a
+        seg_b *= target_rms / rms_b
+        xf = min(int(round(0.35 * sr)), seg_n // 3)
+        w = np.linspace(0.0, 1.0, xf, dtype=np.float32)[None, :]
+        preview_mix = np.concatenate(
+            [seg_a[:, :-xf], seg_a[:, -xf:] * (1.0 - w) + seg_b[:, :xf] * w, seg_b[:, xf:]],
+            axis=1,
+        )
+        preview_mix, _ = lookahead_true_peak_limit(preview_mix, sr, ceiling_dbtp=-1.0)
+        ref_a = np.concatenate([seg_a, np.zeros_like(seg_b[:, xf:])], axis=1)
+        ref_b = np.concatenate([np.zeros_like(seg_a[:, :-xf]), seg_b], axis=1)
+        sequential_handoff = transition_plan["technique"] in ("riser_freeze_colddrop", "drum_reset_bar")
+        bad_mix_report = bmd.BadMixDetector().evaluate(
+            preview_mix,
+            ref_a,
+            ref_b,
+            sr,
+            raw_donor_ref=seg_b,
+            sequential_handoff=sequential_handoff,
+        )
+    else:
+        bad_mix_report = {"passed": True, "penalty": 0.0, "hard_trips": [], "metrics": {}}
+
+    transition_plan["bad_mix_report"] = bad_mix_report
+    payload = {
+        "ok": True,
+        "separation_policy": separation_policy,
+        "collision_matrix": cm_res,
+        "transition_plan": transition_plan,
+        "bad_mix_report": bad_mix_report,
+    }
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
 def run_daemon(engine: OverdubEngine) -> int:
     device, default_mode = resolve_execution_mode("auto")
     total_mb = (
@@ -1754,6 +1911,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--auto-match-bpm", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--semitone-override", type=float, default=None)
     parser.add_argument("--donor-instrumental", action=argparse.BooleanOptionalAction, default=None)
+    # plan_transition flags
+    parser.add_argument("--track-a", type=Path, default=None, help="Outgoing Track A path for --mode plan_transition")
+    parser.add_argument("--track-b", type=Path, default=None, help="Incoming Track B path for --mode plan_transition")
+    parser.add_argument("--track-a-start-sec", type=float, default=None)
+    parser.add_argument("--track-b-start-sec", type=float, default=None)
+    parser.add_argument("--anchor-bar", type=int, default=16)
+    parser.add_argument("--anchor-deck", type=str, default="DeckA")
+    parser.add_argument("--masker-dir", type=Path, default=None)
+    parser.add_argument("--beats-per-bar", type=int, default=4)
+    parser.add_argument("--plan-id", type=str, default=None)
     return parser.parse_args(argv)
 
 
@@ -1761,6 +1928,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.status_json:
         return run_status_json(args.cache_dir.resolve() if args.cache_dir else MODELS_DIR)
+
+    if args.mode == "plan_transition":
+        try:
+            return run_plan_transition(args)
+        except Exception as exc:
+            sys.stdout.write(json.dumps({"ok": False, "error": str(exc), "error_type": type(exc).__name__}) + "\n")
+            sys.stdout.flush()
+            return 1
 
     engine = OverdubEngine()
 

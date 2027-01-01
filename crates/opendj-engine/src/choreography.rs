@@ -2,7 +2,7 @@
 
 use opendj_dsp::automation::{
     CurveKind, DeckIndex, DiscreteTransportOp, EnvelopeSpec, MusicalAnchor, QuantizeGridSpec,
-    ScheduledTransaction, TransactionMode,
+    ScheduledTransaction, TransactionMode, ValidationError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +10,7 @@ use crate::track::LoadedDeckAnalysis;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CustomKeyframe {
+    #[serde(alias = "beatOffset")]
     pub beat_offset: f64,
     pub value: f32,
     #[serde(default)]
@@ -36,7 +37,120 @@ pub struct TransitionAnalysis {
     pub tempo_delta_bpm: f32,
     pub recommend_auto_carve: bool,
     pub rationale: String,
+    #[serde(alias = "lanes")]
     pub choreography_lanes: Vec<CustomLaneEnvelope>,
+    #[serde(default)]
+    pub technique: Option<String>,
+    #[serde(default)]
+    pub technique_params: Option<serde_json::Value>,
+    /// E10 typed mirror of `technique_params` for the one-shot vocal-style chain.
+    /// Python continues populating the untyped `technique_params` JSON value;
+    /// Rust side can optionally deserialize the typed struct when needed.
+    #[serde(default)]
+    pub technique_params_vocal_style: Option<VocalStyleChainParams>,
+    #[serde(default)]
+    pub pre_rendered_maskers: Vec<PreRenderedMasker>,
+    #[serde(default)]
+    pub bad_mix_report: Option<BadMixReport>,
+    #[serde(default)]
+    pub plan_hash: Option<String>,
+}
+
+/// Typed parameters for the E10 one-shot vocal-style mashup chain.
+///
+/// Each optional field mirrors a per-deck `ParamLane` target in
+/// `opendj_dsp::automation`. Python emits these alongside the untyped
+/// `technique_params` JSON blob for forward compatibility.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct VocalStyleChainParams {
+    #[serde(default)]
+    pub kick_sidechain_db: Option<f32>,
+    #[serde(default)]
+    pub formant_comp_st: Option<f32>,
+    #[serde(default)]
+    pub dub_throw_beats: Option<f32>,
+    #[serde(default)]
+    pub reverse_swell_beats: Option<f32>,
+    #[serde(default)]
+    pub tape_drive_amount: Option<f32>,
+    #[serde(default)]
+    pub side_widener_amount: Option<f32>,
+}
+
+fn default_minus_120() -> f32 {
+    -120.0
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PreRenderedMasker {
+    pub deck: String,
+    pub slot: u8,
+    pub wav_path: String,
+    pub start_beat_offset: f64,
+    pub length_beats: f64,
+    pub gain: f32,
+    #[serde(default = "default_minus_120")]
+    pub room_send_db: f32,
+    pub label: String,
+    pub instrument: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct BadMixReport {
+    pub passed: bool,
+    pub penalty: f32,
+    #[serde(default)]
+    pub hard_trips: Vec<String>,
+    pub metrics: BadMixMetrics,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct BadMixMetrics {
+    pub sethares_roughness_excess_90p: f32,
+    pub hpcp_correlation: f32,
+    pub tonnetz_distance: f32,
+    pub flam_count: u32,
+    pub mfcc_mahalanobis: f32,
+    pub spectral_tilt_delta_db_oct: f32,
+    pub momentary_lufs_jump: f32,
+    pub short_term_lufs_jump: f32,
+    pub true_peak_dbtp: f32,
+    pub psr_drop_db: f32,
+    pub iacc_delta: f32,
+    pub mono_sum_cancel_db_max: f32,
+    pub groove_crosscorr: f32,
+    pub swing_ratio_delta: f32,
+    pub harsh_to_warm_db_delta: f32,
+    // E10 5-Laws metrics. The E10 one-shot vocal-style render path ALWAYS
+    // emits real measured values for these. The `#[serde(default)]` attrs
+    // exist only to preserve backwards compatibility with the E7 track-to-
+    // track transition path, which passes E6 `BadMixDetector().evaluate()`
+    // output (locked to the 19 E8 v0.2 keys) directly into `submitTransitionPlan`.
+    /// Law 3 — donor vocal formant drift post-transfer; threshold <= 140 Hz.
+    /// E7 default: 0.0 (no donor transfer happens on legacy transitions).
+    #[serde(default)]
+    pub lpc_formant_drift_hz: f32,
+    /// Law 1 — <135 Hz beat-phase correlation vs raw host; threshold >= 0.96.
+    /// E7 default: 1.0 (no continuous host on legacy deck-to-deck handoffs —
+    /// perfect preservation is the semantic identity for "no continuity to violate").
+    #[serde(default = "default_one")]
+    pub host_beat_continuity: f32,
+    /// Law 2 — avg distance between duck snap-points and nearest breath valley; threshold <= 80 ms.
+    /// E7 default: 0.0 (no donor vocal to align against).
+    #[serde(default)]
+    pub vocal_breath_valley_alignment_ms: f32,
+    #[serde(default)]
+    pub cocola_score: Option<f32>,
+    #[serde(default)]
+    pub mert_cosine: Option<f32>,
+    #[serde(default)]
+    pub audiobox_content_enjoyment_delta: Option<f32>,
+    #[serde(default)]
+    pub extra_metrics: std::collections::BTreeMap<String, f32>,
 }
 
 fn parse_camelot(key: &str) -> Option<(i32, char)> {
@@ -325,6 +439,12 @@ pub fn analyze_deck_transition(
         recommend_auto_carve,
         rationale,
         choreography_lanes: lanes,
+        technique: None,
+        technique_params: None,
+        technique_params_vocal_style: None,
+        pre_rendered_maskers: Vec::new(),
+        bad_mix_report: None,
+        plan_hash: None,
     }
 }
 
@@ -339,25 +459,26 @@ fn parse_curve_kind(raw: Option<&str>) -> CurveKind {
 }
 
 /// Converts multi-lane custom keyframes into a validated `ScheduledTransaction` ready for `TransactionManager`.
+/// Returns `Err(ValidationError::InvalidTarget)` on unknown deck strings — no silent `deck_a`
+/// coercion. Audit fix: previously corrupted every unknown deck string into Deck A.
 pub fn build_custom_choreography_tx(
     tx_id: String,
     anchor_deck: DeckIndex,
     anchor_bar: u32,
     summary: String,
     lanes: &[CustomLaneEnvelope],
-) -> ScheduledTransaction {
+) -> Result<ScheduledTransaction, ValidationError> {
     let mut envelopes = Vec::new();
     let mut triggered_play_decks: Vec<DeckIndex> = Vec::new();
 
     for lane in lanes {
-        let dk_str = lane.deck.trim().to_ascii_lowercase();
-        let dk_norm = match dk_str.as_str() {
-            "a" | "deck_a" | "0" => "deck_a",
-            "b" | "deck_b" | "1" => "deck_b",
-            "c" | "deck_c" | "2" => "deck_c",
-            "d" | "deck_d" | "3" => "deck_d",
-            _ => "deck_a",
-        };
+        let parsed_deck = DeckIndex::parse_str(&lane.deck).ok_or_else(|| {
+            ValidationError::InvalidTarget {
+                target: lane.deck.clone(),
+                hint: "Deck must be DeckA|DeckB|DeckC|DeckD or deck_a|deck_b|deck_c|deck_d (A/B/C/D and 0/1/2/3 also accepted).".to_string(),
+            }
+        })?;
+        let dk_norm = deck_label(parsed_deck);
         let target_path = if lane.target.contains('.') {
             lane.target.clone()
         } else {
@@ -367,22 +488,20 @@ pub fn build_custom_choreography_tx(
         if lane.target == "fader"
             && lane.keyframes.first().map(|k| k.value).unwrap_or(1.0) < 0.25
             && lane.keyframes.last().map(|k| k.value).unwrap_or(0.0) > 0.5
+            && !triggered_play_decks.contains(&parsed_deck)
+            && parsed_deck != anchor_deck
         {
-            if let Some(dk) = DeckIndex::parse_str(dk_norm) {
-                if !triggered_play_decks.contains(&dk) && dk != anchor_deck {
-                    triggered_play_decks.push(dk);
-                    envelopes.push(EnvelopeSpec {
-                        target: format!("{dk_norm}.transport"),
-                        start_beat_offset: 0.0,
-                        duration_beats: None,
-                        from: None,
-                        to: None,
-                        curve: CurveKind::Linear,
-                        tension: 0.5,
-                        op: Some(DiscreteTransportOp::Play),
-                    });
-                }
-            }
+            triggered_play_decks.push(parsed_deck);
+            envelopes.push(EnvelopeSpec {
+                target: format!("{dk_norm}.transport"),
+                start_beat_offset: 0.0,
+                duration_beats: None,
+                from: None,
+                to: None,
+                curve: CurveKind::Linear,
+                tension: 0.5,
+                op: Some(DiscreteTransportOp::Play),
+            });
         }
 
         if lane.keyframes.len() == 1 {
@@ -417,7 +536,7 @@ pub fn build_custom_choreography_tx(
         }
     }
 
-    ScheduledTransaction {
+    Ok(ScheduledTransaction {
         tx_id,
         mode: TransactionMode::PreviewThenArm,
         conflict_policy: Default::default(),
@@ -431,5 +550,121 @@ pub fn build_custom_choreography_tx(
         },
         pre_actions: Vec::new(),
         envelopes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transition_analysis_with_vocal_style_chain_round_trips() {
+        // Build a TransitionAnalysis carrying the typed E10 vocal-style
+        // chain params; serialize to JSON and deserialize back; every field
+        // must match exactly.
+        let original = TransitionAnalysis {
+            from_deck: "deck_a".to_string(),
+            to_deck: "deck_b".to_string(),
+            vocal_clash_score: 0.42,
+            vocal_clash_bars: vec![8, 12],
+            bass_clash_score: 0.31,
+            recommended_out_bar: 16,
+            recommended_in_bar: 4,
+            recommended_key_shift_semitones: -1,
+            tempo_delta_bpm: 2.5,
+            recommend_auto_carve: true,
+            rationale: "test rationale".to_string(),
+            choreography_lanes: Vec::new(),
+            technique: Some("e10_vocal_style".to_string()),
+            technique_params: None,
+            technique_params_vocal_style: Some(VocalStyleChainParams {
+                kick_sidechain_db: Some(-3.0),
+                formant_comp_st: Some(-1.0),
+                dub_throw_beats: Some(2.0),
+                reverse_swell_beats: Some(1.5),
+                tape_drive_amount: Some(0.25),
+                side_widener_amount: Some(0.4),
+            }),
+            pre_rendered_maskers: Vec::new(),
+            bad_mix_report: None,
+            plan_hash: None,
+        };
+
+        let json = serde_json::to_string(&original).expect("serialize TransitionAnalysis");
+        let decoded: TransitionAnalysis =
+            serde_json::from_str(&json).expect("deserialize TransitionAnalysis");
+
+        let vs = decoded
+            .technique_params_vocal_style
+            .as_ref()
+            .expect("vocal style chain must round-trip");
+        assert_eq!(vs.kick_sidechain_db, Some(-3.0));
+        assert_eq!(vs.formant_comp_st, Some(-1.0));
+        assert_eq!(vs.dub_throw_beats, Some(2.0));
+        assert_eq!(vs.reverse_swell_beats, Some(1.5));
+        assert_eq!(vs.tape_drive_amount, Some(0.25));
+        assert_eq!(vs.side_widener_amount, Some(0.4));
+
+        assert_eq!(decoded.from_deck, "deck_a");
+        assert_eq!(decoded.to_deck, "deck_b");
+        assert_eq!(decoded.recommended_key_shift_semitones, -1);
+        assert_eq!(decoded.vocal_clash_bars, vec![8, 12]);
+        assert_eq!(decoded.technique.as_deref(), Some("e10_vocal_style"));
+    }
+
+    #[test]
+    fn bad_mix_metrics_defaults_exist_for_e7_backwards_compat() {
+        // Simulate an E7 transition emitting the old 19-key BadMixReport — no E10 metrics
+        let e7_json = r#"{
+            "passed": true,
+            "penalty": 0.42,
+            "hard_trips": [],
+            "metrics": {
+                "sethares_roughness_excess_90p": 1.0,
+                "hpcp_correlation": 0.85,
+                "tonnetz_distance": 0.5,
+                "flam_count": 0,
+                "mfcc_mahalanobis": 1.2,
+                "spectral_tilt_delta_db_oct": 0.3,
+                "momentary_lufs_jump": 0.8,
+                "short_term_lufs_jump": 0.4,
+                "true_peak_dbtp": -1.5,
+                "psr_drop_db": 0.0,
+                "iacc_delta": 0.1,
+                "mono_sum_cancel_db_max": -1.0,
+                "groove_crosscorr": 0.7,
+                "swing_ratio_delta": 0.02,
+                "harsh_to_warm_db_delta": 0.5
+            }
+        }"#;
+        let report: BadMixReport =
+            serde_json::from_str(e7_json).expect("E7 legacy JSON must deserialize");
+        assert_eq!(report.metrics.lpc_formant_drift_hz, 0.0);
+        assert_eq!(report.metrics.host_beat_continuity, 1.0);
+        assert_eq!(report.metrics.vocal_breath_valley_alignment_ms, 0.0);
+        assert!(report.passed);
+    }
+
+    #[test]
+    fn bad_mix_metrics_e10_populates_new_fields() {
+        let e10_json = r#"{
+            "passed": true, "penalty": 0.3, "hard_trips": [],
+            "metrics": {
+                "sethares_roughness_excess_90p": 1.0, "hpcp_correlation": 0.85,
+                "tonnetz_distance": 0.5, "flam_count": 0, "mfcc_mahalanobis": 1.2,
+                "spectral_tilt_delta_db_oct": 0.3, "momentary_lufs_jump": 0.8,
+                "short_term_lufs_jump": 0.4, "true_peak_dbtp": -1.5,
+                "psr_drop_db": 0.0, "iacc_delta": 0.1, "mono_sum_cancel_db_max": -1.0,
+                "groove_crosscorr": 0.7, "swing_ratio_delta": 0.02, "harsh_to_warm_db_delta": 0.5,
+                "lpc_formant_drift_hz": 35.17,
+                "host_beat_continuity": 0.9985,
+                "vocal_breath_valley_alignment_ms": 42.5
+            }
+        }"#;
+        let report: BadMixReport =
+            serde_json::from_str(e10_json).expect("E10 JSON must deserialize");
+        assert!((report.metrics.lpc_formant_drift_hz - 35.17).abs() < 1e-5);
+        assert!((report.metrics.host_beat_continuity - 0.9985).abs() < 1e-5);
+        assert!((report.metrics.vocal_breath_valley_alignment_ms - 42.5).abs() < 1e-5);
     }
 }

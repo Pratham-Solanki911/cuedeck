@@ -559,7 +559,27 @@ const AutoMixViewInner: React.FC<AutoMixViewProps> = ({
             </div>
 
             <div className="automix-reason-pill" role="status">
-              <span className="automix-reason-text">{am.plainEnglishReason}</span>
+              <div className="automix-reason-top">
+                <span className="automix-reason-text">{am.plainEnglishReason}</span>
+                {am.verifiedPlan && (
+                  <span
+                    className={`hw-pill automix-status-pill automix-verified-badge ${
+                      am.verifiedPlan.passed ? 'is-play-soft' : ''
+                    }`}
+                    aria-label={`Studio transition style: ${am.verifiedPlan.label}${
+                      am.verifiedPlan.passed ? ', Verified Smooth' : ''
+                    }`}
+                  >
+                    <span>{am.verifiedPlan.label}</span>
+                    {am.verifiedPlan.passed && (
+                      <>
+                        <span className="automix-verified-dot" aria-hidden="true" />
+                        <span>Verified Smooth</span>
+                      </>
+                    )}
+                  </span>
+                )}
+              </div>
               {isTransitioning && (
                 <div className="automix-blend-bar" aria-hidden="true">
                   <div

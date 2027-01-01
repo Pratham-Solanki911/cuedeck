@@ -79,6 +79,22 @@ impl BiquadStereoF64 {
         self.a2 = a2;
     }
 
+    /// RBJ Band-Pass filter with constant 0 dB peak gain (`skirt` form: `H(w0) = 1.0`).
+    /// Used by the 32-band dynamic unmasker bandpass bank. `q` clamped to `[0.1, 12.0]`.
+    pub fn set_bandpass_cpg(&mut self, freq_hz: f64, q: f64, sample_rate: f64) {
+        let f = freq_hz.clamp(10.0, sample_rate * 0.48);
+        let q_safe = q.clamp(0.1, 12.0);
+        let w0 = 2.0 * PI * f / sample_rate;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q_safe);
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        self.b0 = alpha * inv_a0;
+        self.b1 = 0.0;
+        self.b2 = -alpha * inv_a0;
+        self.a1 = (-2.0 * cos_w0) * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
+    }
+
     /// RBJ Peaking EQ filter (`gain_db` in `[-18.0, +18.0]`; `|gain_db| < 1e-4` is exact 0 dB identity).
     pub fn set_peaking_eq(&mut self, freq_hz: f64, q: f64, gain_db: f64, sample_rate: f64) {
         if gain_db.abs() < 1e-4 {

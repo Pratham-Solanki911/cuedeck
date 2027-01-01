@@ -15,6 +15,11 @@ import {
   OverdubStemType,
   OverdubStyle,
   OverdubVramMode,
+  PlanVerifiedTransitionResult,
+  SurTaalAnalyzeRequest,
+  SurTaalAuditRequest,
+  SurTaalBuildRequest,
+  SurTaalToolResult,
   TrackMetadata,
 } from '../src/bridge/types';
 import { decodeStereoWavSegment, writeStereoWavFile } from './mixdownWav';
@@ -197,10 +202,19 @@ function getVenvPythonPath(baseDir: string): string {
     : path.join(baseDir, '.venv', 'bin', 'python');
 }
 
-function resolveWorkerAndSetupPaths(baseDirs: string[]): {
+async function pathExistsAsync(p: string): Promise<boolean> {
+  try {
+    await fs.promises.access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveWorkerAndSetupPathsAsync(baseDirs: string[]): Promise<{
   workerPath: string | null;
   setupScriptPath: string | null;
-} {
+}> {
   const resBase =
     typeof process.resourcesPath === 'string' && process.resourcesPath
       ? path.join(process.resourcesPath, 'neural-overdub')
@@ -220,21 +234,76 @@ function resolveWorkerAndSetupPaths(baseDirs: string[]): {
     ...baseDirs.map((d) => path.join(d, 'setup_neural_overdub.mjs')),
   ].filter(Boolean);
 
+  const [workerChecks, setupChecks] = await Promise.all([
+    Promise.all(workerCandidates.map(pathExistsAsync)),
+    Promise.all(setupCandidates.map(pathExistsAsync)),
+  ]);
+  const wIdx = workerChecks.findIndex(Boolean);
+  const sIdx = setupChecks.findIndex(Boolean);
   return {
-    workerPath: workerCandidates.find((p) => fs.existsSync(p)) ?? null,
-    setupScriptPath: setupCandidates.find((p) => fs.existsSync(p)) ?? null,
+    workerPath: wIdx >= 0 ? workerCandidates[wIdx] : null,
+    setupScriptPath: sIdx >= 0 ? setupCandidates[sIdx] : null,
   };
 }
 
-function checkModelsCached(installDir: string): boolean {
+async function checkModelsCachedAsync(installDir: string): Promise<boolean> {
   const hfHub = path.join(installDir, 'models', 'hf', 'hub');
   const torchCkpt = path.join(installDir, 'models', 'torch', 'hub', 'checkpoints');
-  const hasHf =
-    fs.existsSync(hfHub) &&
-    fs.readdirSync(hfHub).some((n) => n.toLowerCase().includes('musicgen-melody'));
-  const hasTorch =
-    fs.existsSync(torchCkpt) && fs.readdirSync(torchCkpt).length > 0;
-  return hasHf && hasTorch;
+  try {
+    const [hfEntries, torchEntries] = await Promise.all([
+      fs.promises.readdir(hfHub),
+      fs.promises.readdir(torchCkpt),
+    ]);
+    return (
+      hfEntries.some((n) => n.toLowerCase().includes('musicgen-melody')) &&
+      torchEntries.length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+export const USER_OVERDUB_SLOT_MAX = 3;
+export const ENGINE_MASKER_SLOT_MIN = 4;
+export const ENGINE_MASKER_SLOT_MAX = 5;
+
+export function isUserOverdubSlot(slot: number): boolean {
+  return Number.isInteger(slot) && slot >= 0 && slot <= USER_OVERDUB_SLOT_MAX;
+}
+
+export function normalizePlannerAnchorDeck(
+  deck?: string,
+): 'DeckA' | 'DeckB' | 'DeckC' | 'DeckD' {
+  const norm = String(deck ?? 'A')
+    .trim()
+    .toUpperCase()
+    .replace(/^DECK_?/, '');
+  if (norm === 'B') return 'DeckB';
+  if (norm === 'C') return 'DeckC';
+  if (norm === 'D') return 'DeckD';
+  return 'DeckA';
+}
+
+/**
+ * Prevents any UI/MCP command from wiping or mutating engine-managed PreRenderedMasker
+ * slots (4..5). Expands `clear_all_overdubs` into per-slot `clear_overdub` on 0..3 only.
+ */
+export function expandSafeUserOverdubCommand(
+  cmd: Record<string, unknown>,
+): Array<Record<string, unknown>> {
+  if (cmd.type === 'clear_all_overdubs') {
+    const out: Array<Record<string, unknown>> = [];
+    for (let s = 0; s <= USER_OVERDUB_SLOT_MAX; s++) {
+      out.push({ type: 'clear_overdub', deck: cmd.deck, slot: s });
+    }
+    return out;
+  }
+  if (cmd.type === 'clear_overdub' || cmd.type === 'set_overdub_params') {
+    if (!isUserOverdubSlot(Number(cmd.slot))) {
+      return [];
+    }
+  }
+  return [cmd];
 }
 
 export class OverdubRegistry {
@@ -247,22 +316,24 @@ export class OverdubRegistry {
   public pickFreeSlot(deckId: DeckId, requestedSlot?: number): number {
     if (
       typeof requestedSlot === 'number' &&
-      requestedSlot >= 0 &&
-      requestedSlot <= 3
+      isUserOverdubSlot(Math.trunc(requestedSlot))
     ) {
       return Math.trunc(requestedSlot);
     }
-    for (let s = 0; s < 4; s++) {
+    for (let s = 0; s <= USER_OVERDUB_SLOT_MAX; s++) {
       if (!this.slots.has(this.key(deckId, s))) return s;
     }
     return 0;
   }
 
   public setSlot(deckId: DeckId, entry: OverdubSlotTelemetry): void {
+    // Slots 4..5 are reserved exclusively for engine-managed PreRenderedMasker assets
+    if (!isUserOverdubSlot(entry.slot)) return;
     this.slots.set(this.key(deckId, entry.slot), { ...entry });
   }
 
   public updateParams(deckId: DeckId, slot: number, gain: number, muted: boolean): void {
+    if (!isUserOverdubSlot(slot)) return;
     const k = this.key(deckId, slot);
     const cur = this.slots.get(k);
     if (!cur) return;
@@ -274,11 +345,12 @@ export class OverdubRegistry {
   }
 
   public clearSlot(deckId: DeckId, slot: number): void {
+    if (!isUserOverdubSlot(slot)) return;
     this.slots.delete(this.key(deckId, slot));
   }
 
   public clearDeck(deckId: DeckId): void {
-    for (let s = 0; s < 4; s++) {
+    for (let s = 0; s <= USER_OVERDUB_SLOT_MAX; s++) {
       this.slots.delete(this.key(deckId, s));
     }
   }
@@ -329,20 +401,20 @@ export async function getOverdubRuntimeStatus(
 
   const runProbe = async (): Promise<OverdubRuntimeStatus> => {
     const dirs = resolvePlatformOverdubBaseDirs();
-    const { workerPath, setupScriptPath } = resolveWorkerAndSetupPaths(dirs);
+    const { workerPath, setupScriptPath } = await resolveWorkerAndSetupPathsAsync(dirs);
 
     let chosenDir = dirs[0];
     let venvPython: string | null = null;
-    for (const dir of dirs) {
-      const py = getVenvPythonPath(dir);
-      if (fs.existsSync(py)) {
-        chosenDir = dir;
-        venvPython = py;
-        break;
-      }
+    const pyChecks = await Promise.all(
+      dirs.map(async (dir) => ({ dir, py: getVenvPythonPath(dir), ok: await pathExistsAsync(getVenvPythonPath(dir)) })),
+    );
+    const foundPy = pyChecks.find((c) => c.ok);
+    if (foundPy) {
+      chosenDir = foundPy.dir;
+      venvPython = foundPy.py;
     }
 
-    const modelsCached = checkModelsCached(chosenDir);
+    const modelsCached = await checkModelsCachedAsync(chosenDir);
 
     if (!venvPython || !workerPath) {
       cachedStatus = {
@@ -1541,4 +1613,352 @@ export async function generateOverdubStem(params: {
       }
     });
   });
+}
+
+function resolveMaskerCacheDir(): string {
+  try {
+    return path.join(app.getPath('appData'), 'CueDeck', 'maskers');
+  } catch {
+    return path.join(getSafeUserDataDir(), 'maskers');
+  }
+}
+
+export async function planVerifiedTransition(params: {
+  trackAPath: string;
+  trackBPath: string;
+  anchorBar?: number;
+  anchorDeck?: DeckId;
+}): Promise<PlanVerifiedTransitionResult> {
+  if (!params.trackAPath || !fs.existsSync(params.trackAPath)) {
+    return { ok: false, error: 'Track A audio file is missing on disk.' };
+  }
+  if (!params.trackBPath || !fs.existsSync(params.trackBPath)) {
+    return { ok: false, error: 'Track B audio file is missing on disk.' };
+  }
+
+  const dirs = resolvePlatformOverdubBaseDirs();
+  const { workerPath } = await resolveWorkerAndSetupPathsAsync(dirs);
+  let venvPython: string | null = null;
+  for (const dir of dirs) {
+    const py = getVenvPythonPath(dir);
+    if (await pathExistsAsync(py)) {
+      venvPython = py;
+      break;
+    }
+  }
+
+  if (!venvPython || !workerPath) {
+    return {
+      ok: false,
+      error:
+        'Optional Python MIR sidecar is not installed yet. Install it in Preferences -> AI & MCP Bridge to run verified transition planning.',
+    };
+  }
+
+  const status = await getOverdubRuntimeStatus(false);
+  const maskerDir = resolveMaskerCacheDir();
+  fs.mkdirSync(maskerDir, { recursive: true });
+
+  const anchorBar = Math.max(1, Math.round(Number(params.anchorBar ?? 17)));
+  const anchorDeck = normalizePlannerAnchorDeck(params.anchorDeck);
+  const args = [
+    workerPath,
+    '--mode',
+    'plan_transition',
+    '--track-a',
+    params.trackAPath,
+    '--track-b',
+    params.trackBPath,
+    '--anchor-bar',
+    String(anchorBar),
+    '--anchor-deck',
+    anchorDeck,
+    '--masker-dir',
+    maskerDir,
+  ];
+
+  return new Promise((resolve) => {
+    execFile(
+      venvPython!,
+      args,
+      {
+        timeout: 90_000,
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
+        env: { ...process.env, CUEDECK_OVERDUB_HOME: status.installDir },
+      },
+      (err, stdout, stderr) => {
+        const lines = (stdout || '')
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+
+        // Prefer explicit JSON payload (either single JSON object or final NDJSON event)
+        for (let i = lines.length - 1; i >= 0; i--) {
+          try {
+            const parsed = JSON.parse(lines[i]) as Record<string, unknown>;
+            if (parsed.event === 'error') {
+              resolve({
+                ok: false,
+                error: String(parsed.message ?? 'Transition planner failed'),
+              });
+              return;
+            }
+            if (parsed.transition_plan || parsed.ok === true) {
+              resolve({
+                ok: parsed.ok !== false,
+                separation_policy: parsed.separation_policy as Record<string, unknown> | undefined,
+                collision_matrix: parsed.collision_matrix as Record<string, unknown> | undefined,
+                transition_plan: parsed.transition_plan as PlanVerifiedTransitionResult['transition_plan'],
+                bad_mix_report: parsed.bad_mix_report as PlanVerifiedTransitionResult['bad_mix_report'],
+              });
+              return;
+            }
+          } catch {
+            // Skip non-JSON lines cleanly
+          }
+        }
+
+        const errDetail =
+          (stderr || '').trim().split(/\r?\n/).slice(-3).join(' ') ||
+          (err ? err.message : 'Transition planner produced no JSON plan');
+        resolve({ ok: false, error: errDetail });
+      },
+    );
+  });
+}
+
+async function resolveSurTaalRuntimeAsync(): Promise<{
+  pythonExe: string;
+  scriptPath: string | null;
+  installDir: string;
+}> {
+  const dirs = resolvePlatformOverdubBaseDirs();
+  let pythonExe: string | null = null;
+  let installDir = dirs[0];
+  for (const dir of dirs) {
+    const py = getVenvPythonPath(dir);
+    if (await pathExistsAsync(py)) {
+      pythonExe = py;
+      installDir = dir;
+      break;
+    }
+  }
+  if (!pythonExe) {
+    pythonExe = process.env.CUEDECK_PYTHON?.trim() || (process.platform === 'win32' ? 'python' : 'python3');
+  }
+
+  const resBase =
+    typeof process.resourcesPath === 'string' && process.resourcesPath
+      ? path.join(process.resourcesPath, 'neural-overdub')
+      : null;
+
+  const candidates = [
+    path.resolve(__dirname, '../scripts/neural-overdub/sur_taal_math.py'),
+    path.resolve(process.cwd(), 'scripts/neural-overdub/sur_taal_math.py'),
+    path.resolve(process.cwd(), 'apps/desktop/scripts/neural-overdub/sur_taal_math.py'),
+    resBase ? path.join(resBase, 'sur_taal_math.py') : '',
+    ...dirs.map((d) => path.join(d, 'sur_taal_math.py')),
+  ].filter(Boolean);
+
+  const checks = await Promise.all(candidates.map(pathExistsAsync));
+  const idx = checks.findIndex(Boolean);
+  return {
+    pythonExe,
+    scriptPath: idx >= 0 ? candidates[idx] : null,
+    installDir,
+  };
+}
+
+function validateExistingFilePath(raw: unknown, fieldName: string): { ok: true; filePath: string } | { ok: false; error: string } {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: `${fieldName} must be a non-empty file path string.` };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    return { ok: false, error: `${fieldName} contains an invalid path.` };
+  }
+  if (!fs.existsSync(trimmed)) {
+    return { ok: false, error: `${fieldName} is missing on disk: ${trimmed}` };
+  }
+  try {
+    if (!fs.statSync(trimmed).isFile()) {
+      return { ok: false, error: `${fieldName} must point to a file: ${trimmed}` };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      error: `${fieldName} could not be accessed: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  return { ok: true, filePath: trimmed };
+}
+
+function validateOutputPathString(raw: unknown, fieldName: string): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string' || !raw.trim() || raw.includes('\0')) {
+    return `${fieldName} must be a valid non-empty path without null bytes.`;
+  }
+  return null;
+}
+
+async function runSurTaalMathCommand(
+  subcommand: 'analyze' | 'audit' | 'build',
+  payload: Record<string, unknown>,
+  timeoutMs = 240_000,
+): Promise<SurTaalToolResult> {
+  const { pythonExe, scriptPath, installDir } = await resolveSurTaalRuntimeAsync();
+  if (!scriptPath) {
+    return {
+      ok: false,
+      error: 'sur_taal_math.py script not found in CueDeck neural-overdub scripts.',
+    };
+  }
+
+  const tmpFile = path.join(
+    os.tmpdir(),
+    `cuedeck-sur-taal-${subcommand}-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`,
+  );
+  await fs.promises.writeFile(tmpFile, JSON.stringify(payload), 'utf8');
+
+  try {
+    return await new Promise<SurTaalToolResult>((resolve) => {
+      const child = execFile(
+        pythonExe,
+        [scriptPath, subcommand, '--json', tmpFile],
+        {
+          timeout: timeoutMs,
+          maxBuffer: 16 * 1024 * 1024,
+          windowsHide: true,
+          env: {
+            ...process.env,
+            CUEDECK_OVERDUB_HOME: installDir,
+            TORCH_HOME: path.join(installDir, 'models', 'torch'),
+          },
+        },
+        (err, stdout, stderr) => {
+          const lines = (stdout || '')
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+          for (let i = lines.length - 1; i >= 0; i--) {
+            try {
+              const parsed = JSON.parse(lines[i]) as SurTaalToolResult;
+              resolve(parsed);
+              return;
+            } catch {
+              // Skip non-JSON lines cleanly
+            }
+          }
+          if (err && (err as NodeJS.ErrnoException & { killed?: boolean }).killed) {
+            resolve({
+              ok: false,
+              error: `sur_taal_math.py ${subcommand} timed out after ${Math.round(timeoutMs / 1000)}s.`,
+            });
+            return;
+          }
+          const errDetail =
+            (stderr || '').trim().split(/\r?\n/).slice(-3).join(' ') ||
+            (err ? err.message : `sur_taal_math.py ${subcommand} produced no JSON output`);
+          resolve({ ok: false, error: errDetail });
+        },
+      );
+      child.on('error', (spawnErr) => {
+        resolve({
+          ok: false,
+          error: `Failed to launch sur_taal_math.py (${subcommand}): ${spawnErr.message}`,
+        });
+      });
+    });
+  } finally {
+    await fs.promises.unlink(tmpFile).catch(() => {});
+  }
+}
+
+export async function analyzeTrackSurTaal(
+  req: SurTaalAnalyzeRequest,
+): Promise<SurTaalToolResult> {
+  const trackCheck = validateExistingFilePath(req.track_path, 'track_path');
+  if (!trackCheck.ok) {
+    return { ok: false, error: trackCheck.error };
+  }
+  if (req.vocals_path !== undefined) {
+    const vocCheck = validateExistingFilePath(req.vocals_path, 'vocals_path');
+    if (!vocCheck.ok) {
+      return { ok: false, error: vocCheck.error };
+    }
+  }
+  return runSurTaalMathCommand('analyze', { ...req, track_path: trackCheck.filePath }, 180_000);
+}
+
+export async function auditMashupSurTaal(
+  req: SurTaalAuditRequest,
+): Promise<SurTaalToolResult> {
+  for (const [key, val] of [
+    ['plan_json_path', req.plan_json_path],
+    ['mashup_wav_path', req.mashup_wav_path],
+    ['host_master_path', req.host_master_path],
+    ['host_vocals_path', req.host_vocals_path],
+  ] as const) {
+    if (val !== undefined && val !== '') {
+      const check = validateExistingFilePath(val, key);
+      if (!check.ok) {
+        return { ok: false, error: check.error };
+      }
+    }
+  }
+  if (!req.plan_json_path && !req.mashup_wav_path && !req.host_master_path) {
+    return { ok: false, error: 'Provide plan_json_path or mashup_wav_path + host_master_path.' };
+  }
+  return runSurTaalMathCommand('audit', { ...req }, 180_000);
+}
+
+export async function buildVerifiedMashup(
+  req: SurTaalBuildRequest,
+): Promise<SurTaalToolResult> {
+  for (const outKey of ['output_wav_path', 'output_mp3_path', 'plan_output_path', 'report_json_path'] as const) {
+    const badOut = validateOutputPathString(req[outKey], outKey);
+    if (badOut) {
+      return { ok: false, error: badOut };
+    }
+  }
+  const pool = Array.isArray(req.track_pool) ? req.track_pool : [];
+  if (pool.length >= 2) {
+    for (let i = 0; i < pool.length; i++) {
+      const item = pool[i];
+      const mpCheck = validateExistingFilePath(item.master_path, `track_pool[${i}].master_path`);
+      if (!mpCheck.ok) {
+        return { ok: false, error: mpCheck.error };
+      }
+      if (item.vocals_path !== undefined && item.vocals_path !== '') {
+        const vpCheck = validateExistingFilePath(item.vocals_path, `track_pool[${i}].vocals_path`);
+        if (!vpCheck.ok) {
+          return { ok: false, error: vpCheck.error };
+        }
+      }
+    }
+    return runSurTaalMathCommand('build', { ...req }, 600_000);
+  }
+  const hostCheck = validateExistingFilePath(req.host_master_path, 'host_master_path');
+  if (!hostCheck.ok) {
+    return { ok: false, error: hostCheck.error };
+  }
+  if (req.host_vocals_path !== undefined && req.host_vocals_path !== '') {
+    const hVocCheck = validateExistingFilePath(req.host_vocals_path, 'host_vocals_path');
+    if (!hVocCheck.ok) {
+      return { ok: false, error: hVocCheck.error };
+    }
+  }
+  if (!Array.isArray(req.donor_specs) || req.donor_specs.length === 0) {
+    return { ok: false, error: 'donor_specs must be a non-empty array.' };
+  }
+  for (let i = 0; i < req.donor_specs.length; i++) {
+    const ds = req.donor_specs[i];
+    const stemRaw = ds.stem_path ?? ds.track_path;
+    const stemCheck = validateExistingFilePath(stemRaw, `donor_specs[${i}].stem_path`);
+    if (!stemCheck.ok) {
+      return { ok: false, error: stemCheck.error };
+    }
+  }
+  return runSurTaalMathCommand('build', { ...req }, 600_000);
 }

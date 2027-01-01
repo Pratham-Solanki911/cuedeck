@@ -37,3 +37,5 @@ cuedeck-secrets.bin
 __pycache__/
 *.pyc
 *.pyo
+render-cache/
+.render-cache/

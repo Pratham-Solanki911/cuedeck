@@ -420,7 +420,7 @@ pub enum RtEvent {
     PanicOverrideTriggered,
 }
 
-pub const MAX_OVERDUB_SLOTS: usize = 4;
+pub const MAX_OVERDUB_SLOTS: usize = 6;
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct OverdubSlotTelemetry {
@@ -537,44 +537,15 @@ impl DeckTelemetry {
             rms_dbfs: -120.0,
             integrated_lufs: -70.0,
             track_end_warning: TrackEndWarning::None,
-            overdubs: [
-                OverdubSlotTelemetry {
-                    slot: 0,
-                    loaded: false,
-                    start_sec: 0.0,
-                    duration_sec: 0.0,
-                    gain: 1.0,
-                    muted: false,
-                    active_now: false,
-                },
-                OverdubSlotTelemetry {
-                    slot: 1,
-                    loaded: false,
-                    start_sec: 0.0,
-                    duration_sec: 0.0,
-                    gain: 1.0,
-                    muted: false,
-                    active_now: false,
-                },
-                OverdubSlotTelemetry {
-                    slot: 2,
-                    loaded: false,
-                    start_sec: 0.0,
-                    duration_sec: 0.0,
-                    gain: 1.0,
-                    muted: false,
-                    active_now: false,
-                },
-                OverdubSlotTelemetry {
-                    slot: 3,
-                    loaded: false,
-                    start_sec: 0.0,
-                    duration_sec: 0.0,
-                    gain: 1.0,
-                    muted: false,
-                    active_now: false,
-                },
-            ],
+            overdubs: std::array::from_fn(|s| OverdubSlotTelemetry {
+                slot: s as u8,
+                loaded: false,
+                start_sec: 0.0,
+                duration_sec: 0.0,
+                gain: 1.0,
+                muted: false,
+                active_now: false,
+            }),
         }
     }
 }

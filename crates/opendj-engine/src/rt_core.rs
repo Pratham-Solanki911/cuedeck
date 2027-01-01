@@ -14,7 +14,9 @@ use opendj_dsp::crossfader::{CrossfaderState, CrossfaderSide};
 use opendj_dsp::declick::ms_to_frames;
 use opendj_dsp::limiter::MasterSummingBus;
 use opendj_dsp::lufs::RealtimeLoudnessMeter;
+use opendj_dsp::master_bus::MasterBusProcessor;
 use opendj_dsp::routing::SplitCueMatrix;
+use opendj_dsp::shared_room_bus::{SharedRoomBus, MAX_ROOM_DECKS};
 
 use crate::commands::{
     AudioBackendMode, EqBand, RtCommand, RtEvent, SavedLoopSlot, StemKind, SyncMode,
@@ -114,6 +116,20 @@ struct RtMixScratch {
     deck_post: [Box<[[f32; 2]]>; 4],
     deck_pfl: [Box<[[f32; 2]]>; 4],
     deck_weighted: [Box<[[f32; 2]]>; 4],
+    /// Immutable snapshot of each deck's post output captured BEFORE unmasker
+    /// application. Serves as the sidechain reference for the paired deck's
+    /// dynamic unmasker so mutations on `deck_post` do not race the sidechain
+    /// read. Zero-alloc: pre-sized to `MAX_RT_BLOCK_FRAMES` at construction.
+    deck_pre_unmask: [Box<[[f32; 2]]>; 4],
+    /// Shared Room Convolution Bus wet output accumulator (`process_accum` output).
+    room_wet_buf: Box<[[f32; 2]]>,
+    /// Master-chain stereo working buffer: holds `[crossfader-mixed dry + room wet]`
+    /// before `MasterBusProcessor::process_in_place` runs its glue/FM/limiter chain.
+    master_mix_buf: Box<[[f32; 2]]>,
+    /// Per-frame cached PFL sum (f64) carried across the master-chain pre-pass
+    /// into the Split-Cue routing pass; keeps the hot loop stack-small and
+    /// avoids a second PFL summation pass.
+    pfl_cache_buf: Box<[[f64; 2]]>,
 }
 
 /// Thread 1: Hard-Real-Time Audio Engine Callback Processor.
@@ -139,6 +155,8 @@ pub struct RtEngineCore {
     pub last_auto_carve_status: AutoCarveStatus,
     pub master_bus: MasterSummingBus,
     pub master_lufs_meter: RealtimeLoudnessMeter,
+    pub shared_room_bus: SharedRoomBus,
+    pub master_bus_processor: MasterBusProcessor,
 
     // Pre-allocated fixed pool of Armed/Executing AutomationBlocks
     pub active_automations: Box<[Option<AutomationBlock>]>,
@@ -172,6 +190,11 @@ pub struct RtEngineCore {
     scratch: RtMixScratch,
     last_master_peak_dbfs: f32,
     last_master_rms_dbfs: f32,
+    // E5 MasterBusProcessor per-block telemetry (captured each callback from
+    // `process_in_place` return value, consumed by publish/snapshot telemetry).
+    last_master_bus_true_peak_dbtp: f32,
+    last_master_bus_limiter_gr_db: f32,
+    last_master_bus_glue_gr_db: f32,
 }
 
 impl RtEngineCore {
@@ -219,6 +242,20 @@ impl RtEngineCore {
             last_auto_carve_status: AutoCarveStatus::default(),
             master_bus: MasterSummingBus::new(sr),
             master_lufs_meter: RealtimeLoudnessMeter::new(sr),
+            // SharedRoomBus pre-computes a 1.15 s studio IR + partitioned FFT
+            // kernels at construction — one-time cost on the control thread
+            // during engine construction; the hot-path `process_accum` is
+            // zero-alloc.
+            shared_room_bus: SharedRoomBus::new(sr),
+            master_bus_processor: {
+                // Default -14 dB glue threshold would compress idle single-deck
+                // playback by -3..-6 dB every callback. Start at 0 dB (unity);
+                // E7 transition choreography drives this via the
+                // `mixer.master_glue_threshold_db` automation lane.
+                let mut p = MasterBusProcessor::new(sr);
+                p.set_glue_threshold_db(0.0);
+                p
+            },
             active_automations: vec![None; MAX_STAGED_TRANSACTIONS].into_boxed_slice(),
             human_override,
             manual_override_active: false,
@@ -252,9 +289,18 @@ impl RtEngineCore {
                 deck_weighted: std::array::from_fn(|_| {
                     vec![[0.0; 2]; MAX_RT_BLOCK_FRAMES].into_boxed_slice()
                 }),
+                deck_pre_unmask: std::array::from_fn(|_| {
+                    vec![[0.0; 2]; MAX_RT_BLOCK_FRAMES].into_boxed_slice()
+                }),
+                room_wet_buf: vec![[0.0; 2]; MAX_RT_BLOCK_FRAMES].into_boxed_slice(),
+                master_mix_buf: vec![[0.0; 2]; MAX_RT_BLOCK_FRAMES].into_boxed_slice(),
+                pfl_cache_buf: vec![[0.0_f64; 2]; MAX_RT_BLOCK_FRAMES].into_boxed_slice(),
             },
             last_master_peak_dbfs: -120.0,
             last_master_rms_dbfs: -120.0,
+            last_master_bus_true_peak_dbtp: -120.0,
+            last_master_bus_limiter_gr_db: 0.0,
+            last_master_bus_glue_gr_db: 0.0,
         })
     }
 
@@ -280,6 +326,16 @@ impl RtEngineCore {
         self.master_bus.master_level = lvl;
         self.master_bus.limiter.set_ceiling_dbtp(ceil);
         self.master_lufs_meter = RealtimeLoudnessMeter::new(sr as f32);
+        // Rebuild SharedRoomBus (IR is sample-rate-dependent) and
+        // MasterBusProcessor (biquad + ITU K-weighting coefs are sample-rate-
+        // dependent). Both are one-time rebuilds triggered off the audio
+        // thread; neither hot path allocates.
+        let prev_glue_db = self.master_bus_processor.glue_comp.threshold_db();
+        let prev_ceil_dbtp = self.master_bus_processor.limiter.ceiling_dbtp();
+        self.shared_room_bus = SharedRoomBus::new(sr as f32);
+        self.master_bus_processor = MasterBusProcessor::new(sr as f32);
+        self.master_bus_processor.set_glue_threshold_db(prev_glue_db);
+        self.master_bus_processor.set_ceiling_dbtp(prev_ceil_dbtp);
     }
 
     /// Processes a callback buffer with `Instant` timing telemetry for OS audio streams (`cpal` / WASAPI).
@@ -786,6 +842,8 @@ impl RtEngineCore {
             } => {
                 self.master_bus.master_level = (level as f64).clamp(0.0, 2.0);
                 self.master_bus.limiter.set_ceiling_dbtp(ceiling_dbtp);
+                // Forward ceiling to E5 MasterBusProcessor so both limiters agree.
+                self.master_bus_processor.set_ceiling_dbtp(ceiling_dbtp);
             }
             RtCommand::AbortAutomation { tx_num_id } => {
                 for slot in &mut self.active_automations {
@@ -954,6 +1012,8 @@ impl RtEngineCore {
                                     &mut self.decks,
                                     &mut self.crossfader,
                                     &mut self.crossfader_takeover,
+                                    &mut self.shared_room_bus,
+                                    &mut self.master_bus_processor,
                                     deck,
                                     lane,
                                     value,
@@ -992,7 +1052,7 @@ impl RtEngineCore {
     fn evaluate_continuous_automations(&mut self, sub_frames: usize) {
         let sr = self.sample_rate as f64;
         let ramp_5ms = ms_to_frames(5.0, self.sample_rate as f32);
-        let override_mask = self.human_override.load();
+        let override_mask = self.human_override.load_both();
 
         for slot in &mut self.active_automations {
             let Some(block) = slot else { continue };
@@ -1015,7 +1075,8 @@ impl RtEngineCore {
                 }
 
                 // Check atomic HumanOverrideBitmask!
-                if (override_mask & seg.lane.bit_mask(seg.deck)) != 0 {
+                let (ov_word, ov_mask) = seg.lane.bit_mask(seg.deck);
+                if (override_mask[ov_word] & ov_mask) != 0 {
                     seg.yielded_to_human = true;
                     // Smooth 5 ms crossfade to human's physical target value
                     let human_val = match (seg.deck, seg.lane) {
@@ -1048,6 +1109,8 @@ impl RtEngineCore {
                         &mut self.decks,
                         &mut self.crossfader,
                         &mut self.crossfader_takeover,
+                        &mut self.shared_room_bus,
+                        &mut self.master_bus_processor,
                         seg.deck,
                         seg.lane,
                         human_val,
@@ -1079,6 +1142,8 @@ impl RtEngineCore {
                     &mut self.decks,
                     &mut self.crossfader,
                     &mut self.crossfader_takeover,
+                    &mut self.shared_room_bus,
+                    &mut self.master_bus_processor,
                     seg.deck,
                     seg.lane,
                     target_val,
@@ -1176,6 +1241,49 @@ impl RtEngineCore {
             );
         }
 
+        // Per-deck dynamic unmasker (E4 32-band sidechain carve):
+        //   deck 0 target, deck 1 sidechain;   deck 1 target, deck 0 sidechain;
+        //   deck 2 target, deck 3 sidechain;   deck 3 target, deck 2 sidechain.
+        // The paired-deck snapshot (`deck_pre_unmask`) is taken BEFORE any
+        // mutation so the sidechain read never aliases a mutation on the target.
+        for d in 0..4 {
+            self.scratch.deck_pre_unmask[d][..frames]
+                .copy_from_slice(&self.scratch.deck_post[d][..frames]);
+        }
+        // Mutates `deck_post[d]` in place; depth = 0.0 is a bit-exact bypass.
+        for d in 0..4 {
+            let sc_idx = d ^ 1; // 0<->1, 2<->3
+            for i in 0..frames {
+                let sc = self.scratch.deck_pre_unmask[sc_idx][i];
+                self.decks[d]
+                    .unmasker
+                    .process_frame(sc, &mut self.scratch.deck_post[d][i]);
+            }
+        }
+
+        // Shared Room Convolution Bus: compile per-deck sends, then sum + render
+        // partitioned-FFT wet into `room_wet_buf[..frames]`.
+        let room_sends: [f32; MAX_ROOM_DECKS] = [
+            self.decks[0].active_room_send_db(),
+            self.decks[1].active_room_send_db(),
+            self.decks[2].active_room_send_db(),
+            self.decks[3].active_room_send_db(),
+        ];
+        {
+            let [d0, d1, d2, d3] = &self.scratch.deck_post;
+            let room_inputs: [&[[f32; 2]]; MAX_ROOM_DECKS] = [
+                &d0[..frames],
+                &d1[..frames],
+                &d2[..frames],
+                &d3[..frames],
+            ];
+            self.shared_room_bus.process_accum(
+                &room_inputs[..],
+                &room_sends,
+                &mut self.scratch.room_wet_buf[..frames],
+            );
+        }
+
         let (xf_a, xf_b) = self.crossfader.gains();
         let side_weights: [f32; 4] = std::array::from_fn(|d| match self.decks[d].crossfader_side {
             CrossfaderSide::SideA => xf_a,
@@ -1212,6 +1320,10 @@ impl RtEngineCore {
         let mut peak = 0.0_f64;
         let mut sq_sum = 0.0_f64;
 
+        // Pass 1: sum each frame through the f64 MasterSummingBus + safety
+        // limiter, mix with the SharedRoomBus wet return, and stage f32 stereo
+        // into `master_mix_buf[..frames]` ready for the E5 MasterBusProcessor
+        // chain. PFL sum is cached per-frame for the Split-Cue routing pass.
         for i in 0..frames {
             let mut weighted_decks = [[0.0_f32; 2]; 4];
             let mut pfl_sum = [0.0_f64; 2];
@@ -1223,19 +1335,50 @@ impl RtEngineCore {
                 pfl_sum[0] += pfl[0] as f64;
                 pfl_sum[1] += pfl[1] as f64;
             }
+            self.scratch.pfl_cache_buf[i] = pfl_sum;
 
             // 64-bit f64 Master Summing Bus + 4x True-Peak Lookahead Safety Limiter
             let limited_master = self.master_bus.sum_and_limit(&weighted_decks);
+
+            // Add SharedRoomBus wet return (0-latency partitioned convolution).
+            let wet = self.scratch.room_wet_buf[i];
+            let mixed = [
+                limited_master[0] + wet[0] as f64,
+                limited_master[1] + wet[1] as f64,
+            ];
+            self.scratch.master_mix_buf[i] = [mixed[0] as f32, mixed[1] as f32];
+        }
+
+        // Pass 2: E5 Master Bus chain (Glue -> Fletcher-Munson -> 4x True-Peak
+        // Brickwall Limiter -> BS.1770-4 K-weighted M/S/PSR meter). Operates
+        // in place on `master_mix_buf[..frames]`.
+        let master_tel = self
+            .master_bus_processor
+            .process_in_place(&mut self.scratch.master_mix_buf[..frames]);
+        // Aggregate worst-case negative gain-reduction and highest true-peak across
+        // all sub-chunks within a telemetry period (`<= 0.0` dB GR uses `.min`).
+        self.last_master_bus_true_peak_dbtp =
+            self.last_master_bus_true_peak_dbtp.max(master_tel.true_peak_dbtp);
+        self.last_master_bus_limiter_gr_db =
+            self.last_master_bus_limiter_gr_db.min(master_tel.limiter_gr_db);
+        self.last_master_bus_glue_gr_db =
+            self.last_master_bus_glue_gr_db.min(master_tel.glue_gr_db);
+
+        // Pass 3: visual/record taps, LUFS meter, Split-Cue routing, output.
+        for i in 0..frames {
+            let master_f32 = self.scratch.master_mix_buf[i];
+            let limited_master = [master_f32[0] as f64, master_f32[1] as f64];
             self.master_lufs_meter.push_frame(limited_master);
 
-            let master_f32 = [limited_master[0] as f32, limited_master[1] as f32];
             let _ = self.visual_tap_tx.push(master_f32);
             if self.recording_active.load(Ordering::Relaxed) {
                 let _ = self.rec_tx.push(master_f32);
             }
 
             // Split-Cue Mono Matrix / Standard Stereo Routing
-            let routed = self.split_cue.route(limited_master, pfl_sum);
+            let routed = self
+                .split_cue
+                .route(limited_master, self.scratch.pfl_cache_buf[i]);
             let phys_l = routed.physical_out[0];
             let phys_r = routed.physical_out[1];
 
@@ -1294,9 +1437,16 @@ impl RtEngineCore {
         self.shared_atomics
             .master_peak_dbfs_bits
             .store(self.last_master_peak_dbfs.to_bits(), Ordering::Relaxed);
+        // Take max of pre-mix MasterSummingBus limiter output and E5
+        // MasterBusProcessor post-chain true peak (whichever is hotter wins).
+        let master_dbtp = self
+            .master_bus
+            .limiter
+            .last_output_dbtp()
+            .max(self.last_master_bus_true_peak_dbtp);
         self.shared_atomics
             .master_dbtp_bits
-            .store(self.master_bus.limiter.last_output_dbtp().to_bits(), Ordering::Relaxed);
+            .store(master_dbtp.to_bits(), Ordering::Relaxed);
 
         for d in 0..4 {
             let ph = self.decks[d].playhead_pos;
@@ -1317,6 +1467,9 @@ impl RtEngineCore {
             self.telemetry_accum_samples = 0;
             let snap = self.snapshot_telemetry();
             let _ = self.telemetry_tx.push(snap);
+            self.last_master_bus_true_peak_dbtp = -120.0;
+            self.last_master_bus_limiter_gr_db = 0.0;
+            self.last_master_bus_glue_gr_db = 0.0;
         }
     }
 
@@ -1362,10 +1515,21 @@ impl RtEngineCore {
             master_rms_dbfs: self.last_master_rms_dbfs,
             master_momentary_lufs: self.master_lufs_meter.momentary_lufs(),
             master_short_term_lufs: self.master_lufs_meter.short_term_lufs(),
-            master_true_peak_dbtp: self.master_bus.limiter.last_output_dbtp(),
-            limiter_gr_db: self.master_bus.limiter.gain_reduction_db(),
+            master_true_peak_dbtp: self
+                .master_bus
+                .limiter
+                .last_output_dbtp()
+                .max(self.last_master_bus_true_peak_dbtp),
+            limiter_gr_db: self
+                .master_bus
+                .limiter
+                .gain_reduction_db()
+                .min(self.last_master_bus_limiter_gr_db + self.last_master_bus_glue_gr_db),
             manual_override_active: self.manual_override_active,
-            human_override_mask: self.human_override.load(),
+            // Packed 2-word -> single-u64 summary: word 0 bits verbatim, bit 63
+            // set iff ANY bit in word 1 is active (preserves "any override
+            // active" semantics after the E8 2-word widening).
+            human_override_mask: self.human_override.load_summary_u64(),
             active_rt_transactions: active_rt_tx,
             auto_carve: self.last_auto_carve_status,
             decks,
@@ -1373,10 +1537,13 @@ impl RtEngineCore {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_automated_param_static(
     decks: &mut [RtDeck],
     crossfader: &mut CrossfaderState,
     crossfader_takeover: &mut SoftTakeoverTracker,
+    shared_room_bus: &mut SharedRoomBus,
+    master_bus_processor: &mut MasterBusProcessor,
     deck: Option<DeckIndex>,
     lane: ParamLane,
     value: f32,
@@ -1435,6 +1602,50 @@ fn apply_automated_param_static(
         (_, ParamLane::Crossfader) => {
             crossfader.set_position(clamped);
             crossfader_takeover.set_software(clamped);
+        }
+        (Some(dk), ParamLane::UnmaskDepthDb) => {
+            decks[dk.as_usize()].unmasker.set_depth_db(clamped);
+        }
+        (Some(dk), ParamLane::RoomSendDb) => {
+            // Per-slot send; see `RtDeck::active_room_send_slot` for the
+            // loaded-slot-preference policy (4 > 5 > 0).
+            let d = dk.as_usize();
+            let s = decks[d].active_room_send_slot();
+            decks[d].overdub_slots[s].room_send_db = clamped;
+        }
+        (Some(dk), ParamLane::TiltDbPerOct) => {
+            // Per-deck conditioner on the Shared Room Bus input stage.
+            shared_room_bus.set_deck_tilt(dk.as_usize(), clamped);
+        }
+        (_, ParamLane::MasterGlueThresholdDb) => {
+            master_bus_processor.set_glue_threshold_db(clamped);
+        }
+        (_, ParamLane::MasterCeilingDbTp) => {
+            master_bus_processor.set_ceiling_dbtp(clamped);
+        }
+        (Some(_dk), ParamLane::KickSidechainDb) => {
+            // TODO(e10-v0.6-rt-wireup): wire `KickSidechainDb` into `per-deck kick-triggered
+            // sidechain ducking unit` when the live RT vocal-style chain lands.
+            // For v0.5.x the Python sidecar renders the final WAV; this is a read-only telemetry no-op.
+            let _ = clamped;
+        }
+        (Some(_dk), ParamLane::FormantCompSt) => {
+            // TODO(e10-v0.6-rt-wireup): wire `FormantCompSt` into `CepstralFormantLock`
+            // (opendj_dsp::formant_lock) when the live RT vocal-style chain lands.
+            // For v0.5.x the Python sidecar renders the final WAV; this is a read-only telemetry no-op.
+            let _ = clamped;
+        }
+        (Some(_dk), ParamLane::DubThrowBeats) => {
+            // TODO(e10-v0.6-rt-wireup): wire `DubThrowBeats` into `DubEchoDelay throw-mode
+            // beats-counted send` when the live RT vocal-style chain lands.
+            // For v0.5.x the Python sidecar renders the final WAV; this is a read-only telemetry no-op.
+            let _ = clamped;
+        }
+        (Some(_dk), ParamLane::ReverseSwellBeats) => {
+            // TODO(e10-v0.6-rt-wireup): wire `ReverseSwellBeats` into `reverse-reverb swell
+            // N-beat pre-roll` when the live RT vocal-style chain lands.
+            // For v0.5.x the Python sidecar renders the final WAV; this is a read-only telemetry no-op.
+            let _ = clamped;
         }
         (None, _) => {}
     }

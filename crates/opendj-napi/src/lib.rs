@@ -6,7 +6,7 @@ use napi::bindgen_prelude::{AsyncTask, Float32Array, Float64Array, Result as Nap
 use napi::{Env, Error as NapiError, Status};
 use napi_derive::napi;
 use opendj_dsp::automation::DeckIndex;
-use opendj_engine::choreography::{CustomKeyframe, CustomLaneEnvelope};
+use opendj_engine::choreography::{CustomKeyframe, CustomLaneEnvelope, PreRenderedMasker};
 use opendj_engine::commands::{AudioBackendMode, RtCommand};
 use opendj_engine::track::{TrackDecodeError, TrackLoadOutput};
 use opendj_engine::{EngineConfig, OpenDjEngineHandle};
@@ -448,6 +448,75 @@ impl OpenDjEngine {
         self.inner
             .stage_custom_choreography(dk, anchor_bar, duration_bars, summary, &rust_lanes)
             .map_err(|e| NapiError::new(Status::InvalidArg, e.to_string()))
+    }
+
+    /// Parses a Python-emitted `TransitionPlan` JSON payload (`E7/E8 v0.2`), loads any on-disk
+    /// `pre_rendered_maskers` into slots `4..5`, and stages all automation lanes into `TransactionManager`.
+    #[napi]
+    pub fn submit_transition_plan(&mut self, plan_json: String) -> NapiResult<bool> {
+        #[derive(serde::Deserialize)]
+        struct TransitionPlanInput {
+            anchor_deck: String,
+            anchor_bar: u32,
+            #[serde(default)]
+            plan_id: Option<String>,
+            #[serde(default)]
+            technique: Option<String>,
+            #[serde(default, alias = "choreography_lanes")]
+            lanes: Vec<CustomLaneEnvelope>,
+            #[serde(default)]
+            pre_rendered_maskers: Vec<PreRenderedMasker>,
+        }
+
+        let plan: TransitionPlanInput = serde_json::from_str(&plan_json)
+            .map_err(|e| NapiError::new(Status::InvalidArg, format!("Invalid TransitionPlan JSON: {e}")))?;
+
+        let anchor_dk = DeckIndex::parse_str(&plan.anchor_deck).ok_or_else(|| {
+            NapiError::new(
+                Status::InvalidArg,
+                format!("Invalid anchor_deck '{}' in TransitionPlan", plan.anchor_deck),
+            )
+        })?;
+
+        if !plan.pre_rendered_maskers.is_empty() {
+            let tel = self.inner.poll_telemetry();
+            let sr = tel.sample_rate.max(8000) as f64;
+            let anchor_tel = &tel.decks[anchor_dk.as_usize()];
+            let bpm = (anchor_tel.original_bpm as f64).max(30.0);
+            let spb_sec = 60.0 / bpm;
+            let first_beat_sec = (anchor_tel.playhead_sample / sr) - anchor_tel.beat_pos * spb_sec;
+            let anchor_bar_beats = (plan.anchor_bar.saturating_sub(1) as f64) * 4.0;
+
+            for masker in &plan.pre_rendered_maskers {
+                if masker.wav_path.trim().is_empty() || !std::path::Path::new(&masker.wav_path).exists() {
+                    continue;
+                }
+                let dk = DeckIndex::parse_str(&masker.deck).unwrap_or(anchor_dk);
+                let start_sec = (first_beat_sec + (anchor_bar_beats + masker.start_beat_offset) * spb_sec).max(0.0);
+                self.inner
+                    .load_deck_overdub(
+                        dk,
+                        masker.slot as usize,
+                        &masker.wav_path,
+                        start_sec,
+                        masker.gain.clamp(0.0, 2.0),
+                        &masker.label,
+                        &masker.instrument,
+                    )
+                    .map_err(|e| NapiError::new(Status::GenericFailure, e.to_string()))?;
+            }
+        }
+
+        let summary = match (plan.technique.as_deref(), plan.plan_id.as_deref()) {
+            (Some(tech), Some(pid)) => format!("TransitionPlan {tech} ({pid})"),
+            (Some(tech), None) => format!("TransitionPlan {tech}"),
+            _ => "TransitionPlan".to_string(),
+        };
+        let _tx_id = self
+            .inner
+            .stage_custom_choreography(anchor_dk, plan.anchor_bar.max(1), 0, summary, &plan.lanes)
+            .map_err(|e| NapiError::new(Status::InvalidArg, e.to_string()))?;
+        Ok(true)
     }
 
     /// Dispatches a real-time engine command (accepts either a structured JS object or JSON string).

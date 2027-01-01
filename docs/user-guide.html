@@ -6,7 +6,7 @@
     <title>User Guide: CueDeck Documentation</title>
     <meta
       name="description"
-      content="Complete CueDeck v0.4.1 manual: AutoMix home player, From Another Song cross-song stem extraction, AI Bandmate Guitar and Drum overdubs, Mix Vibes, Studio timeline, Pro Decks booth, and QWERTY shortcuts."
+      content="Complete CueDeck v0.5.0 manual: AutoMix home player with Verified Smooth transitions, From Another Song stem extraction, AI Bandmate overdubs, Studio timeline, Pro Decks booth, and QWERTY shortcuts."
     />
     <link rel="stylesheet" href="./styles.css" />
     <script defer src="./app.js"></script>
@@ -47,7 +47,7 @@
           </svg>
           <div>
             <div class="brand-title">CueDeck</div>
-            <div class="brand-version">v0.4.1 Documentation</div>
+            <div class="brand-version">v0.5.0 Documentation</div>
           </div>
         </a>
 
@@ -76,9 +76,9 @@
         <article class="doc-article is-wide">
           <h1>CueDeck User Guide</h1>
           <p class="lead">
-            Operator manual for the AutoMix home player, From Another Song cross-song stem
-            extraction, AI Bandmate Guitar &amp; Drum overdubs, Studio transition timeline, Pro
-            Decks manual booth, broadcast metering, and QWERTY shortcuts in CueDeck v0.4.1.
+            Operator manual for the AutoMix home player, Verified Smooth transition planner, From
+            Another Song cross-song stem extraction, AI Bandmate Guitar &amp; Drum overdubs, Studio
+            timeline, Pro Decks booth, broadcast metering, and QWERTY shortcuts in CueDeck v0.5.0.
           </p>
 
           <h2 id="part-1-automix">Part 1: AutoMix Home Player (First 60 Seconds)</h2>
@@ -133,6 +133,23 @@
               Click anywhere along the horizontal waveform bar for 1-click seek, or toggle
               <strong>Smart Harmonic Order</strong> to sort your queue by Camelot compatibility and
               minimum vocal clash.
+            </li>
+            <li>
+              <strong>Verified Transition Badge (<code>Verified Smooth</code>):</strong> For each
+              upcoming track boundary, CueDeck's decision-gated planner selects one of seven
+              gap-appropriate techniques (<em>Silk Band Swap</em>, <em>Tempo Glide</em>,
+              <em>Half-Time Pivot</em>, <em>Drum Breakdown</em>, <em>Harmonic Drone Bridge</em>,
+              <em>Riser &amp; Cold Drop</em>, or <em>Motif Overlay</em>) and displays a calm
+              <strong>Verified Smooth</strong> indicator on the Up Next card once all <code>15</code>
+              psychoacoustic quality checks pass.
+            </li>
+            <li>
+              <strong>Sur-Taal Refusal Policy:</strong> When building multi-donor mashups via the
+              <code>21</code>-tool MCP bridge, CueDeck refuses apples-and-oranges mixes upfront
+              rather than rendering slow-mo rap (<code>±8%</code> max stretch), out-of-key
+              <code>0.0 st</code> choirs, exposed <code>850 Hz</code> to <code>3,800 Hz</code>
+              instrumental solo collisions, or off-grid percussion bleed, returning valid 2-track
+              <code>compatible_subsets</code> with zero partial audio files written.
             </li>
           </ol>
 
@@ -195,8 +212,9 @@
               <strong>Vocal-Pocket Ducking &amp; Export:</strong> Guitar parts sit behind active
               singing (<code>-3.0 dB</code> duck while singing, <code>+2.0 dB</code> swell in vocal
               gaps, plus a <code>-2.8 dB</code> at <code>1850 Hz</code> Mid-channel cut in Rust) and
-              are baked into <code>.wav</code> mixdown exports across up to <code>4</code> region
-              slots per deck.
+              are baked into <code>.wav</code> mixdown exports across up to <code>4</code> user
+              region slots (<code>0..3</code> inside <code>MAX_OVERDUB_SLOTS = 6</code>, with slots
+              <code>4..5</code> reserved for engine transition maskers).
             </li>
           </ul>
 

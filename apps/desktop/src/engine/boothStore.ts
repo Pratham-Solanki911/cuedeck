@@ -17,6 +17,7 @@ import {
   OverdubVramMode,
   PadMode,
   PitchRangePct,
+  PlanVerifiedTransitionResult,
   QuantizeGrid,
   StemId,
   SyncMode,
@@ -33,6 +34,25 @@ export function detectDefaultDriverMode(platformOverride?: string): AudioDriverM
   if (/darwin|mac/i.test(plat)) return 'CoreAudio (macOS)';
   if (/linux/i.test(plat)) return 'PipeWire / ALSA';
   return 'WASAPI Shared';
+}
+
+export function formatVerifiedTransitionLabel(technique?: string): string {
+  switch (technique) {
+    case 'lr24_eq_swap':
+      return 'Silk Band Swap';
+    case 'varispeed_ramp':
+      return 'Tempo Glide';
+    case 'half_double_pivot':
+      return 'Half-Time Pivot';
+    case 'drum_reset_bar':
+      return 'Drum Breakdown';
+    case 'pedal_drone':
+      return 'Harmonic Drone Bridge';
+    case 'riser_freeze_colddrop':
+      return 'Riser & Cold Drop';
+    default:
+      return 'Studio Blend';
+  }
 }
 
 export function getVibeTransitionWindowSec(vibe: MixVibeId, trackDurSec: number): number {
@@ -534,6 +554,7 @@ export function createInitialBoothState(initialTracks: TrackMetadata[] = []): Bo
         'Key-matched blends with vocal guard. Click + Add Guitar / Stem to layer backing parts or song stems.',
       smartOrdered: false,
       aiPromptNotice: null,
+      verifiedPlan: null,
     },
     ghostTransition: {
       id: 'ghost-16bar-bass-swap',
@@ -862,10 +883,13 @@ export class BoothStore {
         slot,
       });
     } else {
-      engineBridge.dispatchRtCommand({
-        type: 'clear_all_overdubs',
-        deck: toRustDeck(deckId),
-      });
+      engineBridge.dispatchRtCommandsBatch(
+        [0, 1, 2, 3].map((s) => ({
+          type: 'clear_overdub',
+          deck: toRustDeck(deckId),
+          slot: s,
+        })),
+      );
     }
   }
 
@@ -2537,6 +2561,36 @@ export class BoothStore {
     this.commit({
       ...this.state,
       autoMix: { ...this.state.autoMix, aiPromptNotice: notice },
+    });
+  }
+
+  public setVerifiedTransitionPlan(result: PlanVerifiedTransitionResult | null): void {
+    if (!result || !result.ok || !result.transition_plan) {
+      this.commit({
+        ...this.state,
+        autoMix: { ...this.state.autoMix, verifiedPlan: null },
+      });
+      return;
+    }
+    const technique = String(result.transition_plan.technique ?? 'lr24_eq_swap');
+    const label = formatVerifiedTransitionLabel(technique);
+    const passed = result.bad_mix_report?.passed !== false;
+    const anchorBar = Math.max(1, Math.round(Number(result.transition_plan.anchor_bar ?? 1)));
+    this.commit({
+      ...this.state,
+      autoMix: {
+        ...this.state.autoMix,
+        verifiedPlan: {
+          technique,
+          label,
+          passed,
+          anchorBar,
+          summary: result.transition_plan.summary,
+        },
+        plainEnglishReason: passed
+          ? `${label} ready · Verified smooth blend`
+          : `${label} staged · Review before mixing`,
+      },
     });
   }
 

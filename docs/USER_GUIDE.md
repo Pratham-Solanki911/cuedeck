@@ -1,6 +1,6 @@
 # CueDeck User Guide
 
-This manual covers the **`AutoMix`** home player, **`From Another Song`** cross-song stem extraction, **AI Bandmate Guitar & Drum Overdubs**, **`Library`**, **`Studio`** multi-track transition editor, **`Pro Decks`** manual booth, broadcast metering, and keyboard shortcuts for **CueDeck v0.4.1**.
+This manual covers the **`AutoMix`** home player, **`Verified Smooth`** psychoacoustic transition planning, **`From Another Song`** cross-song stem extraction, **AI Bandmate Guitar & Drum Overdubs**, **`Library`**, **`Studio`** multi-track transition editor, **`Pro Decks`** manual booth, broadcast metering, and keyboard shortcuts for **CueDeck v0.5.0**.
 
 ---
 
@@ -20,6 +20,8 @@ On first launch, CueDeck scans your default `~/Music` folder (or lets you drop `
    - **`Chill Radio`:** Gentle transitions preserving track intros and outros with minimal tempo stretching.
 3. Click **`Mix Next Now`** at any moment to trigger an immediate beat-quantized transition into the next track in your queue.
 4. Click anywhere along the horizontal waveform bar for 1-click seek, or toggle **`Smart Harmonic Order`** to sequence your queue by Camelot compatibility and lowest vocal clash.
+5. **Verified Transition Badge (`Verified Smooth`):** For each upcoming track boundary, CueDeck's decision-gated planner selects one of seven gap-appropriate transition techniques (*Silk Band Swap*, *Tempo Glide*, *Half-Time Pivot*, *Drum Breakdown*, *Harmonic Drone Bridge*, *Riser & Cold Drop*, or *Motif Overlay*) and shows a calm **`Verified Smooth`** indicator on the Up Next card once all `15` psychoacoustic quality checks pass.
+6. **Sur-Taal Refusal Policy (`build_verified_mashup`):** When combining multiple songs via the `21`-tool MCP bridge, CueDeck refuses apples-and-oranges mixes upfront rather than rendering slow-mo rap (`±8%` max stretch), out-of-key `0.0 st` choirs, exposed `850 Hz` to `3,800 Hz` instrumental solo collisions, or off-grid percussion bleed, returning valid 2-track `compatible_subsets` with zero broken audio files.
 
 ### 1.3 `From Another Song` (Cross-Song Stem Extraction & Key/BPM Lock)
 
@@ -35,7 +37,7 @@ Select any 8-bar or 16-bar region of a song in **`AutoMix`** or **`Studio`** and
 
 - **`Instant Local Synth` (`instant_dsp`, `0 MB` extra download):** Built-in `< 300 ms` TypeScript Karplus-Strong tube-amp electric guitar and beat-locked drum generator (`MIT OR Apache-2.0`) works out of the box.
 - **Optional Neural GPU Pack (`HTDemucs` + `MusicGen-Melody`):** Downloads on demand into local user app data (`HTDemucs` is `MIT`; `facebook/musicgen-melody` weights are `CC-BY-NC 4.0`). Choose **`6GB Fast FP16 Mode`** (`fast_6gb`, `3,044.5 MB` peak VRAM) or **`4GB Double-Buffered Layer-Streaming Mode`** (`stream_4gb`, `843.5 MB` total peak VRAM, `560.2 MB` decoder peak), with Apple Silicon `MPS` (`mps_fp16`) and CPU fallbacks.
-- **Vocal-Pocket Ducking & WAV Mixdown:** Generated overdubs duck `-3.0 dB` behind singing, swell `+2.0 dB` in vocal breathing gaps, apply a pre-allocated `-2.8 dB` at `1850 Hz` Mid cut on guitar stems inside Rust (`MAX_OVERDUB_SLOTS = 4` per deck), and render into `.wav` mixdown exports.
+- **Vocal-Pocket Ducking & WAV Mixdown:** Generated overdubs duck `-3.0 dB` behind singing, swell `+2.0 dB` in vocal breathing gaps, apply a pre-allocated `-2.8 dB` at `1850 Hz` Mid cut on guitar stems inside Rust (`4` user overdub slots `0..3` per deck inside `MAX_OVERDUB_SLOTS = 6`, with slots `4..5` reserved for engine transition maskers), and render into `.wav` mixdown exports.
 
 ### 1.5 Single-Jack 3.5 mm Split-Cue Setup (Optional for Headphone Pre-Listening)
 

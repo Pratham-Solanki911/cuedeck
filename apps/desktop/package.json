@@ -1,6 +1,6 @@
 {
   "name": "@cuedeck/desktop",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "private": true,
   "productName": "CueDeck",
   "description": "CueDeck — Effortless AI AutoMix Player & Real-Time Rust Mixing Studio",
@@ -46,7 +46,7 @@
   "build": {
     "appId": "com.cuedeck.studio",
     "productName": "CueDeck",
-    "afterPack": "./scripts/afterPack.cjs",
+    "afterSign": "./scripts/afterPack.cjs",
     "directories": {
       "buildResources": "build",
       "output": "release"
